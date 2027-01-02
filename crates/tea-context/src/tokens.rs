@@ -31,6 +31,7 @@ pub fn estimate_block_tokens(b: &Block) -> u64 {
     match b {
         Block::Text { text } => estimate_text_tokens(text),
         Block::Reasoning { text, signature } => estimate_text_tokens(text) + signature.as_deref().map(estimate_text_tokens).unwrap_or(0) + 4,
+        Block::RedactedReasoning { data } => estimate_text_tokens(data) + 4,
         Block::ToolCall { name, arguments, .. } => estimate_text_tokens(name) + estimate_text_tokens(&arguments.to_string()) + TOOL_CALL_OVERHEAD_TOKENS,
         Block::ToolResult { content, .. } => content.iter().map(estimate_block_tokens).sum::<u64>() + TOOL_RESULT_OVERHEAD_TOKENS,
         Block::Image { .. } => IMAGE_TOKENS,
@@ -87,7 +88,13 @@ impl TokenMeter {
     }
 
     pub fn estimate(&self, messages: &[Message]) -> u64 {
-        ((estimate_messages_tokens(messages) as f64) * self.correction).ceil() as u64
+        self.estimate_prompt(messages, 0)
+    }
+
+    /// Apply one correction to the same total that the provider bills.
+    pub fn estimate_prompt(&self, messages: &[Message], tools_tokens: u64) -> u64 {
+        let raw = estimate_messages_tokens(messages).saturating_add(tools_tokens);
+        (raw as f64 * self.correction).ceil() as u64
     }
 
     /// Calibrate against the provider-reported total prompt input. Providers
@@ -98,7 +105,9 @@ impl TokenMeter {
         if estimated == 0 || reported_input == 0 {
             return;
         }
-        let ratio = (reported_input as f64 / estimated as f64).clamp(0.25, 4.0);
+        // `estimated` already includes the previous correction. Update by
+        // the residual ratio rather than treating it as an absolute scale.
+        let ratio = (self.correction * reported_input as f64 / estimated as f64).clamp(0.25, 4.0);
         self.correction = (self.correction * 0.5 + ratio * 0.5).clamp(0.25, 4.0);
     }
 }
@@ -115,6 +124,18 @@ mod tests {
         assert_eq!(estimate_text_tokens("abcde"), 2);
         assert_eq!(estimate_text_tokens("你好"), 2);
         assert_eq!(estimate_text_tokens("hi你好"), 3);
+    }
+
+    #[test]
+    fn repeated_estimates_converge_including_tool_schemas() {
+        let messages = [Message::user("x".repeat(39984))];
+        for reported in [5000u64, 20000] {
+            let mut meter = TokenMeter::new();
+            for _ in 0..20 {
+                meter.observe(meter.estimate_prompt(&messages, 1000), reported);
+            }
+            assert!(meter.estimate_prompt(&messages, 1000).abs_diff(reported) <= 2);
+        }
     }
 
     #[test]

@@ -4,10 +4,10 @@
 //! are ANDed, case-insensitive substring matches) but reuses the indexed
 //! engine's doc extraction, scoring, snippets and frame shapes so both paths
 //! rank and render the same matches. Used when the index is unavailable, for
-//! single-char tokens (which the index cannot resolve), or when an indexed
-//! session's events are not covered by the manifest.
+//! single-char queries whose selected sources are not already indexed and
+//! fresh, or when an indexed session's events are not covered by the manifest.
 
-use crate::events::parse_events;
+use crate::events::read_events;
 use crate::extract::extract_docs;
 use crate::output::{elapsed_ms, emit_results, DocMatch, SessionAccum};
 use crate::scoring::score_and_snippet;
@@ -44,35 +44,35 @@ pub fn scan_search(sessions: &[SessionSource], req: &SearchRequest, out: &mut dy
         if !seen.insert(src.session_id.as_str()) {
             continue; // duplicate session id: first wins
         }
-        let Ok(bytes) = std::fs::read(&src.events_path) else { continue };
-        let updated_at = std::fs::metadata(&src.events_path).ok().map(|meta| format_rfc3339_secs(mtime_secs(&meta)));
-        let events = parse_events(&String::from_utf8_lossy(&bytes));
-        let docs = extract_docs(&events);
-        // Same title source as the indexed path: the Title doc text.
-        let title = docs.iter().find(|d| d.field == Field::Title).map(|d| d.text.clone());
-        let mut matches: Vec<DocMatch> = Vec::new();
-        for (order, doc) in docs.iter().enumerate() {
-            if let Some(f) = &fields {
-                if !f.contains(&doc.field) {
-                    continue;
-                }
-            }
-            let Some(core) = score_and_snippet(&doc.text, &tokens, doc.field, updated_at.as_deref(), now_secs) else { continue };
-            matches.push(DocMatch {
-                doc_order: order as u32,
-                seq: doc.seq,
-                field: doc.field,
-                kind: doc.kind.clone(),
-                score: core.score,
-                snippet: core.snippet,
-                snippet_start: core.snippet_start,
-                spans: core.spans,
-            });
-        }
-        if !matches.is_empty() {
-            accums.push(SessionAccum { session_id: src.session_id.clone(), title, updated_at: updated_at.clone(), docs: matches });
+        if let Some(accum) = scan_session(src, &tokens, fields.as_ref(), now_secs) {
+            accums.push(accum);
         }
     }
     emit_results(accums, limit, req.include_within, false, start, out);
     Ok(())
+}
+
+pub(crate) fn scan_session(src: &SessionSource, tokens: &[String], fields: Option<&HashSet<Field>>, now_secs: i64) -> Option<SessionAccum> {
+    let events = read_events(&src.events_path)?;
+    let updated_at = std::fs::metadata(&src.events_path).ok().map(|meta| format_rfc3339_secs(mtime_secs(&meta)));
+    let docs = extract_docs(&events);
+    let title = docs.iter().find(|d| d.field == Field::Title).map(|d| d.text.clone());
+    let mut matches = Vec::new();
+    for (order, doc) in docs.into_iter().enumerate() {
+        if fields.is_some_and(|f| !f.contains(&doc.field)) {
+            continue;
+        }
+        let Some(core) = score_and_snippet(&doc.text, tokens, doc.field, updated_at.as_deref(), now_secs) else { continue };
+        matches.push(DocMatch {
+            doc_order: order as u32,
+            seq: doc.seq,
+            field: doc.field,
+            kind: doc.kind,
+            score: core.score,
+            snippet: core.snippet,
+            snippet_start: core.snippet_start,
+            spans: core.spans,
+        });
+    }
+    (!matches.is_empty()).then(|| SessionAccum { session_id: src.session_id.clone(), title, updated_at, docs: matches })
 }

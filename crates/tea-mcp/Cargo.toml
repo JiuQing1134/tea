@@ -8,6 +8,7 @@ license-file.workspace = true
 tea-protocol = { path = "../tea-protocol" }
 tea-tools = { path = "../tea-tools" }
 tea-config = { path = "../tea-config" }
+tea-runner = { path = "../tea-runner" }
 tokio.workspace = true
 tokio-util.workspace = true
 async-trait.workspace = true

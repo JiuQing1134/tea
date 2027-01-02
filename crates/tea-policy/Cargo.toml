@@ -6,6 +6,8 @@ license-file.workspace = true
 
 [dependencies]
 serde.workspace = true
+# The walker behind `rg`: tells which files a search would read.
+ignore = "0.4"
 
 [dev-dependencies]
 proptest.workspace = true

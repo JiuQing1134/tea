@@ -4,6 +4,7 @@
 use crate::rpc::git_capture;
 use serde_json::{json, Value};
 use std::path::Path;
+use tea_workspace::text_file::diff_text;
 
 #[derive(Default)]
 struct DiffHunkAcc {
@@ -240,7 +241,7 @@ pub fn git_diff_in(root: &Path, scope: Option<&str>) -> Value {
     if !out.status.success() {
         return empty;
     }
-    let mut text = String::from_utf8_lossy(&out.stdout).to_string();
+    let mut text = diff_text(&out.stdout);
     let truncated = truncate_diff_text(&mut text, MAX_DIFF_BYTES);
     let files = parse_unified_diff(&text);
     json!({"scope": scope, "files": files, "truncated": truncated})

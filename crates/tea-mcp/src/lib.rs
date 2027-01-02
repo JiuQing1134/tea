@@ -850,7 +850,7 @@ impl HttpState {
 }
 
 fn spawn_process(name: &str, cfg: &McpServerConfig, notify_tx: broadcast::Sender<String>) -> Result<(Arc<Proc>, tokio::process::Child), String> {
-    let mut cmd = tokio::process::Command::new(&cfg.command);
+    let mut cmd = tokio::process::Command::new(tea_runner::launch::program(&cfg.command));
     cmd.args(&cfg.args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).kill_on_drop(true);
     // Default: do not leak the parent environment (API keys, tokens) to a
     // stdio MCP server. Only the baseline allowlist, explicitly forwarded
@@ -864,6 +864,7 @@ fn spawn_process(name: &str, cfg: &McpServerConfig, notify_tx: broadcast::Sender
             }
         }
     }
+    tea_runner::launch::search_path_only(cmd.as_std_mut());
     for (key, value) in &cfg.env {
         cmd.env(key, value);
     }

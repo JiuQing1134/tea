@@ -382,7 +382,7 @@ pub fn render_session_html(session_id: &str, events: &[Event]) -> String {
                             }
                             call_info.insert(id.clone(), (name.clone(), arguments.clone()));
                         }
-                        Block::ToolResult { .. } | Block::Image { .. } => {}
+                        Block::RedactedReasoning { .. } | Block::ToolResult { .. } | Block::Image { .. } => {}
                     }
                 }
                 if !parts.trim().is_empty() {

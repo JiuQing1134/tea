@@ -119,6 +119,15 @@ pub fn save_cua_config_in(config_dir: &Path, cfg: &CuaConfig) -> Result<(), Stri
     crate::write_private_atomic(&path, &body).map_err(|e| format!("write {}: {e}", path.display()))
 }
 
+/// Change `<config_dir>/cua_config.json` on top of whatever it holds now, so a
+/// setting or grant changed by another process in the meantime survives.
+pub fn update_cua_config_in(config_dir: &Path, change: impl FnOnce(&mut CuaConfig)) -> Result<(), String> {
+    let _lock = crate::ConfigLock::acquire(config_dir).map_err(|e| e.to_string())?;
+    let mut cfg = load_cua_config_in(config_dir);
+    change(&mut cfg);
+    save_cua_config_in(config_dir, &cfg)
+}
+
 fn find_grant<'a>(cfg: &'a CuaConfig, app_id: &str) -> Option<&'a AppGrant> {
     let key = normalize_app_id(app_id);
     if let Some(grant) = cfg.app_grants.get(&key) {
@@ -164,7 +173,7 @@ fn now_string() -> String {
 ///
 /// The key is normalised to lowercase; `granted_at` is stamped with the
 /// current time (`"unix:<secs>"`). Callers persist the config with
-/// [`save_cua_config_in`].
+/// [`update_cua_config_in`].
 pub fn grant_app(cfg: &mut CuaConfig, app_id: &str, app_name: &str, stamp: &str, decision: &str) {
     let key = normalize_app_id(app_id);
     if key.is_empty() {

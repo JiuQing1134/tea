@@ -23,6 +23,7 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
+use tea_workspace::text_file::read_text;
 
 /// Default server key used in injected MCP configs.
 pub const BRIDGE_SERVER_NAME: &str = "tea_harness";
@@ -235,7 +236,7 @@ pub struct SkillEntry {
 }
 
 fn read_skill_dir(dir: &Path) -> Option<(String, String)> {
-    let content = std::fs::read_to_string(dir.join("SKILL.md")).ok()?;
+    let content = read_text(&dir.join("SKILL.md")).ok()?;
     let fallback = dir.file_name().and_then(|s| s.to_str()).unwrap_or("skill");
     Some(tea_context::prompt::parse_skill_md(&content, fallback))
 }
@@ -438,8 +439,7 @@ pub struct RuleEntry {
 }
 
 fn read_capped(path: &Path, cap_chars: usize) -> Option<(String, usize, bool)> {
-    let bytes = std::fs::read(path).ok()?;
-    let text = String::from_utf8_lossy(&bytes).into_owned();
+    let text = read_text(path).ok()?;
     let total = text.chars().count();
     if total > cap_chars {
         let mut s: String = text.chars().take(cap_chars).collect();
@@ -622,7 +622,7 @@ fn plugin_commands(plugin: &str, dir: &Path) -> Vec<CommandEntry> {
     let mut out = Vec::new();
     for path in files {
         let Some(name) = path.file_stem().and_then(|s| s.to_str()).map(str::to_string) else { continue };
-        let description = std::fs::read_to_string(&path)
+        let description = read_text(&path)
             .ok()
             .and_then(|text| text.lines().map(str::trim).find(|l| !l.is_empty()).map(|l| l.trim_start_matches('#').trim().to_string()))
             .unwrap_or_default();

@@ -223,7 +223,7 @@ fn diff_tab_rpc_responses_update_cache_buffer_and_decisions() {
     // change_revert response: sidecar restored the pre-image on disk; the app re-reads the
     // "after" text, reloads the open dirty buffer, marks the change and refreshes git changes.
     std::fs::write(ws.join("src/a.rs"), "before\n").unwrap();
-    h.app.pending.insert("c11".into(), Pending::ChangeRevert { path: "src/a.rs".into() });
+    h.app.pending.insert("c11".into(), Pending::ChangeRevert { path: "src/a.rs".into(), editor: Some("after\n".into()) });
     h.app.handle_msg(
         crate::rpc::UiMsg::Record(json!({"type": "response", "id": "c11", "command": "change_revert", "success": true, "data": {"path": "src/a.rs", "reverted": true, "existed": true}})),
         &h.ctx,

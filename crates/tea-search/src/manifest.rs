@@ -8,12 +8,14 @@
 
 use crate::types::SearchError;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::Path;
 
 /// Manifest schema version written by this crate.
-pub(crate) const MANIFEST_VERSION: u32 = 1;
+/// Version 3 tracks pending assistant calls across sync boundaries. Earlier
+/// indexes may have duplicated those calls and must rebuild on the next sync.
+pub(crate) const MANIFEST_VERSION: u32 = 3;
 /// Manifest file name inside the index directory.
 pub(crate) const MANIFEST_FILE: &str = "manifest.json";
 /// Temporary file used for atomic manifest replacement.
@@ -41,6 +43,8 @@ pub(crate) struct SessionEntry {
     /// Byte offset just past the last complete (`\n`-terminated) line that
     /// has been consumed.
     pub cursor: u64,
+    /// Assistant tool calls already indexed but awaiting a matching tool/call.
+    pub pending_calls: BTreeSet<String>,
     /// Total docs indexed for this session (across all segment chunks).
     pub docs: usize,
     /// Session title (from the title doc), if any.
@@ -55,7 +59,7 @@ pub(crate) struct SessionEntry {
 }
 
 impl Manifest {
-    /// Empty version-1 manifest.
+    /// Empty manifest at the current schema version.
     pub fn empty() -> Self {
         Self { version: MANIFEST_VERSION, sessions: BTreeMap::new() }
     }
@@ -114,6 +118,7 @@ mod tests {
                 size: 10,
                 mtime_ns: 99,
                 cursor: 10,
+                pending_calls: BTreeSet::from(["call_1".to_string()]),
                 docs: 2,
                 title: Some("T".into()),
                 updated_at: Some("2026-01-01T00:00:00Z".into()),

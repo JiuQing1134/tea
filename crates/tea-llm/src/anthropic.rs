@@ -1,11 +1,14 @@
+use crate::claude;
 use crate::provider::*;
+use crate::refused::Refusals;
 use crate::sse::{strict_tool_arguments, SseReader};
 use crate::utf8::Utf8Stream;
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use serde_json::{json, Value};
-use std::collections::HashMap;
-use std::time::Duration;
+use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use tea_protocol::{Block, FinishReason, Role, Usage};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -23,181 +26,50 @@ pub fn build_request(req: &ModelRequest) -> Value {
 /// prompt, the last tool definition, and the last content block of the final
 /// message (Anthropic allows up to 4 breakpoints). Only enable this against
 /// Anthropic's own API — some relays reject the extra field.
-/// Default `max_tokens` the Anthropic adapter sends when the caller gives no
-/// explicit `max_output_tokens`, as a function of the reasoning-effort tier.
-/// The kernel uses this to reserve output room in its compaction threshold
-/// (a request whose input + `max_tokens` exceeds the window is rejected by the
-/// provider, so the threshold must never allow that combination).
-pub fn default_max_tokens_for_effort(effort: Option<&str>) -> u32 {
-    let effort = effort.map(|s| s.trim().to_ascii_lowercase());
-    let tier: u8 = match effort.as_deref() {
-        None | Some("") | Some("off") | Some("none") | Some("default") | Some("auto") => 0,
-        Some("minimal" | "low") => 1,
-        Some("medium") => 2,
-        Some("high") => 3,
-        Some("xhigh") => 4,
-        Some("max") => 5,
-        Some("ultra" | "ultrahigh" | "ultra-high" | "ultra_high") => 6,
-        Some(_) => 3,
-    };
-    match tier {
-        3 => 12288,
-        4 => 20480,
-        5 => 36864,
-        6 => 53248,
-        _ => 8192,
-    }
+pub fn build_request_with_cache(req: &ModelRequest, cache: bool) -> Value {
+    build(req, cache, &HashSet::new())
 }
 
-pub fn build_request_with_cache(req: &ModelRequest, cache: bool) -> Value {
-    // Classify the requested level into a thinking tier. Anthropic's Messages API has a
-    // numeric thinking budget rather than named effort levels, so provider-specific custom
-    // tokens (e.g. a catalog's `tier2` or `very-high`) use the `high` tier instead of being
-    // silently ignored. `none` is accepted as an alias for `off`, and `default`/`auto` are
-    // the provider default (no thinking field, like `None`).
-    let effort = req.reasoning_effort.as_deref().map(|s| s.trim().to_ascii_lowercase());
-    let off = matches!(effort.as_deref(), Some("off") | Some("none"));
-    let tier: u8 = match effort.as_deref() {
-        None | Some("") | Some("off") | Some("none") | Some("default") | Some("auto") => 0,
-        Some("minimal" | "low") => 1,
-        Some("medium") => 2,
-        Some("high") => 3,
-        Some("xhigh") => 4,
-        Some("max") => 5,
-        Some("ultra" | "ultrahigh" | "ultra-high" | "ultra_high") => 6,
-        Some(_) => 3,
-    };
-    // Default max_tokens (used when the caller does not supply one) stays 8192 for the
-    // classic default/low/medium tiers; `high` and above keep 4096 tokens of answer headroom
-    // above the thinking budget (previously `high` sent max_tokens 8192 with a budget of
-    // 8191, leaving a single token for the reply).
-    let default_max_tokens = default_max_tokens_for_effort(req.reasoning_effort.as_deref());
-    let max_tokens = req.max_output_tokens.unwrap_or(default_max_tokens);
-    // Extended thinking (Anthropic requires max_tokens > budget_tokens and a
-    // budget of at least 1024 tokens; temperature must be omitted while
-    // thinking is enabled). Decide this before serializing the history so
-    // replayed thinking blocks can be validated against it.
-    let thinking_budget: Option<u32> = match tier {
-        1 => Some(1024),
-        2 => Some(4096),
-        3 => Some(8192.min(max_tokens.saturating_sub(1))),
-        4 => Some(16384.min(max_tokens.saturating_sub(1))),
-        5 => Some(32768.min(max_tokens.saturating_sub(1))),
-        6 => Some(49152.min(max_tokens.saturating_sub(1))),
-        _ => None,
-    };
-    let thinking_enabled = thinking_budget.is_some_and(|budget| max_tokens > 1024 && max_tokens > budget);
+/// Identifies thinking by what the provider has signed or encrypted.
+fn mark(secret: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    secret.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// `refused`: thinking that the API does not want back, by its mark.
+fn build(req: &ModelRequest, cache: bool, refused: &HashSet<u64>) -> Value {
+    let settings = claude::settings(&req.model, req.reasoning_effort.as_deref(), req.max_output_tokens);
+    let mut thinking = settings.thinking;
+    // Claude takes thinking back only with its signature. Other providers of
+    // this API may send it without one, and get it back while it is off.
+    let unsigned = claude::Claude::named(&req.model).is_none() && !thinking.as_ref().is_some_and(|thinking| thinking["type"] == "enabled");
     let mut system = String::new();
-    let mut messages = Vec::new();
+    let mut messages: Vec<Value> = Vec::new();
     for m in &req.messages {
-        match m.role {
+        let (role, blocks) = match m.role {
             Role::System => {
                 if !system.is_empty() {
                     system.push('\n');
                 }
                 system.push_str(&m.text());
+                continue;
             }
-            Role::User => {
-                let mut blocks = Vec::new();
-                for b in &m.content {
-                    match b {
-                        Block::Text { text } => {
-                            if !text.is_empty() {
-                                blocks.push(json!({"type": "text", "text": text}));
-                            }
-                        }
-                        Block::ToolResult { call_id, content, is_error } => {
-                            let c = content.iter().filter_map(|x| x.as_text()).collect::<Vec<_>>().join("");
-                            let images: Vec<(&str, &str)> = content
-                                .iter()
-                                .filter_map(|b| match b {
-                                    Block::Image { media_type, data } if !data.is_empty() => Some((media_type.as_str(), data.as_str())),
-                                    _ => None,
-                                })
-                                .collect();
-                            if images.is_empty() {
-                                // Text-only results keep the plain string content shape.
-                                blocks.push(json!({
-                                    "type": "tool_result",
-                                    "tool_use_id": call_id,
-                                    "content": c,
-                                    "is_error": is_error
-                                }));
-                            } else {
-                                // Multimodal tool result: Anthropic accepts content blocks
-                                // inside `tool_result` (text first when non-empty, then images).
-                                let mut parts: Vec<Value> = Vec::with_capacity(images.len() + 1);
-                                if !c.is_empty() {
-                                    parts.push(json!({"type": "text", "text": c}));
-                                }
-                                for (media_type, data) in images {
-                                    parts.push(json!({
-                                        "type": "image",
-                                        "source": {"type": "base64", "media_type": media_type, "data": data}
-                                    }));
-                                }
-                                blocks.push(json!({
-                                    "type": "tool_result",
-                                    "tool_use_id": call_id,
-                                    "content": parts,
-                                    "is_error": is_error
-                                }));
-                            }
-                        }
-                        Block::Image { media_type, data } if !data.is_empty() => {
-                            blocks.push(json!({
-                                "type": "image",
-                                "source": {"type": "base64", "media_type": media_type, "data": data}
-                            }));
-                        }
-                        _ => {}
-                    }
-                }
-                if blocks.is_empty() {
-                    blocks.push(json!({"type": "text", "text": ""}));
-                }
-                messages.push(json!({"role": "user", "content": blocks}));
-            }
-            Role::Assistant => {
-                let mut blocks = Vec::new();
-                for b in &m.content {
-                    match b {
-                        Block::Text { text } => {
-                            if !text.is_empty() {
-                                blocks.push(json!({"type": "text", "text": text}));
-                            }
-                        }
-                        Block::Reasoning { text, signature } => {
-                            // Anthropic requires every replayed thinking block to carry
-                            // its signature. With thinking enabled, drop unsigned partial
-                            // reasoning (e.g. persisted after a cancelled stream) instead
-                            // of sending a request the API rejects with 400.
-                            let signed = signature.as_deref().is_some_and(|s| !s.is_empty());
-                            if thinking_enabled && !signed {
-                                continue;
-                            }
-                            let mut o = json!({"type": "thinking", "thinking": text});
-                            if let Some(sig) = signature {
-                                o["signature"] = json!(sig);
-                            }
-                            blocks.push(o);
-                        }
-                        Block::ToolCall { id, name, arguments } => {
-                            blocks.push(json!({"type": "tool_use", "id": id, "name": name, "input": arguments}));
-                        }
-                        _ => {}
-                    }
-                }
-                if blocks.is_empty() {
-                    blocks.push(json!({"type": "text", "text": ""}));
-                }
-                messages.push(json!({"role": "assistant", "content": blocks}));
-            }
+            Role::User => ("user", user_blocks(&m.content)),
+            Role::Assistant => ("assistant", assistant_blocks(&m.content, unsigned, refused)),
+        };
+        // Nothing may be left of a reply that was stopped while the model was
+        // thinking. Messages of the same role may follow each other.
+        if !blocks.is_empty() {
+            messages.push(json!({"role": role, "content": blocks}));
         }
+    }
+    if claude::turn_starts_with_thinking(&req.model) && !turn_has_its_thinking(&messages) {
+        thinking = None;
     }
     let mut body = json!({
         "model": req.model,
-        "max_tokens": max_tokens,
+        "max_tokens": settings.max_tokens,
         "messages": messages,
         "stream": true
     });
@@ -235,19 +107,91 @@ pub fn build_request_with_cache(req: &ModelRequest, cache: bool) -> Value {
             }
         }
     }
-    if thinking_enabled {
-        if let Some(budget) = thinking_budget {
-            body["thinking"] = json!({"type": "enabled", "budget_tokens": budget});
-        }
-    } else if off {
-        body["thinking"] = json!({"type": "disabled"});
+    if let Some(thinking) = thinking {
+        body["thinking"] = thinking;
     }
-    if !thinking_enabled {
-        if let Some(t) = req.temperature {
-            body["temperature"] = json!(t);
-        }
+    if let Some(effort) = settings.effort {
+        body["output_config"] = json!({"effort": effort});
+    }
+    if let Some(temperature) = req.temperature.filter(|_| settings.temperature) {
+        body["temperature"] = json!(temperature);
     }
     body
+}
+
+/// A text, unless there is nothing in it. The API refuses those.
+fn text_block(text: &str) -> Option<Value> {
+    (!text.trim().is_empty()).then(|| json!({"type": "text", "text": text}))
+}
+
+fn image_block(media_type: &str, data: &str) -> Option<Value> {
+    (!data.is_empty()).then(|| json!({"type": "image", "source": {"type": "base64", "media_type": media_type, "data": data}}))
+}
+
+fn user_blocks(content: &[Block]) -> Vec<Value> {
+    let block = |block: &Block| match block {
+        Block::Text { text } => text_block(text),
+        Block::Image { media_type, data } => image_block(media_type, data),
+        Block::ToolResult { call_id, content, is_error } => {
+            let text: String = content.iter().filter_map(Block::as_text).collect();
+            let images: Vec<Value> = content
+                .iter()
+                .filter_map(|block| match block {
+                    Block::Image { media_type, data } => image_block(media_type, data),
+                    _ => None,
+                })
+                .collect();
+            let content = if images.is_empty() { json!(text) } else { text_block(&text).into_iter().chain(images).collect() };
+            Some(json!({"type": "tool_result", "tool_use_id": call_id, "content": content, "is_error": is_error}))
+        }
+        _ => None,
+    };
+    content.iter().filter_map(block).collect()
+}
+
+/// `unsigned`: whether thinking without a signature is sent back too.
+fn assistant_blocks(content: &[Block], unsigned: bool, refused: &HashSet<u64>) -> Vec<Value> {
+    let block = |block: &Block| match block {
+        Block::Text { text } => text_block(text),
+        Block::Reasoning { text, signature } => match signature.as_deref().filter(|signature| !signature.is_empty()) {
+            Some(signature) => (!refused.contains(&mark(signature))).then(|| json!({"type": "thinking", "thinking": text, "signature": signature})),
+            None => unsigned.then(|| {
+                let mut block = json!({"type": "thinking", "thinking": text});
+                if let Some(signature) = signature {
+                    block["signature"] = json!(signature);
+                }
+                block
+            }),
+        },
+        Block::RedactedReasoning { data } => (!refused.contains(&mark(data))).then(|| json!({"type": "redacted_thinking", "data": data})),
+        Block::ToolCall { id, name, arguments } => Some(json!({"type": "tool_use", "id": id, "name": name, "input": arguments})),
+        _ => None,
+    };
+    let mut blocks: Vec<Value> = content.iter().filter_map(block).collect();
+    // The API refuses a reply that ends with thinking. One that was stopped or cut off can.
+    while blocks.last().is_some_and(|block| matches!(block["type"].as_str(), Some("thinking" | "redacted_thinking"))) {
+        blocks.pop();
+    }
+    blocks
+}
+
+/// Whether the replies since the user last wrote something begin with thinking.
+/// They do not after the start of a turn was folded into a summary.
+fn turn_has_its_thinking(messages: &[Value]) -> bool {
+    let has_results = |message: &Value| message["content"].as_array().is_some_and(|blocks| blocks.iter().any(|block| block["type"] == "tool_result"));
+    let mut first_reply = None;
+    let mut rest = messages;
+    loop {
+        let from_user = rest.iter().rev().take_while(|message| message["role"] == "user").count();
+        let (before, from_user) = rest.split_at(rest.len() - from_user);
+        if !from_user.is_empty() && !from_user.iter().any(has_results) {
+            break;
+        }
+        let Some((reply, before)) = before.split_last() else { break };
+        first_reply = Some(reply);
+        rest = before;
+    }
+    first_reply.is_none_or(|reply| matches!(reply["content"][0]["type"].as_str(), Some("thinking" | "redacted_thinking")))
 }
 
 #[derive(Default)]
@@ -265,8 +209,19 @@ impl AnthropicStreamState {
 
     pub fn feed_event(&mut self, event_name: &str, data: &str) -> Vec<StreamEvent> {
         let mut out = Vec::new();
-        let Ok(v) = serde_json::from_str::<Value>(data.trim()) else { return out };
+        if matches!(event_name, "ping" | "keepalive") || (event_name.is_empty() && data.trim().is_empty()) {
+            return out;
+        }
+        let Ok(v @ Value::Object(_)) = serde_json::from_str::<Value>(data.trim()) else {
+            return self.fail("invalid Anthropic stream event");
+        };
         let typ = v.get("type").and_then(|x| x.as_str()).unwrap_or(event_name);
+        if event_name == "error" || typ == "error" || v.get("error").is_some_and(|e| !e.is_null()) {
+            return self.fail(data);
+        }
+        if self.finished {
+            return out;
+        }
         match typ {
             "message_start" => {
                 if let Some(u) = v.pointer("/message/usage") {
@@ -276,6 +231,9 @@ impl AnthropicStreamState {
             "content_block_start" => {
                 let idx = v.get("index").and_then(|x| x.as_u64()).unwrap_or(0);
                 let cb = &v["content_block"];
+                if let (Some("redacted_thinking"), Some(data)) = (cb["type"].as_str(), cb["data"].as_str()) {
+                    out.push(StreamEvent::RedactedReasoning { data: data.to_string() });
+                }
                 if cb.get("type").and_then(|x| x.as_str()) == Some("tool_use") {
                     let id = cb.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
                     let name = cb.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string();
@@ -335,6 +293,8 @@ impl AnthropicStreamState {
                     let raw = if args.trim().is_empty() && empty_initial { "{}" } else { args.as_str() };
                     let arguments = strict_tool_arguments(raw);
                     out.push(StreamEvent::tool_call_done(id, name, arguments));
+                } else {
+                    out.push(StreamEvent::BlockEnd);
                 }
             }
             "message_delta" => {
@@ -347,13 +307,10 @@ impl AnthropicStreamState {
                 }
             }
             "message_stop" => {
-                if !self.finished {
-                    out.push(StreamEvent::Finish { reason: FinishReason::Stop, raw: None });
-                    self.finished = true;
+                if !self.pending.is_empty() {
+                    return self.fail("message stopped with an incomplete tool block");
                 }
-            }
-            "error" => {
-                self.error = Some(data.to_string());
+                out.push(StreamEvent::Finish { reason: FinishReason::Stop, raw: None });
                 self.finished = true;
             }
             _ => {}
@@ -361,12 +318,18 @@ impl AnthropicStreamState {
         out
     }
 
+    fn fail(&mut self, message: &str) -> Vec<StreamEvent> {
+        self.pending.clear();
+        self.error = Some(message.to_string());
+        self.finished = true;
+        Vec::new()
+    }
+
     pub fn finish(&mut self) -> Vec<StreamEvent> {
         if self.finished {
             return Vec::new();
         }
-        self.finished = true;
-        vec![StreamEvent::Finish { reason: FinishReason::Stop, raw: None }]
+        self.fail("unexpected EOF before message_stop or stop_reason")
     }
 
     pub fn take_error(&mut self) -> Option<String> {
@@ -381,10 +344,10 @@ impl AnthropicStreamState {
 fn map_stop(raw: &str) -> FinishReason {
     match raw {
         "end_turn" | "stop_sequence" => FinishReason::Stop,
-        "max_tokens" => FinishReason::Length,
+        "max_tokens" | "model_context_window_exceeded" => FinishReason::Length,
         "tool_use" => FinishReason::ToolCalls,
         "refusal" => FinishReason::ContentFilter,
-        _ => FinishReason::Stop,
+        _ => FinishReason::Error,
     }
 }
 
@@ -414,27 +377,43 @@ pub struct AnthropicProvider {
     /// `x-opencode-session` value: `Some` only for the OpenCode Go gateway,
     /// which uses a stable per-conversation id for routing and prompt caching.
     opencode_session: Option<String>,
+    refusals: Refusals,
+    /// Thinking that belongs to a conversation as it was before it was
+    /// shortened or edited.
+    refused_thinking: Mutex<HashSet<u64>>,
     client: reqwest::Client,
 }
 
 impl AnthropicProvider {
     pub fn new(base_url: impl Into<String>, api_key: impl Into<String>) -> Self {
         let base_url = base_url.into().trim_end_matches('/').to_string();
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(600))
-            .connect_timeout(Duration::from_secs(20))
-            // Drop pooled keep-alive connections that may have been closed by
-            // a relay/NAT while idle instead of reusing a dead socket.
-            .pool_idle_timeout(Some(Duration::from_secs(10)))
-            .tcp_keepalive(Some(Duration::from_secs(30)))
-            .redirect(reqwest::redirect::Policy::none())
-            .user_agent(concat!("tea/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .unwrap_or_default();
+        let client = streaming_client(LONGEST_SILENCE);
         let prompt_cache = base_url.contains("api.anthropic.com");
         let commandcode_session = crate::provider::commandcode_session_id_for(&base_url);
         let opencode_session = crate::provider::opencode_session_id_for(&base_url);
-        Self { base_url, api_key: api_key.into(), auth_bearer: false, prompt_cache, commandcode_session, opencode_session, client }
+        let (refusals, refused_thinking) = Default::default();
+        Self { base_url, api_key: api_key.into(), auth_bearer: false, prompt_cache, commandcode_session, opencode_session, refusals, refused_thinking, client }
+    }
+
+    fn refused_thinking(&self) -> MutexGuard<'_, HashSet<u64>> {
+        self.refused_thinking.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Learn from a request that was refused. Whether it helps to send it again.
+    ///
+    /// The newest models check that nothing before their thinking has changed,
+    /// which folding a long conversation does. Without the thinking there is
+    /// nothing to check.
+    fn learn(&self, sent: &Value, error: &str) -> bool {
+        let lower = error.to_ascii_lowercase();
+        if !(lower.contains("thinking") && (lower.contains("signature") || lower.contains("cannot be modified"))) {
+            return self.refusals.learn(sent, error);
+        }
+        let messages = sent["messages"].as_array().into_iter().flatten();
+        let blocks = messages.flat_map(|message| message["content"].as_array().into_iter().flatten());
+        let marks: Vec<u64> = blocks.filter_map(|block| block["signature"].as_str().or(block["data"].as_str())).map(mark).collect();
+        self.refused_thinking().extend(&marks);
+        !marks.is_empty()
     }
 
     /// Override the `CommandCode-Session-Id` header value (`None` disables it).
@@ -481,37 +460,27 @@ impl Provider for AnthropicProvider {
     async fn stream(&self, req: ModelRequest, cancel: CancellationToken) -> Result<EventStream, LlmError> {
         crate::models::validate_base_url(&self.base_url).map_err(LlmError::BadRequest)?;
         let url = self.messages_url();
-        let body = build_request_with_cache(&req, self.prompt_cache);
         if cancel.is_cancelled() {
             return Err(crate::cancelled_error());
         }
-        let mut http = self.client.post(&url);
-        http = if self.auth_bearer { http.header("Authorization", format!("Bearer {}", self.api_key)) } else { http.header("x-api-key", &self.api_key) };
-        if let Some(session) = &self.commandcode_session {
-            http = http.header(crate::provider::COMMANDCODE_SESSION_HEADER, session);
-        }
-        if let Some(session) = &self.opencode_session {
-            http = http.header(crate::provider::OPENCODE_SESSION_HEADER, session);
-        }
-        let send =
-            http.header("anthropic-version", "2023-06-01").header("content-type", "application/json").header("accept", "text/event-stream").json(&body).send();
-        // Race the HTTP connect/response wait against cancellation so Stop
-        // takes effect immediately instead of waiting for the response or the
-        // client timeout.
-        let resp = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Err(crate::cancelled_error()),
-            r = send => r.map_err(|e| transport_or_timeout(&e))?,
+        let resp = loop {
+            let mut body = build(&req, self.prompt_cache, &self.refused_thinking());
+            self.refusals.apply(&mut body);
+            let mut http = self.client.post(&url);
+            http = if self.auth_bearer { http.header("Authorization", format!("Bearer {}", self.api_key)) } else { http.header("x-api-key", &self.api_key) };
+            if let Some(session) = &self.commandcode_session {
+                http = http.header(crate::provider::COMMANDCODE_SESSION_HEADER, session);
+            }
+            if let Some(session) = &self.opencode_session {
+                http = http.header(crate::provider::OPENCODE_SESSION_HEADER, session);
+            }
+            http = http.header("anthropic-version", "2023-06-01").header("content-type", "application/json").header("accept", "text/event-stream");
+            match send(http.json(&body), &cancel).await? {
+                Ok(resp) => break resp,
+                Err((400, error)) if self.learn(&body, &error) => {}
+                Err((status, error)) => return Err(classify_http_status(status, &error)),
+            }
         };
-        let status = resp.status();
-        if !status.is_success() {
-            let text = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => return Err(crate::cancelled_error()),
-                t = resp.text() => t.unwrap_or_default(),
-            };
-            return Err(classify_http_status(status.as_u16(), &text));
-        }
         let (tx, rx) = mpsc::channel::<Result<StreamEvent, LlmError>>(256);
         tokio::spawn(async move {
             let mut stream = resp.bytes_stream();
@@ -525,6 +494,7 @@ impl Provider for AnthropicProvider {
                         let _ = tx.send(Err(crate::cancelled_error())).await;
                         return;
                     }
+                    _ = tx.closed() => return,
                     chunk = stream.next() => {
                         match chunk {
                             None => break,
@@ -573,8 +543,10 @@ impl Provider for AnthropicProvider {
         Ok(stream_from_receiver(rx))
     }
 
-    fn capabilities(&self, _model: &str) -> ModelCaps {
-        crate::caps::anthropic_caps()
+    fn capabilities(&self, model: &str) -> ModelCaps {
+        let context_window = crate::caps::context_window_for_model(model);
+        let caps = crate::caps::anthropic_caps();
+        ModelCaps { context_window: context_window.or(caps.context_window), max_output: Some(claude::default_max_tokens(model, None).into()), ..caps }
     }
 }
 
@@ -819,7 +791,7 @@ mod tests {
     #[test]
     fn request_builder_roundtrips_thinking_signature() {
         let req = ModelRequest {
-            model: "claude-test".into(),
+            model: "glm-5.3".into(),
             messages: vec![
                 Message::system("sys"),
                 Message::user("hi"),
@@ -839,6 +811,26 @@ mod tests {
         assert_eq!(blocks[0]["thinking"], "why");
         assert_eq!(blocks[0]["signature"], "sig123");
         assert_eq!(blocks[1]["type"], "tool_use");
+    }
+
+    /// A reply may have been stopped, or cut off, between the thinking and the answer.
+    #[test]
+    fn a_reply_that_ends_with_thinking_is_sent_without_that_thinking() {
+        let thinking = || Block::Reasoning { text: "hm".into(), signature: Some("sig".into()) };
+        let hidden = || Block::RedactedReasoning { data: "secret".into() };
+        for model in ["claude-opus-5-6", "claude-sonnet-4-5", "glm-5.3"] {
+            let sent = |reply: Vec<Block>| {
+                let messages = vec![Message::user("one"), Message::assistant(reply), Message::user("two")];
+                let req = ModelRequest { model: model.into(), messages, tools: vec![], max_output_tokens: Some(64), temperature: None, reasoning_effort: None };
+                let body = build_request(&req);
+                let kinds = |message: &Value| message["content"].as_array().unwrap().iter().map(|block| block["type"].clone()).collect::<Vec<_>>();
+                body["messages"].as_array().unwrap().iter().map(kinds).collect::<Vec<_>>()
+            };
+            assert_eq!(sent(vec![thinking()]), [["text"], ["text"]], "{model}");
+            assert_eq!(sent(vec![thinking(), hidden()]), [["text"], ["text"]], "{model}");
+            assert_eq!(sent(vec![thinking(), Block::text("part"), thinking()]), [vec!["text"], vec!["thinking", "text"], vec!["text"]], "{model}");
+            assert_eq!(sent(vec![hidden(), Block::text("all")]), [vec!["text"], vec!["redacted_thinking", "text"], vec!["text"]], "{model}");
+        }
     }
 
     /// One-shot local server that records the request head and answers 401.
@@ -869,7 +861,7 @@ mod tests {
 
     fn effort_req(effort: Option<&str>, max_output_tokens: Option<u32>) -> ModelRequest {
         ModelRequest {
-            model: "claude-test".into(),
+            model: "glm-5.3".into(),
             messages: vec![Message::user("hi")],
             tools: vec![],
             max_output_tokens,
@@ -1023,7 +1015,7 @@ mod tests {
             },
         ];
         let req = |effort: Option<&str>| ModelRequest {
-            model: "claude-test".into(),
+            model: "glm-5.3".into(),
             messages: history.clone(),
             tools: vec![],
             max_output_tokens: Some(8192),

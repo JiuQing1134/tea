@@ -9,6 +9,9 @@ use std::collections::BTreeSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use tea_workspace::lock::{acquire_workspace_lock, default_lock_timeout, FileLockGuard};
+use tea_workspace::text_file::diff_text;
 
 pub const AGENT_BRANCH_PREFIX: &str = "tea/agent-";
 const MAX_PATCH_BYTES: usize = 20 * 1024 * 1024;
@@ -25,6 +28,8 @@ pub struct CreatedWorktree {
 fn git_command(dir: &Path, args: &[&str]) -> Command {
     let mut c = Command::new("git");
     c.arg("-C").arg(dir).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    // `git status` would otherwise lock the index of an agent that is using git itself.
+    c.env("GIT_OPTIONAL_LOCKS", "0");
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -65,6 +70,15 @@ pub fn repo_root(cwd: &Path) -> Option<PathBuf> {
     }
 }
 
+/// Where `cwd` is in its repository: empty at the top, otherwise like `packages/app`.
+pub fn folder_in_repo(cwd: &Path) -> Result<String, String> {
+    let out = git_run(cwd, &["rev-parse", "--show-prefix"])?;
+    if !out.status.success() {
+        return Err(format!("git rev-parse failed: {}", stderr_trim(&out)));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim_end_matches(['\r', '\n']).trim_end_matches('/').to_string())
+}
+
 /// True when `cwd` is inside a git repository that has at least one commit (so a
 /// worktree can be created from HEAD).
 pub fn worktree_supported(cwd: &Path) -> bool {
@@ -97,45 +111,88 @@ fn ensure_tea_excluded(repo: &Path) {
         return;
     }
     let exclude = info.join("exclude");
-    let existing = std::fs::read_to_string(&exclude).unwrap_or_default();
-    if existing.lines().any(|l| l.trim() == ".tea/") {
+    // The other lines are the user's, in any encoding.
+    let existing = match std::fs::read(&exclude) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(_) => return,
+    };
+    if existing.split(|b| *b == b'\n').any(|line| line.trim_ascii() == b".tea/") {
         return;
     }
-    let mut next = existing;
-    if !next.is_empty() && !next.ends_with('\n') {
-        next.push('\n');
+    let separator = if existing.is_empty() || existing.ends_with(b"\n") { "" } else { "\n" };
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&exclude) {
+        let _ = file.write_all(format!("{separator}.tea/\n").as_bytes());
     }
-    next.push_str(".tea/\n");
-    let _ = std::fs::write(&exclude, next);
 }
 
 /// Create an isolated worktree for one agent. `wt_id` is a short filename/branch-safe
 /// identifier (e.g. `agent_1a2b3c4d`).
 pub fn create_worktree(cwd: &Path, wt_id: &str) -> Result<CreatedWorktree, String> {
     let repo = repo_root(cwd).ok_or_else(|| "workspace is not inside a git repository".to_string())?;
+    let parent = repo.join(".tea").join("worktrees").join("agents");
+    create_worktree_in(repo, &parent, wt_id, &format!("{AGENT_BRANCH_PREFIX}{wt_id}"))
+}
+
+/// Check out the current commit of `repo` in `<parent>/<wt_id>`, on the new branch `branch`.
+pub fn create_worktree_in(repo: PathBuf, parent: &Path, wt_id: &str, branch: &str) -> Result<CreatedWorktree, String> {
     ensure_tea_excluded(&repo);
     let base_ref = head_commit(&repo)?;
-    let parent = repo.join(".tea").join("worktrees").join("agents");
-    std::fs::create_dir_all(&parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+    std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
     let path = parent.join(wt_id);
     if path.exists() {
         return Err(format!("worktree path already exists: {}", path.display()));
     }
-    let branch = format!("{AGENT_BRANCH_PREFIX}{wt_id}");
     let path_s = path.to_string_lossy().to_string();
-    let out = git_run(&repo, &["worktree", "add", "-b", &branch, &path_s, "HEAD"])?;
+    let out = git_run(&repo, &["worktree", "add", "-b", branch, &path_s, "HEAD"])?;
     if !out.status.success() {
         let _ = std::fs::remove_dir_all(&path);
         return Err(format!("git worktree add failed: {}", stderr_trim(&out)));
     }
-    Ok(CreatedWorktree { worktree_id: wt_id.to_string(), repo_root: repo, path, branch, base_ref })
+    Ok(CreatedWorktree { worktree_id: wt_id.to_string(), repo_root: repo, path, branch: branch.to_string(), base_ref })
+}
+
+fn branch_exists(repo: &Path, branch: &str) -> Result<bool, String> {
+    Ok(git_run(repo, &["rev-parse", "-q", "--verify", &format!("refs/heads/{branch}")])?.status.success())
+}
+
+/// How many commits nothing leads to any more once the worktree and `branch` are gone. An
+/// agent may commit on its branch, on another one or on none at all. An empty `branch`
+/// means that it stays.
+pub fn commits_only_here(repo: &Path, wt_path: &Path, branch: &str) -> Result<u64, String> {
+    let branch_ref = format!("refs/heads/{branch}");
+    let mut args = vec!["rev-list", "--count"];
+    let head = head_commit(wt_path).unwrap_or_default();
+    if !head.is_empty() {
+        args.push(&head);
+    }
+    if !branch.is_empty() && branch_exists(repo, branch)? {
+        args.push(&branch_ref);
+    }
+    if args.len() == 2 {
+        return Ok(0);
+    }
+    let except = format!("--exclude={branch}");
+    args.push("--not");
+    if !branch.is_empty() {
+        args.push(&except);
+    }
+    args.extend(["--branches", "--tags", "--remotes", "HEAD"]);
+    let out = git_run(repo, &args)?;
+    String::from_utf8_lossy(&out.stdout).trim().parse().map_err(|_| format!("git rev-list failed: {}", stderr_trim(&out)))
 }
 
 /// Remove a worktree and its Tea branch. With `force`, dirty worktrees are removed too.
 /// The branch is deleted with the safe `git branch -d` unless `force_branch_delete` is set
-/// (reserved for rolling back a failed spawn), so unmerged work is never silently lost
+/// (the caller knows that no work is lost), so unmerged work is never silently lost
 /// (matching Orca's verified-merged branch cleanup).
 pub fn remove_worktree(repo: &Path, wt_path: &Path, branch: &str, force: bool, force_branch_delete: bool) -> Result<bool, String> {
+    if !force && wt_path.is_dir() {
+        let lost = commits_only_here(repo, wt_path, "")?;
+        if lost > 0 {
+            return Err(format!("the worktree has {lost} commit(s) that are on no branch; give them a branch, or pass force to lose them"));
+        }
+    }
     let path_s = wt_path.to_string_lossy().to_string();
     let mut args: Vec<&str> = vec!["worktree", "remove"];
     if force {
@@ -144,7 +201,7 @@ pub fn remove_worktree(repo: &Path, wt_path: &Path, branch: &str, force: bool, f
     args.push(&path_s);
     let out = git_run(repo, &args)?;
     if !out.status.success() {
-        if !force {
+        if !force && wt_path.exists() {
             return Err(format!("git worktree remove failed (worktree has uncommitted changes; inspect the diff or pass force): {}", stderr_trim(&out)));
         }
         // Files can be locked on Windows (e.g. an agent still using the directory): keep the
@@ -171,7 +228,7 @@ pub fn remove_worktree(repo: &Path, wt_path: &Path, branch: &str, force: bool, f
     }
     let flag = if force_branch_delete { "-D" } else { "-d" };
     let deleted = git_run(repo, &["branch", flag, branch])?;
-    if deleted.status.success() {
+    if deleted.status.success() || !branch_exists(repo, branch)? {
         Ok(true)
     } else if force_branch_delete {
         Err(format!("worktree removed but deleting branch {branch} failed: {}", stderr_trim(&deleted)))
@@ -224,32 +281,90 @@ pub fn changed_paths(wt_path: &Path, base_ref: &str) -> Vec<String> {
     set.into_iter().collect()
 }
 
-/// Complete worktree delta against `base_ref` (the commit the worktree branched from):
-/// stages the current tree (`git add -A`) and diffs the index against `base_ref`, so both
-/// uncommitted edits and commits made on the agent branch are included.
+/// What an agent changed itself, also while main is being merged into its worktree.
+pub(crate) fn own_changes(wt_path: &Path, main_repo: &Path, base_ref: &str) -> Vec<String> {
+    let merging = git_run(wt_path, &["rev-parse", "-q", "--verify", "MERGE_HEAD"]);
+    if !merging.is_ok_and(|out| out.status.success()) {
+        return changed_paths(wt_path, &agent_delta_base(wt_path, main_repo, base_ref));
+    }
+    let Ok(out) = git_run(wt_path, &["diff", "--name-only", "-z", "MERGE_HEAD"]) else { return Vec::new() };
+    let files: BTreeSet<String> =
+        out.stdout.split(|b| *b == 0).filter(|name| !name.is_empty()).map(|name| String::from_utf8_lossy(name).into_owned()).collect();
+    files.into_iter().collect()
+}
+
+/// A copy of a worktree's index, deleted again when it is dropped. Looking at a worktree
+/// must not disturb whoever works in it, and may use git there right now.
+struct IndexCopy(PathBuf);
+
+impl IndexCopy {
+    fn of(wt_path: &Path) -> Result<Self, String> {
+        static COUNT: AtomicU64 = AtomicU64::new(0);
+        let name = format!("tea-index-{}-{}", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed));
+        let [index, copy] = ["index", &name].map(|file| {
+            let out = git_run(wt_path, &["rev-parse", "--git-path", file])?;
+            if !out.status.success() {
+                return Err(format!("git rev-parse failed: {}", stderr_trim(&out)));
+            }
+            Ok(wt_path.join(String::from_utf8_lossy(&out.stdout).trim_end_matches(['\r', '\n'])))
+        });
+        let (index, copy) = (index?, Self(copy?));
+        std::fs::copy(&index, &copy.0).map_err(|e| format!("copy {}: {e}", index.display()))?;
+        Ok(copy)
+    }
+}
+
+impl Drop for IndexCopy {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Everything in a worktree that differs from `base_ref`: commits, uncommitted edits and
+/// new files. `options` are more options for `git diff`.
+pub fn worktree_delta(wt_path: &Path, base_ref: &str, options: &[&str]) -> Result<Vec<u8>, String> {
+    let index = IndexCopy::of(wt_path)?;
+    let run = |args: &[&str]| {
+        let out = git_command(wt_path, args).env("GIT_INDEX_FILE", &index.0).output().map_err(|e| format!("failed to run git: {e}"))?;
+        if out.status.success() {
+            Ok(out.stdout)
+        } else {
+            Err(format!("git could not compare the worktree: {}", stderr_trim(&out)))
+        }
+    };
+    // `git diff` leaves out files that the index does not name.
+    run(&["add", "--all", "--intent-to-add"])?;
+    let base = if base_ref.is_empty() { "HEAD" } else { base_ref };
+    run(&[&["-c", "core.quotepath=false", "diff", "--no-ext-diff", "--no-color"], options, &[base, "--"]].concat())
+}
+
+/// The uncommitted changes of files that git knows.
+pub fn tracked_diff(dir: &Path) -> Result<Vec<u8>, String> {
+    let out = git_run(dir, &["-c", "core.quotepath=false", "diff", "--no-ext-diff", "--no-color", "HEAD"])?;
+    if out.status.success() {
+        Ok(out.stdout)
+    } else {
+        Err(format!("git diff failed: {}", stderr_trim(&out)))
+    }
+}
+
+/// Complete worktree delta against `base_ref` (the commit the worktree branched from), as
+/// text to read. A patch for `git apply` needs the bytes of [`worktree_delta`].
 pub fn diff_worktree(wt_path: &Path, base_ref: &str) -> Result<String, String> {
     ensure_no_in_progress_merge(wt_path)?;
-    let base = if base_ref.is_empty() { "HEAD" } else { base_ref };
-    let add = git_run(wt_path, &["add", "-A"])?;
-    if !add.status.success() {
-        return Err(format!("git add in agent worktree failed: {}", stderr_trim(&add)));
-    }
-    let diff = git_run(wt_path, &["diff", "--cached", "--binary", "--no-ext-diff", "--no-color", base])?;
-    if !diff.status.success() {
-        return Err(format!("git diff in agent worktree failed: {}", stderr_trim(&diff)));
-    }
-    Ok(String::from_utf8_lossy(&diff.stdout).into_owned())
+    worktree_delta(wt_path, base_ref, &["--binary"]).map(|diff| diff_text(&diff))
 }
 
 /// Apply a worktree's complete delta to the main repository as an unstaged patch.
 /// Refuses unless the main workspace has no tracked staged/unstaged changes and the
-/// patch passes `git apply --check` (conflicts leave both sides untouched).
+/// patch passes `git apply --check` (conflicts leave both sides untouched). `repo` is its
+/// top folder: further down, `git apply` skips what lies outside and reports success.
 pub fn apply_worktree(repo: &Path, wt_path: &Path, base_ref: &str) -> Result<(), String> {
     if !wt_path.is_dir() {
         return Err(format!("agent worktree does not exist: {}", wt_path.display()));
     }
     ensure_no_in_progress_merge(wt_path)?;
-    let base = if base_ref.is_empty() { "HEAD" } else { base_ref };
+    let _turn = landing_turn(repo, default_lock_timeout())?;
     for args in [["diff", "--quiet"].as_slice(), ["diff", "--cached", "--quiet"].as_slice()] {
         let clean = git_run(repo, args)?;
         if clean.status.code() == Some(1) {
@@ -259,25 +374,18 @@ pub fn apply_worktree(repo: &Path, wt_path: &Path, base_ref: &str) -> Result<(),
             return Err(format!("git {} failed: {}", args.join(" "), stderr_trim(&clean)));
         }
     }
-    let add = git_run(wt_path, &["add", "-A"])?;
-    if !add.status.success() {
-        return Err(format!("git add in agent worktree failed: {}", stderr_trim(&add)));
-    }
-    let diff = git_run(wt_path, &["diff", "--cached", "--binary", "--no-ext-diff", "--no-color", base])?;
-    if !diff.status.success() {
-        return Err(format!("git diff in agent worktree failed: {}", stderr_trim(&diff)));
-    }
-    if diff.stdout.is_empty() {
+    let patch = worktree_delta(wt_path, base_ref, &["--binary"])?;
+    if patch.is_empty() {
         return Err("agent worktree has no changes to apply".into());
     }
-    if diff.stdout.len() > MAX_PATCH_BYTES {
-        return Err(format!("agent patch is too large to apply safely ({} bytes; limit 20 MiB)", diff.stdout.len()));
+    if patch.len() > MAX_PATCH_BYTES {
+        return Err(format!("agent patch is too large to apply safely ({} bytes; limit 20 MiB)", patch.len()));
     }
-    let checked = git_run_with_input(repo, &["apply", "--check", "--binary", "-"], &diff.stdout)?;
+    let checked = git_run_with_input(repo, &["apply", "--check", "--binary", "-"], &patch)?;
     if !checked.status.success() {
         return Err(format!("agent patch does not apply cleanly: {}", stderr_trim(&checked)));
     }
-    let applied = git_run_with_input(repo, &["apply", "--binary", "-"], &diff.stdout)?;
+    let applied = git_run_with_input(repo, &["apply", "--binary", "-"], &patch)?;
     if !applied.status.success() {
         return Err(format!("agent patch application failed: {}", stderr_trim(&applied)));
     }
@@ -303,6 +411,26 @@ pub struct MergeOutcome {
     pub committed: bool,
 }
 
+/// Why a merge did not happen. Main is as it was.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergeFailure {
+    pub message: String,
+    /// Files that conflict with main. Empty if that is not the reason.
+    pub conflicts: Vec<String>,
+}
+
+impl From<String> for MergeFailure {
+    fn from(message: String) -> Self {
+        Self { message, conflicts: Vec::new() }
+    }
+}
+
+impl From<&str> for MergeFailure {
+    fn from(message: &str) -> Self {
+        message.to_string().into()
+    }
+}
+
 /// Result of syncing the current main branch into an agent's branch (the local equivalent
 /// of "Update branch" on a GitHub pull request so conflicts surface on the branch).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -320,7 +448,7 @@ pub struct SyncOutcome {
 }
 
 /// Files with unmerged index entries in `dir` (conflict state).
-fn unmerged_paths(dir: &Path) -> Vec<String> {
+pub(crate) fn unmerged_paths(dir: &Path) -> Vec<String> {
     let Ok(out) = git_run(dir, &["diff", "--name-only", "--diff-filter=U"]) else {
         return Vec::new();
     };
@@ -363,16 +491,28 @@ fn merge_base_commit(dir: &Path, other: &str) -> Option<String> {
     }
 }
 
-/// Base commit for an agent's own delta: the merge-base of the agent branch and the main
-/// repository's current HEAD. After `sync_worktree_with_main` pulls main into the branch,
-/// changes that came from main are excluded and only the agent's own work remains.
-/// Returns `None` when git cannot compute a merge base (callers fall back to `base_ref`).
-pub fn agent_delta_base(wt_path: &Path, main_repo: &Path) -> Option<String> {
-    let main_head = head_commit(main_repo).ok()?;
-    merge_base_commit(wt_path, &main_head)
+/// Base commit for an agent's own delta: where the worktree started (`base_ref`), or the
+/// merge-base with the main repository's current HEAD if that is further on. After
+/// `sync_worktree_with_main` pulls main into the branch, changes that came from main are
+/// excluded and only the agent's own work remains. A merge-base further back only says
+/// that the main repository is on another branch now.
+pub fn agent_delta_base(wt_path: &Path, main_repo: &Path, base_ref: &str) -> String {
+    let merge_base = head_commit(main_repo).ok().and_then(|main_head| merge_base_commit(wt_path, &main_head));
+    let further_on = |commit: &str| git_run(wt_path, &["merge-base", "--is-ancestor", base_ref, commit]).is_ok_and(|out| out.status.success());
+    merge_base.filter(|commit| base_ref.is_empty() || further_on(commit)).unwrap_or_else(|| base_ref.to_string())
 }
 
-fn main_is_clean(repo: &Path) -> Result<(), String> {
+/// Only one agent at a time puts its work into the main workspace. Others wait
+/// for their turn, up to `wait`.
+fn landing_turn(repo: &Path, wait: std::time::Duration) -> Result<FileLockGuard, String> {
+    let owner = format!("{}:{:?}", std::process::id(), std::thread::current().id());
+    let target = repo.join(".tea").join("worktrees").join("landing");
+    acquire_workspace_lock(repo, &target, &owner, "merge", wait).map_err(|e| {
+        format!("another agent's work is still being put into the main workspace, which was not modified by this one; try again when it is done ({e})")
+    })
+}
+
+pub(crate) fn main_is_clean(repo: &Path) -> Result<(), String> {
     for args in [["diff", "--quiet"].as_slice(), ["diff", "--cached", "--quiet"].as_slice()] {
         let clean = git_run(repo, args)?;
         if clean.status.code() == Some(1) {
@@ -386,18 +526,18 @@ fn main_is_clean(repo: &Path) -> Result<(), String> {
 }
 
 fn run_check(dir: &Path, command: &str, timeout: std::time::Duration) -> CheckOutcome {
-    let mut cmd = if cfg!(windows) {
+    #[cfg(windows)]
+    let mut cmd = {
+        use std::os::windows::process::CommandExt;
         let mut c = Command::new("cmd");
-        c.arg("/D").arg("/C").arg(command);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            c.creation_flags(0x0800_0000);
-        }
+        c.raw_arg("/D").raw_arg(tea_runner::launch::cmd_line(command)).creation_flags(0x0800_0000);
         c
-    } else {
+    };
+    #[cfg(not(windows))]
+    let mut cmd = {
+        use std::os::unix::process::CommandExt;
         let mut c = Command::new("sh");
-        c.arg("-c").arg(command);
+        c.arg("-c").arg(command).process_group(0);
         c
     };
     cmd.current_dir(dir).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -440,6 +580,10 @@ fn run_check(dir: &Path, command: &str, timeout: std::time::Duration) -> CheckOu
                             .creation_flags(0x0800_0000)
                             .status();
                     }
+                    // What the check has started holds its output open, and reading that
+                    // would wait for it.
+                    #[cfg(not(windows))]
+                    tea_runner::launch::kill_group(child.id());
                     let _ = child.kill();
                     let _ = child.wait();
                     break None;
@@ -463,12 +607,11 @@ fn run_check(dir: &Path, command: &str, timeout: std::time::Duration) -> CheckOu
         text.push_str(&err_clean);
     }
     let exit_code = status.as_ref().and_then(|s| s.code());
-    CheckOutcome {
-        command: command.to_string(),
-        success: status.as_ref().map(|s| s.success()).unwrap_or(false) && !timed_out,
-        exit_code,
-        output: if timed_out { format!("timed out after {}s", timeout.as_secs()) } else { crate::util::truncate_chars(text.trim(), 12_000) },
+    let mut output = crate::util::head_and_tail(text.trim(), 12_000);
+    if timed_out {
+        output = format!("timed out after {}s\n{output}", timeout.as_secs()).trim_end().to_string();
     }
+    CheckOutcome { command: command.to_string(), success: status.as_ref().map(|s| s.success()).unwrap_or(false) && !timed_out, exit_code, output }
 }
 
 fn identity_missing(stderr: &str) -> bool {
@@ -609,6 +752,9 @@ pub fn sync_worktree_with_main(wt_path: &Path, main_repo: &Path, branch: &str, a
 
 /// CI-verified three-way merge of an isolated agent worktree (Orca-style worktree → CI →
 /// land, local equivalent of a hosted PR auto-merge / merge queue):
+///
+/// Merges into one repository take turns, each on top of those before it. One that is
+/// not its turn within `timeout` fails.
 /// 1. require a clean main workspace (tracked files);
 /// 2. commit any uncommitted worktree changes on the agent branch `tea/agent-<id>`;
 /// 3. create a temporary detached integration worktree at the current HEAD, three-way
@@ -631,10 +777,11 @@ pub fn merge_worktree(
     commit: bool,
     timeout: std::time::Duration,
     integration_id: &str,
-) -> Result<MergeOutcome, String> {
+) -> Result<MergeOutcome, MergeFailure> {
     if !wt_path.is_dir() {
-        return Err(format!("agent worktree does not exist: {}", wt_path.display()));
+        return Err(format!("agent worktree does not exist: {}", wt_path.display()).into());
     }
+    let _turn = landing_turn(repo, timeout)?;
     main_is_clean(repo)?;
     let current_head = head_commit(repo)?;
     let base_moved = !base_ref.is_empty() && base_ref != current_head;
@@ -658,10 +805,10 @@ pub fn merge_worktree(
         let _ = std::fs::remove_dir_all(&int_path);
     }
     let int_s = int_path.to_string_lossy().to_string();
-    let added = git_run(repo, &["worktree", "add", "--detach", &int_s, "HEAD"])?;
+    let added = git_run(repo, &["worktree", "add", "--detach", &int_s, &current_head])?;
     if !added.status.success() {
         let _ = std::fs::remove_dir_all(&int_path);
-        return Err(format!("git worktree add (integration) failed: {}", stderr_trim(&added)));
+        return Err(format!("git worktree add (integration) failed: {}", stderr_trim(&added)).into());
     }
     let cleanup_int = || {
         let _ = git_run(repo, &["worktree", "remove", "--force", &int_s]);
@@ -676,18 +823,19 @@ pub fn merge_worktree(
             let conflicts = unmerged_paths(&int_path);
             let _ = git_run(&int_path, &["merge", "--abort"]);
             cleanup_int();
-            return Err(if conflicts.is_empty() {
+            let message = if conflicts.is_empty() {
                 format!("git merge of {branch} onto current HEAD failed: {}", stderr_trim(&o))
             } else {
                 format!(
                     "merge conflict between {branch} and current HEAD in: {}; main workspace was not modified. Run `te agents sync <key>` to merge main into the agent branch and resolve the conflicts there, then retry `te agents merge <key>`; or clean it up.",
                     conflicts.join(", ")
                 )
-            });
+            };
+            return Err(MergeFailure { message, conflicts });
         }
         Err(e) => {
             cleanup_int();
-            return Err(e);
+            return Err(e.into());
         }
     };
     let _ = merged;
@@ -696,7 +844,7 @@ pub fn merge_worktree(
     if !int_committed.status.success() {
         let _ = git_run(&int_path, &["merge", "--abort"]);
         cleanup_int();
-        return Err(format!("could not commit the integration merge: {}", stderr_trim(&int_committed)));
+        return Err(format!("could not commit the integration merge: {}", stderr_trim(&int_committed)).into());
     }
 
     let mut outcomes: Vec<CheckOutcome> = Vec::new();
@@ -709,14 +857,20 @@ pub fn merge_worktree(
             return Err(format!(
                 "CI check failed: `{check}` (exit {:?}); main workspace was not modified.\n{}",
                 outcome.exit_code,
-                crate::util::truncate_chars(&outcome.output, 4000)
-            ));
+                crate::util::head_and_tail(&outcome.output, 4000)
+            )
+            .into());
         }
     }
     // The main workspace must still be clean after the checks ran.
     if let Err(e) = main_is_clean(repo) {
         cleanup_int();
-        return Err(format!("{e} (main workspace changed while CI was running; retry the merge)"));
+        return Err(format!("{e} (main workspace changed while CI was running; retry the merge)").into());
+    }
+    // The user may have committed meanwhile, and that was not part of the check.
+    if head_commit(repo).as_ref() != Ok(&current_head) {
+        cleanup_int();
+        return Err("the main branch has a new commit that the checks did not include; main workspace was not modified. Retry the merge".into());
     }
 
     let mut committed = false;
@@ -727,14 +881,14 @@ pub fn merge_worktree(
         if !merge_main.status.success() {
             let _ = git_run(repo, &["merge", "--abort"]);
             cleanup_int();
-            return Err(format!("verified merge could not be applied to the main workspace: {}", stderr_trim(&merge_main)));
+            return Err(format!("verified merge could not be applied to the main workspace: {}", stderr_trim(&merge_main)).into());
         }
         let message = format!("Merge agent worktree {integration_id} ({branch})");
         let commit_out = git_commit_with_fallback(repo, &message)?;
         if !commit_out.status.success() {
             let _ = git_run(repo, &["merge", "--abort"]);
             cleanup_int();
-            return Err(format!("checks passed but the merge commit failed (merge aborted; main workspace restored): {}", stderr_trim(&commit_out)));
+            return Err(format!("checks passed but the merge commit failed (merge aborted; main workspace restored): {}", stderr_trim(&commit_out)).into());
         }
         committed = true;
     } else {
@@ -742,7 +896,7 @@ pub fn merge_worktree(
         let diff = git_run(&int_path, &["diff", "--binary", "--no-ext-diff", "--no-color", &current_head, "HEAD"])?;
         if !diff.status.success() {
             cleanup_int();
-            return Err(format!("git diff of the integration merge failed: {}", stderr_trim(&diff)));
+            return Err(format!("git diff of the integration merge failed: {}", stderr_trim(&diff)).into());
         }
         if diff.stdout.is_empty() {
             cleanup_int();
@@ -750,17 +904,17 @@ pub fn merge_worktree(
         }
         if diff.stdout.len() > MAX_PATCH_BYTES {
             cleanup_int();
-            return Err(format!("agent patch is too large to merge safely ({} bytes; limit 20 MiB)", diff.stdout.len()));
+            return Err(format!("agent patch is too large to merge safely ({} bytes; limit 20 MiB)", diff.stdout.len()).into());
         }
         let checked = git_run_with_input(repo, &["apply", "--check", "--binary", "-"], &diff.stdout)?;
         if !checked.status.success() {
             cleanup_int();
-            return Err(format!("verified merge result does not apply to the main workspace: {}", stderr_trim(&checked)));
+            return Err(format!("verified merge result does not apply to the main workspace: {}", stderr_trim(&checked)).into());
         }
         let landed = git_run_with_input(repo, &["apply", "--binary", "-"], &diff.stdout)?;
         if !landed.status.success() {
             cleanup_int();
-            return Err(format!("agent merge application failed: {}", stderr_trim(&landed)));
+            return Err(format!("agent merge application failed: {}", stderr_trim(&landed)).into());
         }
     }
     cleanup_int();
@@ -787,6 +941,21 @@ mod tests {
         assert!(git(&dir, &["-c", "user.name=Tea", "-c", "user.email=tea@example.invalid", "add", "-A"]));
         assert!(git(&dir, &["-c", "user.name=Tea", "-c", "user.email=tea@example.invalid", "commit", "-m", "init"]));
         dir
+    }
+
+    #[test]
+    fn the_exclude_file_and_diffs_may_be_in_another_encoding() {
+        let repo = tmp_repo("encodings");
+        let exclude = repo.join(".git/info/exclude");
+        std::fs::create_dir_all(exclude.parent().unwrap()).unwrap();
+        std::fs::write(&exclude, b"# \xD6\xD0\xCE\xC4\n*.bak").unwrap();
+        let wt = create_worktree(&repo, "agent_encoding1").unwrap();
+        create_worktree(&repo, "agent_encoding2").unwrap();
+        assert_eq!(std::fs::read(&exclude).unwrap(), b"# \xD6\xD0\xCE\xC4\n*.bak\n.tea/\n");
+        std::fs::write(wt.path.join("sum.c"), b"// \xD6\xD0\xCE\xC4\n").unwrap();
+        let diff = diff_worktree(&wt.path, &wt.base_ref).unwrap();
+        assert!(diff.contains("\n+// 中文\n"), "{diff}");
+        let _ = std::fs::remove_dir_all(&repo);
     }
 
     #[test]
@@ -845,7 +1014,8 @@ mod tests {
             std::time::Duration::from_secs(30),
             "merge_fail1",
         )
-        .unwrap_err();
+        .unwrap_err()
+        .message;
         assert!(bad.contains("CI check failed"), "{bad}");
         assert_eq!(std::fs::read_to_string(repo.join("README.md")).unwrap().replace("\r\n", "\n"), "base\n");
         assert!(!repo.join("merged.txt").exists());
@@ -911,7 +1081,8 @@ mod tests {
 
         // C (also branched from the original base) changes the same line as A differently
         // -> real 3-way conflict, main untouched.
-        let err = merge_worktree(&repo, &wt_c.path, &wt_c.branch, &wt_c.base_ref, &check, true, std::time::Duration::from_secs(30), "merge_c").unwrap_err();
+        let err =
+            merge_worktree(&repo, &wt_c.path, &wt_c.branch, &wt_c.base_ref, &check, true, std::time::Duration::from_secs(30), "merge_c").unwrap_err().message;
         assert!(err.contains("merge conflict") && err.contains("README.md"), "{err}");
         assert_eq!(std::fs::read_to_string(repo.join("README.md")).unwrap().replace("\r\n", "\n"), after_b, "main untouched on conflict");
         assert!(!repo.join(".tea/worktrees/integration/merge_c").exists());
@@ -923,6 +1094,56 @@ mod tests {
         let branches = git_run(&repo, &["branch", "--list", "tea/agent-*"]).unwrap();
         let text = String::from_utf8_lossy(&branches.stdout);
         assert!(!text.contains("agent_a") && !text.contains("agent_b"), "merged branches removed safely: {text}");
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// Three merges at once take turns: what lands on main is what the checks
+    /// have seen, with the work of those that landed before.
+    #[test]
+    fn merges_at_the_same_time_only_land_what_was_checked() {
+        let repo = tmp_repo("queue");
+        let lines: Vec<String> = (0..30).map(|n| format!("line{n}\n")).collect();
+        std::fs::write(repo.join("README.md"), lines.concat()).unwrap();
+        assert!(git(&repo, &["add", "-A"]) && git(&repo, &["commit", "-m", "lines"]));
+        let agents: Vec<_> = (0..3)
+            .map(|n| {
+                let wt = create_worktree(&repo, &format!("agent_q{n}")).unwrap();
+                let mut lines = lines.clone();
+                lines[n * 12] = format!("agent {n}\n");
+                std::fs::write(wt.path.join("README.md"), lines.concat()).unwrap();
+                wt
+            })
+            .collect();
+        let merge = |n: usize, check: &str| {
+            let wt = &agents[n];
+            merge_worktree(&repo, &wt.path, &wt.branch, &wt.base_ref, &[check.to_string()], true, std::time::Duration::from_secs(60), &format!("queue{n}"))
+        };
+        let mut checked: Vec<String> = std::thread::scope(|scope| {
+            let running: Vec<_> = (0..3).map(|n| scope.spawn(move || merge(n, "git log -1 --format=%T"))).collect();
+            running.into_iter().map(|merge| merge.join().unwrap().unwrap().checks[0].output.trim().to_string()).collect()
+        });
+        let landed = git_run(&repo, &["log", "--first-parent", "-3", "--format=%T"]).unwrap();
+        let mut landed: Vec<String> = String::from_utf8_lossy(&landed.stdout).lines().map(str::to_string).collect();
+        checked.sort();
+        landed.sort();
+        assert_eq!(landed, checked);
+        let merged = std::fs::read_to_string(repo.join("README.md")).unwrap();
+        assert!((0..3).all(|n| merged.contains(&format!("agent {n}"))), "{merged}");
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// The user may commit while the checks of a merge are running.
+    #[test]
+    fn a_merge_does_not_land_on_a_commit_that_it_was_not_checked_with() {
+        let repo = tmp_repo("moved");
+        let wt = create_worktree(&repo, "agent_moved").unwrap();
+        std::fs::write(wt.path.join("new.txt"), "new\n").unwrap();
+        let check = format!("git -C \"{}\" commit --allow-empty -m meanwhile", repo.display());
+        let merge = |checks: &[String]| merge_worktree(&repo, &wt.path, &wt.branch, &wt.base_ref, checks, true, std::time::Duration::from_secs(60), "moved");
+        let error = merge(&[check]).unwrap_err().message;
+        assert!(error.contains("new commit") && !repo.join("new.txt").exists(), "{error}");
+        merge(&[]).unwrap();
+        assert!(repo.join("new.txt").exists());
         let _ = std::fs::remove_dir_all(&repo);
     }
 
@@ -951,7 +1172,7 @@ mod tests {
         let again = sync_worktree_with_main(&wt_b.path, &repo, &wt_b.branch, false).unwrap();
         assert!(again.clean && again.up_to_date, "{again:?}");
         // The agent's own delta excludes main's synced change.
-        let mb = agent_delta_base(&wt_b.path, &repo).unwrap();
+        let mb = agent_delta_base(&wt_b.path, &repo, &wt_b.base_ref);
         assert_eq!(mb, head_commit(&repo).unwrap());
         let diff = diff_worktree(&wt_b.path, &mb).unwrap();
         let changed_lines: Vec<&str> =
@@ -973,7 +1194,8 @@ mod tests {
         assert!(git(&wt_c.path, &["rev-parse", "-q", "--verify", "MERGE_HEAD"]));
         // Merging before resolving is refused, naming the conflicting file; main stays untouched.
         let err = merge_worktree(&repo, &wt_c.path, &wt_c.branch, &wt_c.base_ref, &[], true, std::time::Duration::from_secs(30), "merge_sync_c_unresolved")
-            .unwrap_err();
+            .unwrap_err()
+            .message;
         assert!(err.contains("unresolved conflicts") && err.contains("README.md"), "{err}");
         assert_eq!(std::fs::read_to_string(repo.join("README.md")).unwrap().replace("\r\n", "\n"), main_after_b);
         // diff/apply must not `git add -A` a conflicted worktree (which would silently
@@ -1039,6 +1261,100 @@ mod tests {
         assert!(String::from_utf8_lossy(&branches.stdout).contains(&wt2.branch));
         assert!(git(&repo, &["branch", "-D", &wt2.branch]));
         let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn looking_at_a_worktree_finds_everything_and_changes_nothing() {
+        let repo = tmp_repo("delta");
+        let wt = create_worktree(&repo, "agent_delta").unwrap();
+        std::fs::write(wt.path.join("committed.txt"), "one\n").unwrap();
+        assert!(git(&wt.path, &["add", "-A"]) && git(&wt.path, &["commit", "-m", "one"]));
+        std::fs::write(wt.path.join("staged.txt"), "two\n").unwrap();
+        assert!(git(&wt.path, &["add", "-A"]));
+        std::fs::write(wt.path.join("新文件.txt"), "three\n").unwrap();
+        std::fs::remove_file(wt.path.join("README.md")).unwrap();
+        std::fs::create_dir_all(wt.path.join(".tea/artifacts")).unwrap();
+        std::fs::write(wt.path.join(".tea/artifacts/art_1"), "internal\n").unwrap();
+        let index = wt.path.join(String::from_utf8_lossy(&git_run(&wt.path, &["rev-parse", "--git-path", "index"]).unwrap().stdout).trim());
+        let before = std::fs::read(&index).unwrap();
+
+        // The agent may be staging files at this very moment.
+        let lock = index.with_extension("lock");
+        std::fs::write(&lock, "").unwrap();
+        let diff = diff_worktree(&wt.path, &wt.base_ref).unwrap();
+        std::fs::remove_file(&lock).unwrap();
+        for file in ["committed.txt", "staged.txt", "新文件.txt", "README.md"] {
+            assert!(diff.contains(&format!("diff --git a/{file}")), "{file} is missing:\n{diff}");
+        }
+        assert!(!diff.contains(".tea/"), "{diff}");
+        assert_eq!(std::fs::read(&index).unwrap(), before, "the agent's index is its own");
+        let left = std::fs::read_dir(index.parent().unwrap()).unwrap().flatten().filter(|f| f.file_name().to_string_lossy().contains("tea-index")).count();
+        assert_eq!(left, 0);
+
+        apply_worktree(&repo, &wt.path, &wt.base_ref).unwrap();
+        assert!(repo.join("committed.txt").is_file() && repo.join("staged.txt").is_file() && repo.join("新文件.txt").is_file());
+        assert!(!repo.join("README.md").exists());
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn the_delta_starts_where_the_agent_did() {
+        let repo = tmp_repo("delta-base");
+        assert!(git(&repo, &["checkout", "-q", "-b", "feature"]));
+        std::fs::write(repo.join("feature.txt"), "not the agent's\n").unwrap();
+        assert!(git(&repo, &["add", "-A"]) && git(&repo, &["commit", "-m", "feature"]));
+        let wt = create_worktree(&repo, "agent_base").unwrap();
+        std::fs::write(wt.path.join("agent.txt"), "agent\n").unwrap();
+        // The user goes back to the main branch, which does not have the feature.
+        assert!(git(&repo, &["checkout", "-q", "-"]));
+        let base = agent_delta_base(&wt.path, &repo, &wt.base_ref);
+        assert_eq!(base, wt.base_ref);
+        let diff = diff_worktree(&wt.path, &base).unwrap();
+        assert!(diff.contains("agent.txt") && !diff.contains("feature.txt"), "{diff}");
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn commits_on_no_branch_are_not_thrown_away() {
+        let repo = tmp_repo("detached");
+        let wt = create_worktree(&repo, "agent_detached").unwrap();
+        assert!(git(&wt.path, &["checkout", "-q", "--detach"]));
+        std::fs::write(wt.path.join("work.txt"), "work\n").unwrap();
+        assert!(git(&wt.path, &["add", "-A"]) && git(&wt.path, &["commit", "-m", "work"]));
+        assert_eq!(commits_only_here(&repo, &wt.path, &wt.branch).unwrap(), 1);
+        let err = remove_worktree(&repo, &wt.path, &wt.branch, false, false).unwrap_err();
+        assert!(err.contains("1 commit(s) that are on no branch"), "{err}");
+        assert!(wt.path.is_dir());
+
+        assert!(git(&wt.path, &["branch", "rescued"]));
+        assert_eq!(commits_only_here(&repo, &wt.path, &wt.branch).unwrap(), 0);
+        assert!(remove_worktree(&repo, &wt.path, &wt.branch, false, false).unwrap());
+        assert_eq!(commits_only_here(&repo, &wt.path, &wt.branch).unwrap(), 0, "nothing is there any more");
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// A build tool keeps running after its shell is gone, and holds the output open.
+    #[test]
+    #[cfg(unix)]
+    fn a_check_that_hangs_is_stopped_and_says_how_far_it_got() {
+        let started = std::time::Instant::now();
+        let outcome = run_check(&std::env::temp_dir(), "echo compiling; sleep 60 & wait", std::time::Duration::from_secs(1));
+        assert!(started.elapsed() < std::time::Duration::from_secs(20), "{:?}", started.elapsed());
+        assert!(!outcome.success);
+        assert_eq!(outcome.output, "timed out after 1s\ncompiling");
+    }
+
+    #[test]
+    fn a_failed_check_shows_how_it_ended() {
+        let print = if cfg!(windows) {
+            "(for /L %i in (1,1,3000) do @echo passed %i) & echo FAILED here & exit 1"
+        } else {
+            "seq -f 'passed %.0f' 3000; echo FAILED here; exit 1"
+        };
+        let outcome = run_check(&std::env::temp_dir(), print, std::time::Duration::from_secs(60));
+        assert!(!outcome.success);
+        assert!(outcome.output.starts_with("passed 1") && outcome.output.ends_with("FAILED here"), "{}", outcome.output);
+        assert!(outcome.output.chars().count() < 12_100);
     }
 
     #[test]

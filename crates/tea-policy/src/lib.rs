@@ -19,7 +19,14 @@
 //! `WorkspaceWrite` keeps every built-in guard, and `ReadOnly` additionally
 //! denies all writes and side-effecting actions.
 
+mod allowlist;
+mod dialect;
+mod repo_code;
+mod search;
 pub mod shell;
+mod wildcard;
+
+use dialect::Dialect;
 
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path, PathBuf};
@@ -81,9 +88,23 @@ pub struct Decision {
     /// session/always grant (dynamic/unparseable shell constructs, sensitive
     /// protected paths, irreversible/outward-facing actions).
     pub rememberable: bool,
+    /// False when an approval may last for this session but must NOT be stored
+    /// for later ones: files in the repository decide what the command does.
+    /// Never true for a request that is not `rememberable`.
+    pub persistable: bool,
 }
 
 impl Decision {
+    /// A decision without a matching rule that an approval may remember for good.
+    pub fn new(effect: Effect, reason: impl Into<String>) -> Self {
+        Self { effect, reason: reason.into(), matched_rule: None, rememberable: true, persistable: true }
+    }
+
+    /// The same decision for this one call: an approval is not remembered.
+    pub fn once(self) -> Self {
+        Self { rememberable: false, persistable: false, ..self }
+    }
+
     pub fn is_allowed(&self) -> bool {
         self.effect == Effect::Allow
     }
@@ -228,8 +249,8 @@ impl PolicyEngine {
     fn best(mut candidates: Vec<Candidate>) -> Decision {
         candidates.sort_by_key(|candidate| std::cmp::Reverse(candidate.priority));
         match candidates.into_iter().next() {
-            Some(c) => Decision { effect: c.effect, reason: c.reason, matched_rule: c.rule, rememberable: c.rememberable },
-            None => Decision { effect: Effect::Ask, reason: "no matching rule (fail-closed)".into(), matched_rule: None, rememberable: false },
+            Some(c) => Decision { effect: c.effect, reason: c.reason, matched_rule: c.rule, rememberable: c.rememberable, persistable: c.rememberable },
+            None => Decision::new(Effect::Ask, "no matching rule (fail-closed)").once(),
         }
     }
 
@@ -294,6 +315,20 @@ impl PolicyEngine {
     /// Generic check for non-path resources (tools, MCP names, URLs, ...).
     pub fn check(&self, action: &str, resource: &str) -> Decision {
         let mut cands = self.rule_candidates(action, resource);
+        cands.push(self.default_candidate(action));
+        Self::best(cands)
+    }
+
+    /// Check a call whose `resource` is only a part of the tool, such as one
+    /// site for `web_fetch`. Rules from the configuration may name the whole
+    /// `tool`; a remembered approval covers the part it was given for.
+    pub fn check_part(&self, action: &str, resource: &str, tool: &str) -> Decision {
+        let rules = self.rules();
+        let mut cands = self.rule_candidates_multi(&rules, action, &[resource.to_string(), tool.to_string()]);
+        cands.retain(|c| {
+            let rule = c.rule.and_then(|i| rules.get(i));
+            rule.is_none_or(|r| !r.exact || r.effect != Effect::Allow || r.resource == resource)
+        });
         cands.push(self.default_candidate(action));
         Self::best(cands)
     }
@@ -371,6 +406,16 @@ impl PolicyEngine {
                 rememberable: true,
             });
         }
+        // The language server and `cargo metadata` run without a prompt.
+        if !full_access && write_like && inside && allowlist::chooses_rust_programs(&target) {
+            cands.push(Candidate {
+                priority: 70,
+                effect: Effect::Ask,
+                reason: format!("this file chooses the programs that cargo starts: {resource}"),
+                rule: None,
+                rememberable: true,
+            });
+        }
         cands.push(self.default_candidate(action));
         Self::best(cands)
     }
@@ -408,6 +453,17 @@ impl PolicyEngine {
             });
         }
         let mut analysis = shell::ShellAnalysis::analyze(command, &self.workspace_root);
+        // A deny/ask rule holds for every part of a chained or wrapped command.
+        cands.extend(self.rule_candidates_multi(&rules, "shell.exec", &analysis.commands).into_iter().filter(|c| c.effect != Effect::Allow));
+        // A wildcard allow rule must cover every part, not only the beginning:
+        // `npm run *` is no permission for `npm run build && node steal.js`.
+        let parts = shell::segment_texts(command);
+        let covered = parts.iter().all(|part| {
+            rules.iter().any(|r| r.effect == Effect::Allow && !r.exact && action_matches(&r.action, "shell.exec") && glob_match(&r.resource, part))
+        });
+        if parts.len() > 1 && !covered {
+            cands.retain(|c| c.effect != Effect::Allow || c.rule.and_then(|i| rules.get(i)).is_none_or(|r| r.exact));
+        }
         if let Some(dir) = &eff_cwd {
             // The shell resolves relative paths against its working directory,
             // not the workspace root. Re-analyze with cwd as the base and
@@ -449,20 +505,20 @@ impl PolicyEngine {
             cands.push(Candidate { priority, effect, reason: f.detail.clone(), rule: None, rememberable: f.rememberable });
         }
         // These commands execute repository-controlled build scripts,
-        // proc-macros, tests, or generated binaries. A grant for "cargo test"
-        // would therefore remain valid after the repository changes what that
-        // command executes, so require a fresh one-time confirmation.
-        if self.active_mode() == PolicyMode::WorkspaceWrite && command_executes_repo_code(command) {
+        // proc-macros, tests, or generated binaries, so a wildcard allow rule
+        // does not cover them: they need a confirmation.
+        if self.active_mode() == PolicyMode::WorkspaceWrite && cargo_executes_repo_code(command) {
             cands.push(Candidate {
                 priority: 70,
                 effect: Effect::Ask,
-                reason: "command executes repository-controlled build/test code; approval is one-time only".into(),
+                reason: "command executes repository-controlled build/test code; approval lasts for this session at most".into(),
                 rule: None,
-                rememberable: false,
+                rememberable: true,
             });
         }
+        let root = normalize_path(&self.workspace_root);
+        let work_dir = eff_cwd.as_deref().unwrap_or(&root);
         if let Some(dir) = &eff_cwd {
-            let root = normalize_path(&self.workspace_root);
             if !dir.starts_with(&root) && mode != PolicyMode::FullAccess {
                 let resource = dir.to_string_lossy().replace('\\', "/");
                 let (priority, effect) = match mode {
@@ -481,10 +537,10 @@ impl PolicyEngine {
         // top-level segment so compound commands (`cat .env && ls`) are covered
         // too. Keep this after the findings loop so catastrophic/privileged
         // findings (priority 80 deny) still win.
+        let segments = shell::command_segments(command);
         if mode != PolicyMode::FullAccess {
-            let touches = shell::command_segments(command)
-                .into_iter()
-                .any(|(program, args)| !program.is_empty() && args_touch_protected(&program, &args, &self.workspace_root));
+            let touches =
+                is_protected(work_dir, &root) || segments.iter().any(|segment| args_touch_protected(&segment.program, &segment.args, &root, work_dir));
             if touches {
                 cands.push(Candidate {
                     priority: 70,
@@ -503,10 +559,7 @@ impl PolicyEngine {
         // beats the mode default (10, Ask) but stays below every config rule
         // and built-in ask/deny (>= 60/70/80), so explicit rules and risky
         // findings still win. ReadOnly keeps its deny-by-default behavior.
-        if self.active_mode() == PolicyMode::WorkspaceWrite
-            && analysis.findings.is_empty()
-            && is_builtin_safe_command(command, &self.workspace_root, eff_cwd.as_deref().unwrap_or(&self.workspace_root))
-        {
+        if self.active_mode() == PolicyMode::WorkspaceWrite && analysis.findings.is_empty() && is_builtin_safe_command(command, &root, work_dir) {
             cands.push(Candidate {
                 priority: 20,
                 effect: Effect::Allow,
@@ -516,7 +569,11 @@ impl PolicyEngine {
             });
         }
         cands.push(self.default_candidate("shell.exec"));
-        Self::best(cands)
+        let mut decision = Self::best(cands);
+        // A stored grant would stay valid after the repository changes what
+        // the command executes.
+        decision.persistable &= !segments.iter().any(|segment| repo_code::runs_repository_code(segment, &root, work_dir));
+        decision
     }
 }
 
@@ -537,29 +594,47 @@ fn is_simple_shell_command(command: &str) -> bool {
 /// double quotes escapes only `"` and `\` (in POSIX shells `"\."` is a literal
 /// backslash followed by `.`).
 fn is_simple_shell_command_with(command: &str, cmd_style: bool) -> bool {
+    let dialect = Dialect::readings(cmd_style)[0];
     let chars: Vec<char> = command.chars().collect();
     let mut quote: Option<char> = None;
     let mut i = 0usize;
     while i < chars.len() {
         let c = chars[i];
+        let next = chars.get(i + 1).copied();
         // Variables / substitutions are never simple, even inside quotes
         // (double-quoted `$(...)` / backticks expand in POSIX shells; `%VAR%`
         // expands in cmd; `!VAR!` expands in cmd with delayed expansion on).
         if matches!(c, '$' | '`' | '%') || (cmd_style && c == '!') {
             return false;
         }
+        // `cmd.exe` ends its quote at `\"`, while the program it starts reads
+        // an escaped quote there: `rg "a\" b" --pre=x "` is one option more
+        // than the text shows. A line break ends the command even in quotes.
+        if cmd_style && ((c == '\\' && next == Some('"')) || (c.is_control() && c != '\t')) {
+            return false;
+        }
         if let Some(q) = quote {
             if c == q {
                 quote = None;
-            } else if q == '"' && !cmd_style && c == '\\' && matches!(chars.get(i + 1), Some('"' | '\\')) {
+                // `"a""b"`: programs disagree on whether the quotes go on.
+                if cmd_style && next == Some('"') {
+                    return false;
+                }
+            } else if q == '"' && !cmd_style && c == '\\' && matches!(next, Some('"' | '\\')) {
                 i += 1;
             }
             i += 1;
             continue;
         }
         match c {
-            '\'' | '"' => quote = Some(c),
-            ';' | '|' | '&' | '>' | '<' | '(' | ')' | '\n' | '\r' | '^' | '\\' => return false,
+            c if dialect.is_quote(c) => quote = Some(c),
+            ';' | '|' | '&' | '>' | '<' | '(' | ')' | '^' => return false,
+            '\\' if !cmd_style => return false,
+            // `cat .e{nv,x}`: where `sh` is bash, this names two files.
+            '{' if !cmd_style && expands_braces(&chars[i..]) => return false,
+            // Only blanks and tabs separate words; other spacing would be split
+            // here but not in the shell.
+            c if c.is_whitespace() && !matches!(c, ' ' | '\t') => return false,
             _ => {}
         }
         i += 1;
@@ -568,7 +643,23 @@ fn is_simple_shell_command_with(command: &str, cmd_style: bool) -> bool {
         return false;
     }
     let first = command.split_whitespace().next().unwrap_or("");
+    if cmd_style {
+        // `cmd /C "rg" "x & y"` drops the first and the last quote, which moves
+        // `&` outside the quotes. `type a,.env` prints both files, because its
+        // built-in commands also split arguments at `,`, `;` and `=`.
+        let builtin = dialect::is_cmd_builtin(&first.to_lowercase());
+        if first.starts_with('"') || (builtin && command.contains([',', ';', '='])) {
+            return false;
+        }
+    }
     !first.is_empty() && !first.contains('=')
+}
+
+/// True when the word that continues with `rest` has a list or range in its
+/// braces. Git revisions such as `HEAD@{1}` do not.
+fn expands_braces(rest: &[char]) -> bool {
+    let word: String = rest.iter().take_while(|c| !c.is_whitespace()).collect();
+    word.contains(',') || word.contains("..")
 }
 
 /// Minimal quote-aware whitespace tokenizer for an already-validated simple
@@ -583,6 +674,7 @@ fn split_simple_tokens(command: &str) -> Vec<String> {
 }
 
 fn split_simple_tokens_with(command: &str, cmd_style: bool) -> Vec<String> {
+    let dialect = Dialect::readings(cmd_style)[0];
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut in_tok = false;
@@ -606,7 +698,7 @@ fn split_simple_tokens_with(command: &str, cmd_style: bool) -> Vec<String> {
             continue;
         }
         match c {
-            '\'' | '"' => {
+            c if dialect.is_quote(c) => {
                 quote = Some(c);
                 in_tok = true;
             }
@@ -637,7 +729,7 @@ fn is_cmd_switch(arg: &str) -> bool {
 /// standalone absolute / drive / `~` / `..` tokens) stays inside the
 /// workspace root; otherwise the built-in allowlist must not apply and the
 /// call falls back to the mode default (Ask).
-fn args_stay_in_workspace(program: &str, args: &[String], root: &Path) -> bool {
+fn args_stay_in_workspace(program: &str, args: &[String], root: &Path, cwd: &Path) -> bool {
     let root_norm = normalize_path(root);
     for arg in args {
         if program == "dir" && is_cmd_switch(arg) {
@@ -655,9 +747,15 @@ fn args_stay_in_workspace(program: &str, args: &[String], root: &Path) -> bool {
             if raw.is_empty() || raw == "-" {
                 continue;
             }
+            // `D:notes.txt` is relative to a folder that only the shell knows.
+            let drive = raw.as_bytes().get(1) == Some(&b':');
+            if is_network_path(raw) || (drive && !raw[2..].starts_with(['/', '\\'])) {
+                return false;
+            }
             let has_parent = Path::new(raw).components().any(|c| matches!(c, Component::ParentDir));
-            let rooted = raw.starts_with('/') || raw.starts_with('\\') || raw.starts_with('~') || raw.chars().nth(1) == Some(':');
-            if !has_parent && !rooted {
+            let rooted = raw.starts_with('/') || raw.starts_with('\\') || raw.starts_with('~') || drive;
+            // A plain name can be a link that leaves the workspace.
+            if !has_parent && !rooted && cwd.join(raw).symlink_metadata().is_err() {
                 continue;
             }
             let resolved = if rooted {
@@ -666,8 +764,11 @@ fn args_stay_in_workspace(program: &str, args: &[String], root: &Path) -> bool {
                     return false;
                 }
                 normalize_path(Path::new(raw))
-            } else {
+            } else if has_parent {
+                // Kept strict: `..` is judged from the root, whatever the cwd.
                 normalize_path(&root_norm.join(raw))
+            } else {
+                normalize_path(&cwd.join(raw))
             };
             if !resolved.starts_with(&root_norm) {
                 return false;
@@ -683,42 +784,39 @@ fn args_stay_in_workspace(program: &str, args: &[String], root: &Path) -> bool {
 /// silently read such files (`cat .env`, `grep -r x .git`, `type .env`).
 /// Conservative: a non-path argument that merely looks like a protected name
 /// (e.g. a grep pattern `id_rsa`) also just falls back to Ask.
-fn args_touch_protected(program: &str, args: &[String], root: &Path) -> bool {
-    let root_norm = normalize_path(root);
-    for arg in args {
-        if program == "dir" && is_cmd_switch(arg) {
-            continue;
-        }
-        if let Some(rest) = arg.strip_prefix('-') {
-            if let Some(eq) = rest.find('=') {
-                if path_arg_is_protected(&rest[eq + 1..], &root_norm) {
-                    return true;
-                }
-            }
-            continue;
-        }
-        if path_arg_is_protected(arg, &root_norm) {
-            return true;
-        }
-    }
-    false
+fn args_touch_protected(program: &str, args: &[String], root: &Path, cwd: &Path) -> bool {
+    let protected = |path: &str| path_arg_is_protected(path, root, cwd);
+    args.iter().filter(|arg| program != "dir" || !is_cmd_switch(arg)).any(|arg| {
+        // `--file=.env`, `if=.env`, and for git also `HEAD:.env` and `-L1,9:.env`.
+        let after_equals = arg.split_once('=').is_some_and(|(_, path)| protected(path));
+        let in_revision = program == "git" && arg.split(':').skip(1).any(protected);
+        after_equals || in_revision || (!arg.starts_with('-') && protected(arg))
+    })
 }
 
-fn path_arg_is_protected(raw: &str, root: &Path) -> bool {
+/// `\\server\share` is never looked up before an approval: Windows would log
+/// on to that server just to resolve the name.
+fn is_network_path(raw: &str) -> bool {
+    raw.starts_with("\\\\") || raw.starts_with("//")
+}
+
+fn path_arg_is_protected(raw: &str, root: &Path, cwd: &Path) -> bool {
     let raw = raw.trim();
     if raw.is_empty() || raw == "-" || raw.contains("://") {
         return false;
     }
     let p = Path::new(raw);
-    // Resolve `..`/`.` lexically so `src/../.env` is caught too.
-    let joined = if p.is_absolute() { p.to_path_buf() } else { root.join(p) };
-    if is_protected(&clean_lexical(&joined), root) {
-        return true;
-    }
-    p.components().any(|c| match c {
+    let names_protected = p.components().any(|c| match c {
         Component::Normal(part) => is_protected_name(&part.to_string_lossy()),
         _ => false,
-    })
+    });
+    if names_protected || is_network_path(raw) {
+        return names_protected;
+    }
+    // Resolve `..`/`.` lexically so `src/../.env` is caught too, and follow
+    // links and 8.3 names: `notes.txt` may be a link to `.env`.
+    let joined = cwd.join(p);
+    is_protected(&clean_lexical(&joined), root) || is_protected(&normalize_path(&joined), root) || wildcard::wildcard_matches_protected(&joined)
 }
 
 /// Repository-local git config files that a `git` invocation discovers from
@@ -768,22 +866,16 @@ fn git_local_config_files(root: &Path) -> Vec<PathBuf> {
 /// `git diff/log/show`, `core.pager`, `include.path` side config, filters).
 /// Any such key disables the built-in allowlist (the call falls back to Ask).
 fn git_local_config_risky(root: &Path) -> bool {
-    const RISKY: &[&str] =
-        &["fsmonitor", "textconv", "pager", "sshcommand", "hookspath", "include", "askpass", "external", "filter", "attributesfile", "gitproxy", "command"];
-    for file in git_local_config_files(root) {
-        let Ok(text) = std::fs::read_to_string(&file) else { continue };
-        let lower = text.to_lowercase();
-        if RISKY.iter().any(|k| lower.contains(k)) {
-            return true;
-        }
-    }
-    false
+    git_local_config_files(root).iter().any(|file| {
+        let Ok(text) = std::fs::read_to_string(file) else { return file.exists() };
+        allowlist::git_settings(&text).iter().any(|(section, key)| !allowlist::git_setting_is_inert(section, key))
+    })
 }
 
 /// Built-in allowlist of safe read-only / standard dev commands that are
 /// allowed without approval in WorkspaceWrite. Anything not listed here (or
 /// with an unsafe flag / out-of-workspace path) keeps the default Ask.
-fn is_builtin_safe_command(command: &str, root: &Path, git_start: &Path) -> bool {
+pub fn is_builtin_safe_command(command: &str, root: &Path, git_start: &Path) -> bool {
     if !is_simple_shell_command(command) {
         return false;
     }
@@ -796,6 +888,9 @@ fn is_builtin_safe_command(command: &str, root: &Path, git_start: &Path) -> bool
     }
     let lower_first = first.to_lowercase();
     let program = lower_first.strip_suffix(".exe").unwrap_or(&lower_first).to_string();
+    if cfg!(windows) && dialect::cwd_shadows_program(git_start, &program) {
+        return false;
+    }
     let args = &tokens[1..];
     let lower: Vec<String> = args.iter().map(|a| a.to_lowercase()).collect();
     let sub = lower.first().map(String::as_str).unwrap_or("");
@@ -804,13 +899,19 @@ fn is_builtin_safe_command(command: &str, root: &Path, git_start: &Path) -> bool
         // Build/test/lint commands execute repository-controlled build scripts,
         // proc-macros, conftest hooks, or test binaries and therefore remain Ask
         // in WorkspaceWrite unless the user supplies an exact rule.
-        "cargo" => matches!(sub, "metadata" | "tree"),
-        // Read-only inspection commands.
-        "ls" | "dir" | "pwd" | "cat" | "type" | "head" | "tail" | "wc" | "grep" => true,
-        // `rg --pre <cmd>` runs an arbitrary preprocessor.
-        "rg" => !lower.iter().any(|a| a == "--pre" || a.starts_with("--pre=")),
-        // `find -delete` / `-exec*` / `-ok*` / output flags perform side effects.
-        "find" => !lower.iter().any(|a| matches!(a.as_str(), "-delete" | "-exec" | "-execdir" | "-ok" | "-okdir" | "-fprint" | "-fprintf" | "-fls")),
+        "cargo" => matches!(sub, "metadata" | "tree") && allowlist::options_are_read_only("cargo", args) && !allowlist::cargo_is_redirected(git_start),
+        // Read-only inspection commands; the searches are checked further below.
+        "ls" | "dir" | "pwd" | "cat" | "type" | "head" | "tail" | "wc" | "grep" | "rg" => true,
+        // Options such as `find -exec` run programs.
+        "find" => allowlist::options_are_read_only("find", args),
+        // Outside a repository `git diff a b` prints whole folders, like `--no-index`.
+        "git"
+            if sub == "diff"
+                && (lower.iter().any(|a| a == "--no-index")
+                    || (lower[1..].iter().filter(|a| !a.starts_with('-')).count() > 1 && git_local_config_files(git_start).is_empty())) =>
+        {
+            false
+        }
         "git" => match sub {
             // `git branch` may only list/inspect: no positional args (branch
             // creation) and only read-only flags (`-d/-D/-m/-M/-c/-f` etc. excluded).
@@ -844,15 +945,19 @@ fn is_builtin_safe_command(command: &str, root: &Path, git_start: &Path) -> bool
             "status" | "diff" | "log" | "show" | "rev-parse" => {
                 !lower.iter().any(|a| a == "-c" || a.starts_with("--config") || a.starts_with("--output") || a == "--ext-diff" || a.starts_with("--exec"))
                     && !git_local_config_risky(git_start)
+                    && !allowlist::inside_bare_repository(git_start, root)
             }
             _ => false,
         },
         _ => false,
     };
-    allowed && args_stay_in_workspace(&program, args, root) && !args_touch_protected(&program, args, root)
+    allowed
+        && args_stay_in_workspace(&program, args, root, git_start)
+        && !args_touch_protected(&program, args, root, git_start)
+        && (!matches!(program.as_str(), "grep" | "rg") || search::reads_only_ordinary_files(&program, args, git_start))
 }
 
-fn command_executes_repo_code(command: &str) -> bool {
+fn cargo_executes_repo_code(command: &str) -> bool {
     if !is_simple_shell_command(command) {
         return false;
     }
@@ -1056,6 +1161,14 @@ fn is_protected_name(name: &str) -> bool {
         || n.ends_with(".pem")
 }
 
+/// True when a file or folder name says that it holds credentials, so that a
+/// search must not print its contents without an approval. Templates such as
+/// `.env.example` are committed on purpose and hold none.
+pub fn holds_credentials(name: &str) -> bool {
+    let template = matches!(normalized_component_name(name).strip_prefix(".env."), Some("example" | "sample" | "template" | "dist"));
+    is_protected_name(name) && !template
+}
+
 /// Protected paths: VCS metadata, harness state, SSH/credentials, env files.
 fn is_protected(target: &Path, workspace_root: &Path) -> bool {
     let rel = target.strip_prefix(workspace_root).unwrap_or(target);
@@ -1142,7 +1255,7 @@ mod tests {
         assert_eq!(write_mode.check_path("fs.read", &env_file).effect, Effect::Ask);
         let cargo_test = write_mode.check_shell("cargo test");
         assert_eq!(cargo_test.effect, Effect::Ask, "repo build/test code needs approval");
-        assert!(!cargo_test.rememberable, "a grant must not survive repository code changes");
+        assert!(cargo_test.rememberable && !cargo_test.persistable, "a grant must not outlive the session: {cargo_test:?}");
         assert_eq!(write_mode.check_shell("python x.py").effect, Effect::Ask, "unknown programs still ask");
         assert_eq!(write_mode.check_shell("curl https://example.com").effect, Effect::Ask, "network tools still ask");
         assert_eq!(write_mode.check_path("fs.delete", &inside).effect, Effect::Ask);
@@ -1389,6 +1502,33 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// `web_fetch` is approved per site. A rule written by hand may still name
+    /// the whole tool.
+    #[test]
+    fn a_remembered_approval_covers_only_the_part_it_was_given_for() {
+        let fetch = |rules: Vec<Rule>, site: &str| {
+            PolicyEngine::new("/nonexistent", PolicyMode::WorkspaceWrite, rules).check_part("tool.web_fetch", site, "web_fetch").effect
+        };
+        let (docs, other) = ("https://docs.rs", "https://elsewhere.example");
+        assert_eq!(fetch(vec![], docs), Effect::Ask);
+
+        let remembered = || vec![exact_rule("tool.web_fetch", docs, Effect::Allow)];
+        assert_eq!(fetch(remembered(), docs), Effect::Allow);
+        assert_eq!(fetch(remembered(), other), Effect::Ask);
+        // Stored by a version that asked once for every site.
+        assert_eq!(fetch(vec![exact_rule("tool.web_fetch", "web_fetch", Effect::Allow)], docs), Effect::Ask);
+
+        let by_hand = |resource: &str, effect| vec![rule("tool.web_fetch", resource, effect, Scope::User)];
+        for resource in ["web_fetch", "*"] {
+            assert_eq!(fetch(by_hand(resource, Effect::Allow), other), Effect::Allow, "{resource}");
+            assert_eq!(fetch(by_hand(resource, Effect::Deny), other), Effect::Deny, "{resource}");
+        }
+        assert_eq!(fetch(by_hand("https://docs.*", Effect::Allow), docs), Effect::Allow);
+        assert_eq!(fetch(by_hand("https://docs.*", Effect::Allow), other), Effect::Ask);
+        // A refusal is never narrowed.
+        assert_eq!(fetch(vec![exact_rule("tool.web_fetch", "web_fetch", Effect::Deny)], docs), Effect::Deny);
+    }
+
     #[test]
     fn replacing_rules_revokes_a_live_exact_grant() {
         let root = ws("live_revoke");
@@ -1606,7 +1746,7 @@ mod tests {
         for cmd in ["cargo test", "cargo test --workspace --all-targets", "cargo check", "cargo build --release", "cargo clippy --all-targets", "cargo run"] {
             let d = ww.check_shell(cmd);
             assert_eq!(d.effect, Effect::Ask, "{cmd}: {d:?}");
-            assert!(!d.rememberable, "{cmd} must be a one-time approval: {d:?}");
+            assert!(d.rememberable && !d.persistable, "{cmd} must not be approved for good: {d:?}");
         }
         // Subdirectory cwd inside the workspace still allows the safe list.
         let d = ww.check_shell_in_dir("cargo metadata", Some("src"));

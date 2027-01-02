@@ -45,12 +45,12 @@ use crate::consent::{ConsentDecision, ConsentRequest};
 use crate::tool::*;
 use async_trait::async_trait;
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
-use tea_config::cua::{cua_config_path_in, effective_grant, grant_app, load_cua_config_in, save_cua_config_in, CuaConfig};
-use tea_cua::{AppInfo, AxNode, AxTree, CuaBackend, CuaError, KeyModifier, KeyPress, MouseButton, TreeOpts, WindowInfo};
+use tea_config::cua::{cua_config_path_in, effective_grant, grant_app, load_cua_config_in, update_cua_config_in, CuaConfig};
+use tea_cua::{client_position, picture_size, AppInfo, AxNode, AxTree, CuaBackend, CuaError, KeyModifier, KeyPress, MouseButton, TreeOpts, WindowInfo};
 use tea_protocol::{ToolCall, ToolResult, ToolSpec};
 
 /// Actions accepted by the `computer` (observation) tool.
@@ -65,8 +65,15 @@ pub const MAX_ARGS_PREVIEW_CHARS: usize = 120;
 /// Session-consent store key reserved for session-wide system-input approval.
 const SYSTEM_INPUT_SESSION_KEY: &str = "system_input";
 
-/// Shared session-consent store: `app_id + stamp` keys (and `"system_input"`).
-type SessionStore = Arc<Mutex<HashSet<String>>>;
+#[derive(Default)]
+struct ComputerSession {
+    /// Session consent keys: app id plus stamp, or `"system_input"`.
+    grants: HashSet<String>,
+    /// Client sizes at capture time, keyed by window id.
+    captures: HashMap<String, [u32; 2]>,
+}
+
+type SessionStore = Arc<Mutex<ComputerSession>>;
 
 /// `computer` — observe local desktop applications, windows, accessibility
 /// trees and screenshots.
@@ -90,7 +97,7 @@ impl ComputerTool {
     /// override (`None` resolves `tea_config::default_config_dir()` at call
     /// time). For tests; production uses [`Default`] or [`computer_tools_for`].
     pub fn with_backend(backend: Arc<dyn CuaBackend>, config_dir: Option<PathBuf>) -> Self {
-        Self { backend, session: Arc::new(Mutex::new(HashSet::new())), config_dir }
+        Self { backend, session: SessionStore::default(), config_dir }
     }
 }
 
@@ -105,7 +112,7 @@ impl ComputerActTool {
     /// override (`None` resolves `tea_config::default_config_dir()` at call
     /// time). For tests; production uses [`Default`] or [`computer_tools_for`].
     pub fn with_backend(backend: Arc<dyn CuaBackend>, config_dir: Option<PathBuf>) -> Self {
-        Self { backend, session: Arc::new(Mutex::new(HashSet::new())), config_dir }
+        Self { backend, session: SessionStore::default(), config_dir }
     }
 }
 
@@ -119,7 +126,7 @@ impl Default for ComputerActTool {
 /// dir override and one session-consent store ("Allow for session" granted in
 /// one tool applies to the other).
 pub fn computer_tools_for(backend: Arc<dyn CuaBackend>, config_dir: Option<PathBuf>) -> (Arc<ComputerTool>, Arc<ComputerActTool>) {
-    let session: SessionStore = Arc::new(Mutex::new(HashSet::new()));
+    let session: SessionStore = SessionStore::default();
     let observe = Arc::new(ComputerTool { backend: backend.clone(), session: session.clone(), config_dir: config_dir.clone() });
     let act = Arc::new(ComputerActTool { backend, session, config_dir });
     (observe, act)
@@ -256,6 +263,7 @@ struct AppTarget {
     app_id: String,
     app_name: String,
     stamp: String,
+    client_size: Option<[u32; 2]>,
 }
 
 /// Canonical application id: trim, lowercase and backslash separators
@@ -368,15 +376,17 @@ fn app_matches(app: &AppInfo, wanted: &str) -> bool {
 
 fn target_from_app(app: &AppInfo, fallback_id: &str) -> AppTarget {
     let app_id = app_id_of(app, fallback_id);
-    AppTarget { app_name: app_name_of(app, &app_id), app_id, stamp: app.stamp.clone() }
+    AppTarget { app_name: app_name_of(app, &app_id), app_id, stamp: app.stamp.clone(), client_size: None }
 }
 
 fn app_target_for_window(window: &WindowInfo, apps: &[AppInfo]) -> AppTarget {
     let wanted = normalize_app_id(&window.app_id);
-    match apps.iter().find(|a| app_matches(a, &wanted)) {
+    let mut target = match apps.iter().find(|a| app_matches(a, &wanted)) {
         Some(app) => target_from_app(app, &wanted),
-        None => AppTarget { app_name: exe_stem(&wanted), app_id: wanted, stamp: String::new() },
-    }
+        None => AppTarget { app_name: exe_stem(&wanted), app_id: wanted, stamp: String::new(), client_size: None },
+    };
+    target.client_size = Some(window.client_size);
+    target
 }
 
 /// Resolve the application owning `window_id` via `list_windows` + `list_apps`.
@@ -419,7 +429,7 @@ fn resolve_launch_target(backend: &dyn CuaBackend, target: &str) -> Result<AppTa
         return Ok(target_from_app(app, &wanted));
     }
     let stamp = file_stamp(Path::new(target));
-    Ok(AppTarget { app_id: wanted, app_name: exe_stem(target), stamp })
+    Ok(AppTarget { app_id: wanted, app_name: exe_stem(target), stamp, client_size: None })
 }
 
 fn session_key(app_id: &str, stamp: &str) -> String {
@@ -427,12 +437,12 @@ fn session_key(app_id: &str, stamp: &str) -> String {
 }
 
 fn session_has(session: &SessionStore, key: &str) -> bool {
-    session.lock().map(|s| s.contains(key)).unwrap_or(false)
+    session.lock().map(|s| s.grants.contains(key)).unwrap_or(false)
 }
 
 fn session_insert(session: &SessionStore, key: &str) {
     if let Ok(mut s) = session.lock() {
-        s.insert(key.to_string());
+        s.grants.insert(key.to_string());
     }
 }
 
@@ -539,8 +549,10 @@ async fn ensure_app_consent(
         }
         ConsentDecision::AllowAlways => {
             grant_app(cfg, &target.app_id, &target.app_name, &target.stamp, "allow");
+            // `cfg` is as old as the question: the user may have switched
+            // Computer Use off or revoked another app while it was open.
             // Best effort: the in-memory decision still applies this turn.
-            let _ = save_cua_config_in(cfg_dir, cfg);
+            let _ = update_cua_config_in(cfg_dir, |saved| grant_app(saved, &target.app_id, &target.app_name, &target.stamp, "allow"));
             if use_system_input {
                 session_insert(session, SYSTEM_INPUT_SESSION_KEY);
             }
@@ -690,6 +702,22 @@ impl Default for ActArgs {
             count: 1,
             delta_y: None,
         }
+    }
+}
+
+impl ActArgs {
+    /// The model picks positions in a screenshot, which may be smaller than the window.
+    fn take_positions_to_window(&mut self, client_size: [u32; 2]) -> Result<(), CuaError> {
+        let [width, height] = picture_size(client_size);
+        for (x, y) in [(&mut self.x, &mut self.y), (&mut self.to_x, &mut self.to_y)] {
+            if let (Some(x), Some(y)) = (x, y) {
+                if *x < 0 || *y < 0 || *x as u32 >= width || *y as u32 >= height {
+                    return Err(CuaError::InvalidArgs(format!("position ({x},{y}) is outside the {width}x{height} screenshot")));
+                }
+                [*x, *y] = client_position(client_size, [*x, *y]);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -918,7 +946,7 @@ impl Tool for ComputerTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "computer".into(),
-            description: "Observe local desktop applications and windows on Windows via UI Automation. Actions: list_apps (running apps with executable path and stamp), list_windows (visible top-level windows; optional app filter), screenshot (saves a PNG and returns its path and pixel size), read_tree (accessibility tree with element ids for computer_act). Prefer read_tree plus element-targeted actions in computer_act over coordinates; take a screenshot when the accessibility tree is unreadable or visual state matters. Requires computer use to be enabled in cua_config.json; window actions require per-app consent.".into(),
+            description: "Observe local desktop applications and windows on Windows via UI Automation. Actions: list_apps (running apps with executable path and stamp), list_windows (visible top-level windows; optional app filter), screenshot (saves a PNG of the window content, scaled down if it is large, and returns its path and pixel size), read_tree (accessibility tree with element ids for computer_act). Prefer read_tree plus element-targeted actions in computer_act over coordinates; take a screenshot when the accessibility tree is unreadable or visual state matters. Requires computer use to be enabled in cua_config.json; window actions require per-app consent.".into(),
             schema: schema_object(
                 json!({
                     "action": {
@@ -976,6 +1004,10 @@ impl Tool for ComputerTool {
                             let wanted = normalize_app_id(&filter);
                             windows.retain(|w| normalize_app_id(&w.app_id) == wanted);
                         }
+                        // The model only ever counts in pixels of the screenshot.
+                        for window in &mut windows {
+                            window.client_size = picture_size(window.client_size);
+                        }
                         emit_dispatched_ok(ctx, &action);
                         ToolResult::ok(&call.id, serde_json::to_string_pretty(&windows).unwrap_or_else(|_| "[]".to_string()))
                     }
@@ -1027,6 +1059,9 @@ impl Tool for ComputerTool {
                     "screenshot" => match self.backend.screenshot(&window_id) {
                         Ok(shot) => match save_screenshot(ctx, &call.id, &shot.png) {
                             Ok(saved) => {
+                                let [left, top, right, bottom] = shot.window_rect;
+                                let size = [left.abs_diff(right), top.abs_diff(bottom)];
+                                self.session.lock().unwrap_or_else(|e| e.into_inner()).captures.insert(window_id.clone(), size);
                                 emit_dispatched_ok(ctx, &action);
                                 // Side-channel: the kernel/session attach this PNG to the
                                 // tool result as model-facing image content.
@@ -1081,7 +1116,7 @@ impl Tool for ComputerActTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "computer_act".into(),
-            description: "Act on local Windows desktop windows and applications. Prefer element actions driven by the `computer` read_tree tool (invoke, set_value, select, click with element_id); then window management (show, activate) and launch; only then coordinate-based input (click with x/y, drag, scroll, mouse_move, type, press_key). Coordinates are window-relative client pixels. Intrusiveness, least to most: read_tree + element actions -> show -> activate -> coordinate input -> use_system_input=true (real mouse/keyboard; requires allow_system_input=true in cua_config.json and is only needed when synthetic window messages are ignored). Every app must be consented per executable path before a window action. Verify results with read_tree or screenshot after every action.".into(),
+            description: "Act on local Windows desktop windows and applications. Prefer element actions driven by the `computer` read_tree tool (invoke, set_value, select, click with element_id); then window management (show, activate) and launch; only then coordinate-based input (click with x/y, drag, scroll, mouse_move, type, press_key). Coordinates are pixels of a `computer` screenshot of the window, counted from its top left corner. Intrusiveness, least to most: read_tree + element actions -> show -> activate -> coordinate input -> use_system_input=true (real mouse/keyboard; requires allow_system_input=true in cua_config.json and is only needed when synthetic window messages are ignored). Every app must be consented per executable path before a window action. Verify results with read_tree or screenshot after every action.".into(),
             schema: schema_object(
                 json!({
                     "action": {
@@ -1092,10 +1127,10 @@ impl Tool for ComputerActTool {
                     "window_id": {"type": "string", "description": "Target window id from list_windows (required for window actions; optional for type/press_key with use_system_input=true)"},
                     "app": {"type": "string", "description": "For launch: executable path or app id to start"},
                     "element_id": {"type": "string", "description": "Element id from the most recent read_tree of the window (invoke, set_value, select, element click)"},
-                    "x": {"type": "integer", "description": "Window-relative client x coordinate in pixels (click/scroll/drag/mouse_move)"},
-                    "y": {"type": "integer", "description": "Window-relative client y coordinate in pixels (click/scroll/drag/mouse_move)"},
-                    "to_x": {"type": "integer", "description": "Drag destination x coordinate in window-relative client pixels"},
-                    "to_y": {"type": "integer", "description": "Drag destination y coordinate in window-relative client pixels"},
+                    "x": {"type": "integer", "description": "Horizontal position in the window's screenshot, in pixels (click/scroll/drag/mouse_move)"},
+                    "y": {"type": "integer", "description": "Vertical position in the window's screenshot, in pixels (click/scroll/drag/mouse_move)"},
+                    "to_x": {"type": "integer", "description": "Horizontal position in the screenshot where a drag ends"},
+                    "to_y": {"type": "integer", "description": "Vertical position in the screenshot where a drag ends"},
                     "text": {"type": "string", "description": "Text to type (type) or set on an element (set_value)"},
                     "key": {"type": "string", "description": "Key name for press_key: enter, tab, esc, backspace, delete, space, arrows, home, end, pageup, pagedown, f1-f12, a-z, 0-9"},
                     "modifiers": {
@@ -1137,7 +1172,7 @@ impl Tool for ComputerActTool {
         let app_arg = opt_trimmed_str(args, "app");
         let use_system_input = args.get("use_system_input").and_then(|v| v.as_bool()).unwrap_or(false);
 
-        let parsed = match parse_act_args(&action, args, window_id.is_some(), app_arg.as_deref(), use_system_input) {
+        let mut parsed = match parse_act_args(&action, args, window_id.is_some(), app_arg.as_deref(), use_system_input) {
             Ok(p) => p,
             Err(e) => {
                 emit_action(ctx, &action, app_arg.as_deref(), window_id.as_deref(), args);
@@ -1172,6 +1207,16 @@ impl Tool for ComputerActTool {
             }
         }
 
+        if let (Some(window), Some(size), Some(_)) = (window_id.as_deref(), target.as_ref().and_then(|t| t.client_size), parsed.x) {
+            let captured = self.session.lock().unwrap_or_else(|e| e.into_inner()).captures.get(window).copied();
+            if captured.is_some_and(|previous| previous != size) {
+                let error = CuaError::InvalidArgs("window resized since the last screenshot, take a new screenshot before pointing".into());
+                return fail_cua(&call.id, ctx, &action, &error);
+            }
+            if let Err(e) = parsed.take_positions_to_window(size) {
+                return fail_cua(&call.id, ctx, &action, &e);
+            }
+        }
         match dispatch_act(self.backend.as_ref(), &action, window_id.as_deref(), app_arg.as_deref(), &parsed, use_system_input) {
             Ok(text) => {
                 emit_dispatched_ok(ctx, &action);
@@ -1187,7 +1232,7 @@ mod tests {
     use super::*;
     use crate::consent::ConsentHandler;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use tea_config::cua::CuaConfig;
+    use tea_config::cua::{revoke_app, save_cua_config_in, CuaConfig};
     use tea_cua::FakeBackend;
 
     const APP_ID: &str = "c:\\demo\\app.exe";
@@ -1501,6 +1546,38 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// Answers "always" after the user has changed the settings elsewhere.
+    struct SettingsChangedMeanwhile(PathBuf);
+
+    #[async_trait]
+    impl ConsentHandler for SettingsChangedMeanwhile {
+        async fn request_consent(&self, _request: ConsentRequest) -> ConsentDecision {
+            update_cua_config_in(&self.0, |cfg| {
+                cfg.enabled = false;
+                revoke_app(cfg, APP_B_ID);
+            })
+            .unwrap();
+            ConsentDecision::AllowAlways
+        }
+    }
+
+    #[tokio::test]
+    async fn allow_always_keeps_settings_changed_while_the_question_was_open() {
+        let root = temp_root("consent_meanwhile");
+        let cfg_dir = root.join("cfg");
+        write_config(&cfg_dir, true, false, &[(APP_B_ID, "other", STAMP_B)]);
+        let (mut ctx, _) = test_ctx(&root);
+        ctx.consent = Some(Arc::new(SettingsChangedMeanwhile(cfg_dir.clone())));
+        let act = ComputerActTool::with_backend(two_app_backend(), Some(cfg_dir.clone()));
+
+        act.execute(&call("c1", json!({"action": "click", "window_id": WIN, "x": 5, "y": 6})), &ctx).await;
+
+        let saved = load_cua_config_in(&cfg_dir);
+        assert!(!saved.enabled, "Computer Use stays switched off");
+        assert_eq!(saved.app_grants.keys().collect::<Vec<_>>(), [APP_ID], "the revoked app stays revoked, the new one is added");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[tokio::test]
     async fn allow_always_persists_grant_and_fresh_tool_skips_consent() {
         let root = temp_root("allow_always");
@@ -1803,6 +1880,51 @@ mod tests {
         let r = act.execute(&call("l2", json!({"action": "launch", "app": "C:/Demo/App.exe"})), &ctx).await;
         assert_eq!(r.status, tea_protocol::ToolStatus::Ok, "{}", r.preview);
         assert!(backend.recorded_calls().iter().any(|c| c == "launch(C:/Demo/App.exe)"), "{:?}", backend.recorded_calls());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn positions_in_the_screenshot_of_a_large_window_reach_the_same_place_in_the_window() {
+        let root = temp_root("large_window");
+        let cfg_dir = root.join("cfg");
+        write_config(&cfg_dir, true, false, &[(APP_ID, "app", STAMP)]);
+        let window = WindowInfo { rect: [10, 20, 1930, 1100], client_size: [1920, 1080], ..sample_window() };
+        let backend = Arc::new(FakeBackend::new().with_apps(vec![sample_app()]).with_windows(vec![window]).with_screenshot_png(1920, 1080));
+        let (ctx, events) = test_ctx(&root);
+        let (observe, act) = computer_tools_for(backend.clone(), Some(cfg_dir));
+
+        let shot = observe.execute(&call("s", json!({"action": "screenshot", "window_id": WIN})), &ctx).await;
+        assert!(shot.preview.contains("(1456x819 px)"), "{}", shot.preview);
+        let sent = events.lock().unwrap().iter().find(|(kind, _)| kind == "cua/screenshot").unwrap().1.clone();
+        assert_eq!((&sent["width"], &sent["height"]), (&json!(1456), &json!(819)));
+        let listed = observe.execute(&call("l", json!({"action": "list_windows"})), &ctx).await;
+        let listed: Value = serde_json::from_str(&listed.preview).unwrap();
+        assert_eq!(listed[0]["client_size"], json!([1456, 819]), "sizes and positions are in the same pixels");
+
+        for action in [
+            json!({"action": "click", "window_id": WIN, "x": 728, "y": 409}),
+            json!({"action": "scroll", "window_id": WIN, "x": 0, "y": 818, "delta_y": 1}),
+            json!({"action": "drag", "window_id": WIN, "x": 0, "y": 0, "to_x": 1455, "to_y": 818}),
+            json!({"action": "mouse_move", "window_id": WIN, "x": 1455, "y": 0}),
+        ] {
+            let r = act.execute(&call("a", action), &ctx).await;
+            assert_eq!(r.status, tea_protocol::ToolStatus::Ok, "{}", r.preview);
+        }
+        let invalid = act.execute(&call("oob", json!({"action": "click", "window_id": WIN, "x": 1456, "y": 0})), &ctx).await;
+        assert!(invalid.preview.contains("outside"), "{}", invalid.preview);
+        backend.set_windows(vec![sample_window()]);
+        let stale = act.execute(&call("stale", json!({"action": "click", "window_id": WIN, "x": 21, "y": 33})), &ctx).await;
+        assert!(stale.preview.contains("resized"), "{}", stale.preview);
+        let done: Vec<String> = backend.recorded_calls().into_iter().filter(|c| !c.starts_with("list_") && !c.starts_with("screenshot")).collect();
+        assert_eq!(
+            done,
+            [
+                format!("click(window={WIN}, x=960, y=540, element=-, button=left, count=1, system=false)"),
+                format!("scroll(window={WIN}, x=0, y=1079, delta_y=1, system=false)"),
+                format!("drag(window={WIN}, from=(0,0), to=(1919,1079), button=left, system=false)"),
+                format!("mouse_move(window={WIN}, x=1919, y=0, system=false)"),
+            ]
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

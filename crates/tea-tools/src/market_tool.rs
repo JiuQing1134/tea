@@ -316,12 +316,7 @@ mod tests {
         #[cfg(windows)]
         std::fs::write(bin.join("tea-audit-plugin.cmd"), format!("@echo off\r\nmore >nul\r\necho {response}\r\n")).unwrap();
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let p = bin.join("tea-audit-plugin");
-            std::fs::write(&p, format!("#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '{response}'\n")).unwrap();
-            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        crate::write_script(&bin.join("tea-audit-plugin"), &format!("#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '{response}'\n"));
     }
 
     #[tokio::test]

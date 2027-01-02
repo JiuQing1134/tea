@@ -142,9 +142,8 @@ fn store_only(cwd: &Path) -> Orchestrator {
 
 /// Cancel orchestration tasks bound to `session` in the persisted store
 /// (`<workspace>/.tea/orchestrator.json`). Store-only and best-effort: returns
-/// the number of tasks cancelled. Workers running in another process are not
-/// interrupted, but their persisted task state becomes terminal (`cancelled`)
-/// so queued/paused tasks are not picked up again.
+/// the number of tasks cancelled. A worker in another process notices within
+/// about a second and stops its agent.
 pub(crate) fn cancel_tasks_for_session(cwd: &Path, session: &str) -> usize {
     // Don't create `.tea/` (and the store lock file) for workspaces that never
     // used the orchestrator.
@@ -236,7 +235,7 @@ async fn build_exec(cwd: &Path, opts: &ExecOpts) -> anyhow::Result<(Orchestrator
         context_window: eff.config.context_window,
         verify_gate: !(opts.no_verify || eff.config.no_verify.unwrap_or(false)),
         no_progress_limit: 0,
-        plan_first: !opts.no_plan && eff.config.plan_first.unwrap_or(true),
+        plan_first: !opts.no_plan && eff.config.plan_first.unwrap_or(false),
         scope_allow: eff.config.scope_allow.clone(),
         role_models: role_models(&eff),
         compaction_llm: eff.config.compaction_llm.unwrap_or(false),
@@ -534,11 +533,8 @@ pub async fn task(args: TaskArgs) -> anyhow::Result<i32> {
                     eprintln!("task {task_id} is already {}", t.status.as_str());
                     Ok(0)
                 }
-                TaskStatus::Running | TaskStatus::WaitingApproval => {
-                    eprintln!("task {task_id} is {} in another process (use desktop/RPC to cancel it)", t.status.as_str());
-                    Ok(1)
-                }
-                TaskStatus::Queued | TaskStatus::Paused => {
+                // A worker in another process notices it and stops.
+                TaskStatus::Queued | TaskStatus::Paused | TaskStatus::Running | TaskStatus::WaitingApproval => {
                     let updated = orch.cancel(&task_id).map_err(anyhow::Error::msg)?;
                     if json_out {
                         print_json(&json!({"task": updated}));
@@ -557,11 +553,7 @@ pub async fn task(args: TaskArgs) -> anyhow::Result<i32> {
                     eprintln!("task {task_id} is {} and cannot be paused", t.status.as_str());
                     Ok(1)
                 }
-                TaskStatus::Running | TaskStatus::WaitingApproval => {
-                    eprintln!("task {task_id} is {} in another process (use desktop/RPC to pause it)", t.status.as_str());
-                    Ok(1)
-                }
-                TaskStatus::Queued | TaskStatus::Paused => {
+                TaskStatus::Queued | TaskStatus::Paused | TaskStatus::Running | TaskStatus::WaitingApproval => {
                     let updated = orch.pause(&task_id).map_err(anyhow::Error::msg)?;
                     if json_out {
                         print_json(&json!({"task": updated}));

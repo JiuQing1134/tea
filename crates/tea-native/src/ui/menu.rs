@@ -342,23 +342,7 @@ fn debug_viewport_id() -> egui::ViewportId {
     egui::ViewportId::from_hash_of("tea-debug-window")
 }
 
-/// Open `url` in the system default browser.
-pub fn open_url(url: &str) -> Result<(), String> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        std::process::Command::new("cmd").args(["/C", "start", "", url]).creation_flags(CREATE_NO_WINDOW).spawn().map(|_| ()).map_err(|e| format!("cmd: {e}"))
-    }
-    #[cfg(target_os = "macos")]
-    {
-        std::process::Command::new("open").arg(url).spawn().map(|_| ()).map_err(|e| format!("open: {e}"))
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        std::process::Command::new("xdg-open").arg(url).spawn().map(|_| ()).map_err(|e| format!("xdg-open: {e}"))
-    }
-}
+pub use tea_runner::launch::open_url;
 
 /// Run a menu command.
 pub fn execute(app: &mut NativeApp, action: MenuAction, ctx: &egui::Context) {

@@ -19,7 +19,6 @@ pub(crate) fn draw_computer_use_page(app: &mut NativeApp, ui: &mut Ui, _ctx: &eg
     let pal = app.theme.palette();
     let path = app.cua_config_path();
     let mut cfg = app.load_cua_config();
-    let mut save = false;
     app.cua_enable_rect = None;
     app.cua_system_input_rect = None;
     app.cua_revoke_rects.clear();
@@ -62,9 +61,6 @@ pub(crate) fn draw_computer_use_page(app: &mut NativeApp, ui: &mut Ui, _ctx: &eg
     }) {
         app.toggle_section("Computer Use");
     }
-    if cfg != before {
-        save = true;
-    }
 
     let collapsed_apps = app.settings.collapsed_sections.iter().any(|s| s == "Authorized applications");
     let mut revoke: Option<String> = None;
@@ -85,14 +81,15 @@ pub(crate) fn draw_computer_use_page(app: &mut NativeApp, ui: &mut Ui, _ctx: &eg
     }) {
         app.toggle_section("Authorized applications");
     }
-    if let Some(app_id) = revoke {
-        if revoke_app(&mut cfg, &app_id) {
-            save = true;
-        }
-    }
-
-    if save {
-        if let Err(e) = app.save_cua_config(&cfg) {
+    if cfg != before || revoke.is_some() {
+        let saved = app.update_cua_config(|current| {
+            current.enabled = cfg.enabled;
+            current.allow_system_input = cfg.allow_system_input;
+            if let Some(app_id) = &revoke {
+                revoke_app(current, app_id);
+            }
+        });
+        if let Err(e) = saved {
             app.state.toast("error", tv("Saving Computer Use settings failed: {error}", &[("error", &e)]));
         }
     }

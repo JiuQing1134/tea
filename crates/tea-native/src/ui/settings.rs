@@ -1064,7 +1064,7 @@ pub struct ProviderPreset {
 /// Common providers for the "Choose provider" quick setup. Endpoints and model ids
 /// mirror the built-in defaults used elsewhere in the app (`ui/chat.rs` and the
 /// `tea-cli` config): DeepSeek `deepseek-flash` / `deepseek-v4-pro`, Anthropic
-/// `claude-sonnet-4-5`, plus the open relays the project itself talks to. Any other
+/// `claude-sonnet-5-6`, plus the open relays the project itself talks to. Any other
 /// endpoint goes through the full custom provider editor.
 pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
     ProviderPreset {
@@ -1082,8 +1082,8 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
         kind: "anthropic",
         base_url: "https://api.anthropic.com",
         auth: "x-api-key",
-        default_model: "claude-sonnet-4-5",
-        models: &["claude-sonnet-4-5", "claude-opus-4-5", "claude-haiku-4-5"],
+        default_model: "claude-sonnet-5-6",
+        models: &["claude-sonnet-5-6", "claude-opus-5-6", "claude-haiku-5-5"],
     },
     ProviderPreset {
         id: "openai",
@@ -1737,7 +1737,7 @@ fn profile_editor(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
                     d.auth = "x-api-key".into();
                     d.base_url = "https://api.anthropic.com".into();
                     if d.model.is_empty() {
-                        d.model = "claude-sonnet-4-5".into();
+                        d.model = "claude-sonnet-5-6".into();
                     }
                 }
                 "openai" => {

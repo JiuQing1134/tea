@@ -429,6 +429,59 @@ async fn run_anthropic_sse(body: String) -> Result<Vec<Result<StreamEvent, LlmEr
     Ok(items)
 }
 
+#[tokio::test]
+async fn openai_nullable_delta_fields_preserve_content_and_trailing_usage() {
+    let body = r#"data: {"choices":[{"delta":{"content":"A"}}]}
+
+data: {"choices":[{"delta":{"content":"B","tool_calls":null}}]}
+
+data: {"choices":[{"delta":{"content":"C","tool_calls":[]},"finish_reason":"stop"}]}
+
+data: {"choices":null,"usage":{"prompt_tokens":12}}
+
+data: [DONE]
+
+"#;
+    let items = run_openai_sse(body.to_string()).await.unwrap().into_iter().collect::<Result<Vec<_>, _>>().unwrap();
+    assert!(
+        matches!(
+            &items[..],
+            [StreamEvent::TextDelta {text: a}, StreamEvent::TextDelta {text: b}, StreamEvent::TextDelta {text: c},
+             StreamEvent::Finish {reason: FinishReason::Stop, ..}, StreamEvent::Usage {usage}]
+                if a == "A" && b == "B" && c == "C" && usage.input_tokens == 12
+        ),
+        "{items:?}"
+    );
+}
+
+#[tokio::test]
+async fn openai_sse_errors_discard_pending_calls_even_before_done_or_at_eof() {
+    let pending = r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"read","arguments":"{}"}}]}}]}"#;
+    for ending in [
+        "data: {\"error\":{\"code\":503}}\n\ndata: [DONE]\n\n",
+        "data: {\"error\":{\"code\":502},\"choices\":[{\"finish_reason\":\"error\"}]}",
+        "event: error\ndata: {\"message\":\"upstream disconnected\"}\n\ndata: [DONE]\n\n",
+        "data: {\"choices\":[{\"finish_reason\":\"unknown_provider_error\"}]}\n\ndata: [DONE]\n\n",
+        "data: {invalid\n\ndata: [DONE]\n\n",
+    ] {
+        let items = run_openai_sse(format!("{pending}\n\n{ending}")).await.unwrap();
+        assert!(matches!(items.last(), Some(Err(_) | Ok(StreamEvent::Finish { reason: FinishReason::Error, .. }))), "{items:?}");
+        assert!(!items.iter().any(|e| matches!(e, Ok(StreamEvent::ToolCallDone { .. }))), "{items:?}");
+    }
+}
+
+#[tokio::test]
+async fn anthropic_stream_cannot_finish_normally_after_context_limit_or_invalid_data() {
+    let limit = r#"data: {"type":"message_delta","delta":{"stop_reason":"model_context_window_exceeded"}}"#;
+    let end = "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+    let events = run_anthropic_sse(format!("{limit}\n\n{end}")).await.unwrap();
+    assert!(matches!(events.last(), Some(Ok(StreamEvent::Finish { reason: FinishReason::Length, .. }))), "{events:?}");
+    for malformed in ["event: content_block_delta\ndata: {invalid", "data: {\"error\":{\"message\":\"failed\"}}"] {
+        let items = run_anthropic_sse(format!("{malformed}\n\n{end}")).await.unwrap();
+        assert!(matches!(items.last(), Some(Err(_) | Ok(StreamEvent::Finish { reason: FinishReason::Error, .. }))), "{items:?}");
+    }
+}
+
 #[derive(Clone, Debug)]
 enum End {
     None,

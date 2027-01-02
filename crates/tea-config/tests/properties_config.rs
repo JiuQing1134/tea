@@ -663,7 +663,7 @@ proptest! {
             .unwrap()
             .flatten()
             .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|n| n != "mcp_config.toml")
+            .filter(|n| n != "mcp_config.toml" && n != ".config.lock")
             .collect();
         prop_assert!(leftovers.is_empty(), "no temp files after MCP mutations: {:?}", leftovers);
     }

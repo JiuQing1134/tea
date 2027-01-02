@@ -27,6 +27,7 @@ use crate::config::AppConfig;
 use futures_util::StreamExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
+use tea_llm::claude;
 use tea_llm::provider::{ModelRequest, Provider, StreamEvent};
 use tea_protocol::Message;
 use tokio_util::sync::CancellationToken;
@@ -166,13 +167,14 @@ impl CliAuditLlm {
 }
 
 async fn call_audit_model(provider: Arc<dyn Provider>, model: String, system: &str, user: &str) -> Result<String, String> {
+    let effort = claude::effort_for_short_answer(&model, None);
     let req = ModelRequest {
+        max_output_tokens: Some(claude::max_tokens_for_answer(&model, effort.as_deref(), AUDIT_MAX_OUTPUT_TOKENS)),
         model,
         messages: vec![Message::system(system), Message::user(user)],
         tools: Vec::new(),
-        max_output_tokens: Some(AUDIT_MAX_OUTPUT_TOKENS),
         temperature: Some(0.0),
-        reasoning_effort: None,
+        reasoning_effort: effort,
     };
     let fut = async {
         let mut stream = provider.stream(req, CancellationToken::new()).await.map_err(|e| format!("audit model call failed: {e}"))?;
@@ -501,10 +503,13 @@ mod tests {
         fs::write(bin.join("tea-audit-plugin.cmd"), format!("@echo off\r\nmore >nul\r\necho {response}\r\n")).unwrap();
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let p = bin.join("tea-audit-plugin");
-            fs::write(&p, format!("#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '{response}'\n")).unwrap();
-            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+            // A shell writes it, because a process that another test starts
+            // meanwhile would inherit our descriptor, and Linux does not run a
+            // file that anyone has open for writing.
+            let script = format!("#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '{response}'\n");
+            let write = "printf %s \"$1\" > \"$0\" && chmod 755 \"$0\"";
+            let shell = std::process::Command::new("sh").args(["-c", write]).arg(bin.join("tea-audit-plugin")).arg(script).status();
+            assert!(shell.unwrap().success());
         }
     }
 

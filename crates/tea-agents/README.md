@@ -99,6 +99,13 @@ Tea implements the local equivalent in three layers:
        the resolved merge and lands it on main. `te agents sync <key> --abort` cancels an
        in-progress sync merge. This keeps token use low: no agent has to re-read or
        regenerate whole files from main; git does the three-way merge locally for free.
+   - **All agents at once (`te agents merge --all`, `Hub::merge_plan` + `Hub::merge_all`)**:
+     merges every agent of the repository that is done, in the order they were started,
+     each checked on top of those before it. The plan names the files that more than one
+     agent changed. A failed check or a conflict only stops its own agent. Conflicts are
+     handed back last, when everything else has landed: main is synced into the worktree
+     and the agent is asked to resolve it (`--no-hand-back` only reports them). Codex and
+     ACP turns are waited for, because they end together with the command.
    - `HubSnapshot.conflicts` / `AgentSummary.paused` + `conflict_note` expose this state
      to the native UI (paused banner with Resume; sidebar `Paused` marker).
 
@@ -208,6 +215,7 @@ te agents interrupt <key> | te agents stop <key>
 te agents diff <key> [--json]
 te agents apply <key> [--json]
 te agents merge <key> [--check CMD]… [--no-detect] [--no-commit] [--timeout-secs N] [--json]
+te agents merge --all [--no-hand-back] [--check CMD]… [--no-detect] [--timeout-secs N] [--json]
 te agents sync <key> [--abort] [--json]
 te agents cleanup <key> [--force] [--json]
 te agents resume <key> [--json]

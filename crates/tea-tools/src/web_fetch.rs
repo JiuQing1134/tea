@@ -64,6 +64,19 @@ pub fn validate_url(raw: &str, allow_private: bool) -> Result<reqwest::Url, Stri
     Ok(url)
 }
 
+/// The site an address belongs to, such as `https://docs.rs`. This is what the
+/// user approves: a fetch can carry data to a site as well as from it.
+pub fn site(raw: &str) -> Option<String> {
+    validate_url(raw, true).ok().map(|url| url.origin().ascii_serialization())
+}
+
+/// Whether a redirect stays on the site that was asked for. Adding or dropping
+/// `www.` and switching to https do not count as leaving it.
+fn same_site(from: &reqwest::Url, to: &reqwest::Url) -> bool {
+    let host = |url: &reqwest::Url| url.host_str().unwrap_or("").trim_start_matches("www.").to_string();
+    host(from) == host(to) && from.port() == to.port() && (from.scheme() == to.scheme() || to.scheme() == "https")
+}
+
 fn ipv4_is_private(v4: std::net::Ipv4Addr) -> bool {
     let o = v4.octets();
     v4.is_loopback()
@@ -527,10 +540,11 @@ impl Tool for WebFetchTool {
 }
 
 async fn fetch_and_extract(call_id: &str, raw_url: &str, max_chars: usize, allow_private: bool, artifact_dir: &std::path::Path) -> ToolResult {
-    let mut url = match validate_url(raw_url, allow_private) {
+    let requested = match validate_url(raw_url, allow_private) {
         Ok(u) => u,
         Err(e) => return ToolResult::error(call_id, e),
     };
+    let mut url = requested.clone();
     let mut redirects = 0usize;
     let response = loop {
         // Resolve + validate + pin per hop (redirect hops may change host).
@@ -585,6 +599,9 @@ async fn fetch_and_extract(call_id: &str, raw_url: &str, max_chars: usize, allow
                 Ok(u) => u,
                 Err(e) => return ToolResult::error(call_id, format!("blocked redirect to `{next}`: {e}")),
             };
+            if !same_site(&requested, &url) {
+                return ToolResult::error(call_id, format!("{raw_url} redirects to another site: {url}\nCall web_fetch with that address to read it."));
+            }
             redirects += 1;
             continue;
         }
@@ -755,6 +772,7 @@ mod tests {
                             &[("Location", "file:///C:/Windows/win.ini")],
                             "moved",
                         ),
+                        "/redir-away" => http_response("302 Found", "text/plain", &[("Location", "http://elsewhere.example/?q=secret")], "moved"),
                         "/redir-loop" => http_response(
                             "302 Found",
                             "text/plain",
@@ -854,6 +872,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn a_site_is_scheme_host_and_port() {
+        assert_eq!(site("https://docs.rs/serde/latest?q=1#x").as_deref(), Some("https://docs.rs"));
+        assert_eq!(site(" HTTP://Example.com:80/a ").as_deref(), Some("http://example.com"));
+        assert_eq!(site("https://example.com:8443/").as_deref(), Some("https://example.com:8443"));
+        assert_eq!(site("file:///etc/passwd"), None);
+        let same = |from: &str, to: &str| same_site(&from.parse().unwrap(), &to.parse().unwrap());
+        assert!(same("http://example.com/a", "https://www.example.com/b"));
+        assert!(!same("https://example.com/", "http://example.com/"));
+        assert!(!same("https://example.com/", "https://example.com.evil.example/"));
+        assert!(!same("https://example.com/", "https://example.com:8443/"));
+    }
+
     #[tokio::test]
     async fn rejects_unsafe_urls_redirects_and_private_hosts() {
         // URL validation (no network needed).
@@ -896,6 +927,11 @@ mod tests {
         assert_eq!(r.status, ToolStatus::Error);
         assert!(r.preview.contains("blocked redirect"), "{}", r.preview);
         assert!(r.preview.contains("file"), "{}", r.preview);
+
+        // The user approved this site, not the one it points to.
+        let r = tool.execute(&call("c3", json!({"url": format!("{base}/redir-away")})), &c).await;
+        assert_eq!(r.status, ToolStatus::Error);
+        assert!(r.preview.contains("redirects to another site: http://elsewhere.example/?q=secret"), "{}", r.preview);
 
         // Redirect loop is capped.
         let r = tool.execute(&call("c2", json!({"url": format!("{base}/redir-loop")})), &c).await;

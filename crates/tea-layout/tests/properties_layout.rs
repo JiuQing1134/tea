@@ -78,13 +78,11 @@ proptest! {
         upper in any::<bool>(),
         stem in doc_stem(),
     ) {
-        let (d, r) = rust_rules_fixture("classify");
         let ext = if upper { ext.to_ascii_uppercase() } else { ext.to_string() };
         let fname = format!("{stem}.{ext}");
-        prop_assert_eq!(classify(&r, &fname), FileKind::Doc, "file {} must classify as a document", fname);
+        prop_assert_eq!(classify(&fname), FileKind::Doc, "file {} must classify as a document", fname);
         // Classification is deterministic for the same input.
-        prop_assert_eq!(classify(&r, &fname), classify(&r, &fname));
-        let _ = d;
+        prop_assert_eq!(classify(&fname), classify(&fname));
     }
 
     /// BUG-117: a document (text OR Office deliverable) created at the workspace root is
@@ -110,18 +108,16 @@ proptest! {
     /// for arbitrary generated extensions (including unknown ones).
     #[test]
     fn prop_bug_117_classification_is_case_insensitive_and_stable(ext in "[a-zA-Z0-9]{1,8}") {
-        let (d, r) = rust_rules_fixture("case");
-        let lower = classify(&r, &format!("report.{}", ext.to_ascii_lowercase()));
-        let upper = classify(&r, &format!("report.{}", ext.to_ascii_uppercase()));
-        let mixed = classify(&r, &format!("report.{ext}"));
+        let lower = classify(&format!("report.{}", ext.to_ascii_lowercase()));
+        let upper = classify(&format!("report.{}", ext.to_ascii_uppercase()));
+        let mixed = classify(&format!("report.{ext}"));
         prop_assert_eq!(lower, upper);
         prop_assert_eq!(lower, mixed);
-        prop_assert_eq!(lower, classify(&r, &format!("report.{ext}")));
+        prop_assert_eq!(lower, classify(&format!("report.{ext}")));
         // An Office extension in any casing is always a document.
         if ext.eq_ignore_ascii_case("docx") || ext.eq_ignore_ascii_case("pptx") || ext.eq_ignore_ascii_case("xlsx") {
             prop_assert_eq!(mixed, FileKind::Doc);
         }
-        let _ = d;
     }
 
     /// BUG-117 exported `normalize_rel`: removes backslashes and leading `./`, only keeps a

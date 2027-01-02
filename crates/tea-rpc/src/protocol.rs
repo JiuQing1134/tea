@@ -153,10 +153,14 @@ pub enum RpcCommand {
     ChangeAccept {
         path: String,
     },
-    /// Revert an AI file change to the pre-image snapshot recorded by the
-    /// latest `file/changed` event for `path` (records `change/reverted`).
+    /// Put `path` back to what it was before the AI's changes that are not
+    /// accepted yet (records `change/reverted`). Without `force` this fails
+    /// with `data.code = "other_changes"` if the file also holds changes that
+    /// the AI did not make.
     ChangeRevert {
         path: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        force: bool,
     },
     /// Read an artifact (pre-image snapshot / spilled output) by handle;
     /// content is capped at 512 KiB.
@@ -347,6 +351,10 @@ pub enum RpcOut {
         /// grants are downgraded to a one-time allow by the kernel.
         #[serde(default = "default_true")]
         rememberable: bool,
+        /// False when the request runs code from the repository: an always
+        /// grant is downgraded to a session grant by the kernel.
+        #[serde(default = "default_true")]
+        persistable: bool,
         /// Coarse risk level (`low` | `medium` | `high` | `critical`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         risk: Option<String>,
@@ -381,6 +389,10 @@ impl RpcOut {
     }
     pub fn err(id: Option<String>, command: &str, error: impl Into<String>) -> Self {
         RpcOut::Response { id, command: command.to_string(), success: false, data: None, error: Some(error.into()) }
+    }
+    /// An error that the client can tell from others by its `code`.
+    pub fn err_code(id: Option<String>, command: &str, code: &str, error: impl Into<String>) -> Self {
+        RpcOut::Response { id, command: command.to_string(), success: false, data: Some(serde_json::json!({"code": code})), error: Some(error.into()) }
     }
 }
 
@@ -553,14 +565,20 @@ mod tests {
 
         let f: CommandFrame = serde_json::from_str(r#"{"id":"c2","type":"change_revert","path":"src\\a.rs"}"#).unwrap();
         assert_eq!(f.id.as_deref(), Some("c2"));
-        assert_eq!(f.command, RpcCommand::ChangeRevert { path: "src\\a.rs".into() });
+        assert_eq!(f.command, RpcCommand::ChangeRevert { path: "src\\a.rs".into(), force: false });
+
+        let f: CommandFrame = serde_json::from_str(r#"{"id":"c2","type":"change_revert","path":"a.rs","force":true}"#).unwrap();
+        assert_eq!(f.command, RpcCommand::ChangeRevert { path: "a.rs".into(), force: true });
 
         let f: CommandFrame = serde_json::from_str(r#"{"id":"c3","type":"artifact_read","handle":"art_0123"}"#).unwrap();
         assert_eq!(f.id.as_deref(), Some("c3"));
         assert_eq!(f.command, RpcCommand::ArtifactRead { handle: "art_0123".into() });
 
         assert_eq!(serde_json::to_string(&RpcCommand::ChangeAccept { path: "a.txt".into() }).unwrap(), r#"{"type":"change_accept","path":"a.txt"}"#);
-        assert_eq!(serde_json::to_string(&RpcCommand::ChangeRevert { path: "a.txt".into() }).unwrap(), r#"{"type":"change_revert","path":"a.txt"}"#);
+        assert_eq!(
+            serde_json::to_string(&RpcCommand::ChangeRevert { path: "a.txt".into(), force: false }).unwrap(),
+            r#"{"type":"change_revert","path":"a.txt"}"#
+        );
         assert_eq!(serde_json::to_string(&RpcCommand::ArtifactRead { handle: "art_x".into() }).unwrap(), r#"{"type":"artifact_read","handle":"art_x"}"#);
         // Missing required fields are rejected.
         assert!(serde_json::from_str::<CommandFrame>(r#"{"type":"change_accept"}"#).is_err());
@@ -579,6 +597,7 @@ mod tests {
             reason: "ask".into(),
             preview: "edit(...)".into(),
             rememberable: true,
+            persistable: false,
             risk: Some("low".into()),
             diff: Some("@@ -1,1 +1,1 @@\n-    1| old\n+    1| new".into()),
             task_id: None,
@@ -586,6 +605,7 @@ mod tests {
         let v = serde_json::to_value(&out).unwrap();
         assert_eq!(v["type"], "approval_request");
         assert_eq!(v["risk"], "low");
+        assert_eq!((&v["rememberable"], &v["persistable"]), (&true.into(), &false.into()));
         assert!(v["diff"].as_str().unwrap().contains("-    1| old"));
         assert!(v.get("task_id").is_none());
         // Optional risk/diff are omitted when absent (back-compat with old hosts).
@@ -598,6 +618,7 @@ mod tests {
             reason: "ask".into(),
             preview: "shell(...)".into(),
             rememberable: false,
+            persistable: false,
             risk: None,
             diff: None,
             task_id: None,

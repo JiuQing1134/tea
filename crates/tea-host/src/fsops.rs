@@ -7,8 +7,9 @@
 
 use serde::Serialize;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
+use tea_workspace::text_file::TextFile;
 
 /// Files larger than this are not loaded into the editor.
 pub const MAX_READ_BYTES: usize = 512 * 1024;
@@ -127,7 +128,7 @@ pub fn list_dir(root: &Path, rel: Option<&str>) -> Result<Vec<DirEntryInfo>, Str
     Ok(out)
 }
 
-/// Read a UTF-8 text file under `root` (up to `MAX_READ_BYTES`, flagged if truncated).
+/// Read a text file under `root` (up to `MAX_READ_BYTES`, flagged if truncated).
 pub fn read_text(root: &Path, rel: &str) -> Result<ReadOut, String> {
     let rel_norm = normalize_rel(Some(rel));
     if rel_norm.is_empty() {
@@ -142,28 +143,32 @@ pub fn read_text(root: &Path, rel: &str) -> Result<ReadOut, String> {
     let file = fs::File::open(&path).map_err(|e| format!("open {rel_norm}: {e}"))?;
     let mut buf = Vec::new();
     file.take(MAX_READ_BYTES as u64 + 1).read_to_end(&mut buf).map_err(|e| format!("read {rel_norm}: {e}"))?;
-    let truncated = buf.len() > MAX_READ_BYTES;
+    let mut truncated = buf.len() > MAX_READ_BYTES;
     if truncated {
         buf.truncate(MAX_READ_BYTES);
+        // The limit may have cut a UTF-8 sequence in half.
+        if let Some(cut) = std::str::from_utf8(&buf).err().filter(|e| e.error_len().is_none()) {
+            buf.truncate(cut.valid_up_to());
+        }
     }
-    // Make sure a truncated read did not cut a UTF-8 sequence in half.
     let content = match String::from_utf8(buf) {
-        Ok(s) => s,
-        Err(e) => {
+        Ok(text) if !text.contains('\0') => text.strip_prefix('\u{feff}').map(str::to_string).unwrap_or(text),
+        // Another encoding can only be told from the whole file. English in
+        // UTF-16 is valid UTF-8 too, with zeros in between.
+        _ => {
+            let mut text = TextFile::read(&path, None).map_err(|e| format!("{rel_norm}: {e}"))?.text;
+            truncated &= text.len() > MAX_READ_BYTES;
             if truncated {
-                let valid = e.utf8_error().valid_up_to();
-                let bytes = e.into_bytes();
-                String::from_utf8_lossy(&bytes[..valid]).to_string()
-            } else {
-                return Err(format!("{rel_norm} is not valid UTF-8 (binary file?)"));
+                text.truncate(text.floor_char_boundary(MAX_READ_BYTES));
             }
+            text
         }
     };
     Ok(ReadOut { path: rel_norm, content, size, truncated })
 }
 
-/// Write a UTF-8 text file under `root` (creating missing parent directories
-/// inside the workspace).
+/// Write a text file under `root` (creating missing parent directories inside
+/// the workspace). A new file is UTF-8, an existing one keeps its encoding.
 pub fn write_text(root: &Path, rel: &str, content: &str) -> Result<WriteOut, String> {
     let rel_norm = normalize_rel(Some(rel));
     if rel_norm.is_empty() {
@@ -177,9 +182,12 @@ pub fn write_text(root: &Path, rel: &str, content: &str) -> Result<WriteOut, Str
         // Containment of `parent` was already proven by `resolve_under`.
         fs::create_dir_all(parent).map_err(|e| format!("create_dir_all: {e}"))?;
     }
-    let mut f = fs::File::create(&path).map_err(|e| format!("write {rel_norm}: {e}"))?;
-    f.write_all(content.as_bytes()).map_err(|e| format!("write {rel_norm}: {e}"))?;
-    Ok(WriteOut { path: rel_norm, bytes: content.len() })
+    let bytes = match TextFile::read(&path, None) {
+        Ok(old) => old.with_text(content).map_err(|e| format!("write {rel_norm}: {e}"))?,
+        Err(_) => content.as_bytes().to_vec(),
+    };
+    fs::write(&path, &bytes).map_err(|e| format!("write {rel_norm}: {e}"))?;
+    Ok(WriteOut { path: rel_norm, bytes: bytes.len() })
 }
 
 #[cfg(test)]

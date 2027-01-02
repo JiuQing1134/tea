@@ -15,6 +15,7 @@ serde.workspace = true
 serde_json.workspace = true
 tea-config = { path = "../tea-config" }
 tea-protocol = { path = "../tea-protocol" }
+tea-runner = { path = "../tea-runner" }
 tea-capture = { path = "../tea-capture" }
 tea-trace = { path = "../tea-trace" }
 tea-host = { path = "../tea-host" }

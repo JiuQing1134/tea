@@ -20,6 +20,7 @@
 //! analysis, which is why the OS-level Job Object sandbox exists separately and
 //! why dynamic/unparseable requests cannot be remembered.
 
+use crate::dialect::Dialect;
 use std::path::{Component, Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,13 +49,17 @@ pub struct ShellAnalysis {
     pub findings: Vec<ShellFinding>,
     /// Programs discovered (top-level and unwrapped), lowercase, extension-stripped.
     pub programs: Vec<String>,
+    /// Every command found at any depth, as `program arg arg`.
+    pub commands: Vec<String>,
     pub unparseable: bool,
 }
 
 impl ShellAnalysis {
     pub fn analyze(command: &str, workspace_root: &Path) -> Self {
         let mut out = ShellAnalysis::default();
-        analyze_into(command, workspace_root, &mut out, 0);
+        for dialect in Dialect::readings(cfg!(windows)) {
+            analyze_into(command, workspace_root, &mut out, 0, *dialect);
+        }
         out
     }
 
@@ -73,7 +78,7 @@ fn push_finding(out: &mut ShellAnalysis, kind: FindingKind, detail: impl Into<St
     out.findings.push(ShellFinding { kind, detail, rememberable });
 }
 
-fn analyze_into(command: &str, root: &Path, out: &mut ShellAnalysis, depth: u8) {
+fn analyze_into(command: &str, root: &Path, out: &mut ShellAnalysis, depth: u8, dialect: Dialect) {
     if depth > MAX_DEPTH {
         push_finding(out, FindingKind::Dynamic, "shell wrapper nesting is too deep to analyze", false);
         return;
@@ -89,7 +94,7 @@ fn analyze_into(command: &str, root: &Path, out: &mut ShellAnalysis, depth: u8) 
         return;
     }
 
-    let (segments, unparseable) = split_segments(trimmed);
+    let (segments, unparseable) = split_segments(trimmed, dialect);
     if unparseable {
         out.unparseable = true;
         push_finding(out, FindingKind::Unparseable, "unbalanced quotes: command cannot be parsed reliably", false);
@@ -98,14 +103,19 @@ fn analyze_into(command: &str, root: &Path, out: &mut ShellAnalysis, depth: u8) 
     for (idx, raw) in segments.iter().enumerate() {
         // Output redirections are inspected for every segment, including
         // redirect-only ones (`echo a; > ../outside.txt`).
-        check_redirects(raw, root, out);
-        let parsed = parse_segment(raw);
+        check_redirects(raw, root, out, dialect);
+        let parsed = parse_segment(raw, dialect);
         let program = parsed.program.as_str();
         if program.is_empty() {
             continue;
         }
         if !out.programs.contains(&program.to_string()) {
             out.programs.push(program.to_string());
+        }
+        for text in [raw.clone(), format!("{program} {}", parsed.args.join(" ")).trim_end().to_string()] {
+            if !out.commands.contains(&text) {
+                out.commands.push(text);
+            }
         }
         let lower_args: Vec<String> = parsed.args.iter().map(|a| a.to_lowercase()).collect();
 
@@ -114,7 +124,7 @@ fn analyze_into(command: &str, root: &Path, out: &mut ShellAnalysis, depth: u8) 
             "sh" | "bash" | "zsh" | "dash" | "ksh" | "ash" | "fish" => {
                 if let Some(inner) = shell_wrapper_inner(&lower_args, &parsed.args) {
                     push_finding(out, FindingKind::Dynamic, format!("`{program} -c` wrapper hides the effective command"), false);
-                    analyze_into(&inner, root, out, depth + 1);
+                    analyze_into(&inner, root, out, depth + 1, dialect);
                     continue;
                 }
             }
@@ -127,7 +137,7 @@ fn analyze_into(command: &str, root: &Path, out: &mut ShellAnalysis, depth: u8) 
                     let inner = parsed.args[pos + 1..].join(" ");
                     let inner = strip_outer_quotes(inner.trim());
                     push_finding(out, FindingKind::Dynamic, "`cmd /c` wrapper hides the effective command", false);
-                    analyze_into(inner, root, out, depth + 1);
+                    analyze_into(inner, root, out, depth + 1, dialect);
                     continue;
                 }
             }
@@ -143,7 +153,7 @@ fn analyze_into(command: &str, root: &Path, out: &mut ShellAnalysis, depth: u8) 
                         let inner = parsed.args[i + 1..].join(" ");
                         let inner = strip_outer_quotes(inner.trim());
                         push_finding(out, FindingKind::Dynamic, "PowerShell `-Command` wrapper hides the effective command", false);
-                        analyze_into(inner, root, out, depth + 1);
+                        analyze_into(inner, root, out, depth + 1, dialect);
                         handled = true;
                         break;
                     }
@@ -155,7 +165,7 @@ fn analyze_into(command: &str, root: &Path, out: &mut ShellAnalysis, depth: u8) 
             "eval" => {
                 push_finding(out, FindingKind::Dynamic, "`eval` executes dynamic code", false);
                 let inner = parsed.args.join(" ");
-                analyze_into(&inner, root, out, depth + 1);
+                analyze_into(&inner, root, out, depth + 1, dialect);
                 continue;
             }
             "iex" | "invoke-expression" => {
@@ -175,7 +185,7 @@ fn analyze_into(command: &str, root: &Path, out: &mut ShellAnalysis, depth: u8) 
             "env" | "command" | "exec" | "nohup" | "nice" | "time" | "stdbuf" | "setsid" | "timeout" | "busybox" | "xargs" => {
                 if let Some(inner) = wrapper_inner(program, &parsed.args) {
                     push_finding(out, FindingKind::Dynamic, format!("`{program}` wrapper hides the effective command"), false);
-                    analyze_into(&inner, root, out, depth + 1);
+                    analyze_into(&inner, root, out, depth + 1, dialect);
                     continue;
                 }
                 if matches!(program, "env" | "xargs" | "busybox") {
@@ -215,7 +225,7 @@ fn analyze_into(command: &str, root: &Path, out: &mut ShellAnalysis, depth: u8) 
             push_finding(out, FindingKind::Privileged, format!("privileged command requires denial: {program}"), false);
             if program == "su" {
                 if let Some(pos) = parsed.args.iter().position(|a| a == "-c" || a == "--command") {
-                    analyze_into(&parsed.args[pos + 1..].join(" "), root, out, depth + 1);
+                    analyze_into(&parsed.args[pos + 1..].join(" "), root, out, depth + 1, dialect);
                 }
             } else {
                 let mut pos = 0usize;
@@ -233,7 +243,7 @@ fn analyze_into(command: &str, root: &Path, out: &mut ShellAnalysis, depth: u8) 
                     break;
                 }
                 if pos < parsed.args.len() {
-                    analyze_into(&parsed.args[pos..].join(" "), root, out, depth + 1);
+                    analyze_into(&parsed.args[pos..].join(" "), root, out, depth + 1, dialect);
                 }
             }
         }
@@ -314,14 +324,14 @@ fn wrapper_inner(program: &str, args: &[String]) -> Option<String> {
 }
 
 /// Split a command into top-level segments (ignoring separators inside quotes).
-fn split_segments(input: &str) -> (Vec<String>, bool) {
+fn split_segments(input: &str, dialect: Dialect) -> (Vec<String>, bool) {
     let chars: Vec<char> = input.chars().collect();
     let mut segments: Vec<String> = Vec::new();
     let mut cur = String::new();
     let mut quote: Option<char> = None;
     let mut i = 0usize;
     let mut unparseable = false;
-    let escape_backslash = !cfg!(windows);
+    let escape_backslash = dialect.backslash_escapes();
     while i < chars.len() {
         let c = chars[i];
         if let Some(q) = quote {
@@ -336,12 +346,12 @@ fn split_segments(input: &str) -> (Vec<String>, bool) {
             continue;
         }
         match c {
-            '\'' | '"' => {
+            c if dialect.is_quote(c) => {
                 quote = Some(c);
                 cur.push(c);
                 i += 1;
             }
-            '^' if cfg!(windows) && i + 1 < chars.len() => {
+            '^' if dialect.caret_escapes() && i + 1 < chars.len() => {
                 cur.push(c);
                 cur.push(chars[i + 1]);
                 i += 2;
@@ -419,13 +429,17 @@ fn strip_outer_quotes(s: &str) -> &str {
     }
 }
 
-struct ParsedSegment {
-    program: String,
-    args: Vec<String>,
+/// One command between separators, without its redirections.
+pub(crate) struct Segment {
+    /// Lowercase name without folder and `.exe`/`.cmd`/`.bat`/`.com`.
+    pub(crate) program: String,
+    /// The program as typed, e.g. `./gradlew`.
+    pub(crate) typed: String,
+    pub(crate) args: Vec<String>,
 }
 
-fn tokenize(segment: &str) -> Vec<String> {
-    let escape_backslash = !cfg!(windows);
+fn tokenize(segment: &str, dialect: Dialect) -> Vec<String> {
+    let escape_backslash = dialect.backslash_escapes();
     let mut tokens = Vec::new();
     let mut cur = String::new();
     let mut in_token = false;
@@ -447,12 +461,12 @@ fn tokenize(segment: &str) -> Vec<String> {
             continue;
         }
         match c {
-            '\'' | '"' => {
+            c if dialect.is_quote(c) => {
                 quote = Some(c);
                 in_token = true;
                 i += 1;
             }
-            '^' if cfg!(windows) && i + 1 < chars.len() => {
+            '^' if dialect.caret_escapes() && i + 1 < chars.len() => {
                 cur.push(chars[i + 1]);
                 in_token = true;
                 i += 2;
@@ -531,9 +545,10 @@ fn redirect_prefix(tok: &str) -> Option<(bool, Option<String>)> {
     }
 }
 
-fn parse_segment(segment: &str) -> ParsedSegment {
-    let tokens = tokenize(segment);
+fn parse_segment(segment: &str, dialect: Dialect) -> Segment {
+    let tokens = tokenize(segment, dialect);
     let mut program = String::new();
+    let mut typed = String::new();
     let mut args: Vec<String> = Vec::new();
     let mut i = 0usize;
     while i < tokens.len() {
@@ -563,12 +578,13 @@ fn parse_segment(segment: &str) -> ParsedSegment {
                 }
             }
             program = normalize_program(tok);
+            typed.clone_from(tok);
         } else {
             args.push(tok.clone());
         }
         i += 1;
     }
-    ParsedSegment { program, args }
+    Segment { program, typed, args }
 }
 
 fn normalize_program(tok: &str) -> String {
@@ -760,11 +776,11 @@ fn check_command(program: &str, args: &[String], lower_args: &[String], raw: &st
 /// Flag output redirections that escape the workspace, target a protected path,
 /// or use a variable / home-relative (`~`) target. Applied to every segment,
 /// including redirect-only segments.
-fn check_redirects(raw: &str, root: &Path, out: &mut ShellAnalysis) {
+fn check_redirects(raw: &str, root: &Path, out: &mut ShellAnalysis, dialect: Dialect) {
     if !raw.contains('>') {
         return;
     }
-    for (is_output, target) in &redirect_targets(raw) {
+    for (is_output, target) in &redirect_targets(raw, dialect) {
         if !is_output {
             continue;
         }
@@ -892,7 +908,8 @@ fn check_git(lower_args: &[String], raw: &str, out: &mut ShellAnalysis) {
 /// Tokenize `segment` like [`tokenize`] but keep a per-character mask saying
 /// whether the character appeared outside quotes. Redirect operators inside
 /// quotes are literal text, not redirections.
-fn tokenize_masked(segment: &str, escape_backslash: bool) -> Vec<(String, Vec<bool>)> {
+fn tokenize_masked(segment: &str, dialect: Dialect) -> Vec<(String, Vec<bool>)> {
+    let escape_backslash = dialect.backslash_escapes();
     let mut out: Vec<(String, Vec<bool>)> = Vec::new();
     let mut cur = String::new();
     let mut mask: Vec<bool> = Vec::new();
@@ -917,12 +934,12 @@ fn tokenize_masked(segment: &str, escape_backslash: bool) -> Vec<(String, Vec<bo
             continue;
         }
         match c {
-            '\'' | '"' => {
+            c if dialect.is_quote(c) => {
                 quote = Some(c);
                 in_token = true;
                 i += 1;
             }
-            '^' if cfg!(windows) && i + 1 < chars.len() => {
+            '^' if dialect.caret_escapes() && i + 1 < chars.len() => {
                 // cmd.exe escape: the next character is literal text.
                 cur.push(chars[i + 1]);
                 mask.push(false);
@@ -1013,9 +1030,8 @@ fn redirect_in_token(tok: &str, mask: &[bool]) -> Option<(bool, Option<String>)>
 /// Extract (is_output, target) pairs from the raw segment. Handles detached
 /// (`> f`), attached (`>f`, `2>f`, `x>f`, `&>f`, `&>>f`, `>|f`) and quoted
 /// forms; operators inside quotes are ignored.
-fn redirect_targets(segment: &str) -> Vec<(bool, String)> {
-    let escape_backslash = !cfg!(windows);
-    let tokens = tokenize_masked(segment, escape_backslash);
+fn redirect_targets(segment: &str, dialect: Dialect) -> Vec<(bool, String)> {
+    let tokens = tokenize_masked(segment, dialect);
     let mut out = Vec::new();
     let mut i = 0usize;
     while i < tokens.len() {
@@ -1078,30 +1094,86 @@ fn is_protected_rel(target: &Path, root: &Path) -> bool {
 /// Convert raw user-supplied command/path text into a lowercased target list
 /// for tests/debugging of the analyzer.
 pub fn program_of(segment: &str) -> String {
-    parse_segment(segment).program
+    parse_segment(segment, Dialect::readings(cfg!(windows))[0]).program
 }
 
-/// Parsed `(program, args)` for every top-level segment of `command` (after
+/// The text of every top-level segment, as typed. Where the shell can be read
+/// in two ways, the reading with more commands counts.
+pub(crate) fn segment_texts(command: &str) -> Vec<String> {
+    Dialect::readings(cfg!(windows)).iter().map(|d| split_segments(command.trim(), *d).0).max_by_key(Vec::len).unwrap_or_default()
+}
+
+/// Every top-level segment of `command` in every reading, parsed (after
 /// redirection stripping and wrapper program normalization). Used by the
 /// policy engine to apply protected-path checks to compound commands.
-pub(crate) fn command_segments(command: &str) -> Vec<(String, Vec<String>)> {
-    let trimmed = command.trim();
-    if trimmed.is_empty() {
-        return Vec::new();
-    }
-    let (segments, _) = split_segments(trimmed);
-    segments
-        .iter()
-        .map(|raw| {
-            let p = parse_segment(raw);
-            (p.program, p.args)
-        })
-        .collect()
+pub(crate) fn command_segments(command: &str) -> Vec<Segment> {
+    let segments = |dialect: &Dialect| split_segments(command.trim(), *dialect).0.iter().map(|raw| parse_segment(raw, *dialect)).collect::<Vec<_>>();
+    Dialect::readings(cfg!(windows)).iter().flat_map(segments).filter(|segment| !segment.program.is_empty()).collect()
+}
+
+/// Git commands that bring in what somebody committed or stashed.
+const GIT_MOVES: &[&str] =
+    &["bisect", "checkout", "cherry-pick", "clone", "merge", "pull", "rebase", "reset", "restore", "revert", "stash", "submodule", "switch", "worktree"];
+
+/// Git commands that leave the files alone, unless a hook changes them.
+const GIT_LEAVES_FILES: &[&str] =
+    &["add", "branch", "commit", "config", "diff", "fetch", "init", "log", "ls-files", "push", "remote", "rev-parse", "show", "status", "tag"];
+
+/// True when `command` only runs git, and git only brings in what somebody
+/// committed or stashed. Others, such as `git mv` and `git apply`, edit files.
+pub fn only_moves_git_state(command: &str) -> bool {
+    let segments = command_segments(command);
+    // `None` if the command may edit files.
+    let moves = |segment: &Segment| {
+        if segment.program == "cd" {
+            return Some(false);
+        }
+        if segment.program != "git" || segment.typed.contains(['/', '\\']) {
+            return None;
+        }
+        let args = &segment.args[git_subcommand_index(&segment.args)?..];
+        let runs_a_program = match args[0].as_str() {
+            "bisect" => args.iter().any(|arg| arg == "run"),
+            "submodule" => args.iter().any(|arg| arg == "foreach"),
+            "rebase" => args.iter().any(|arg| arg.starts_with("-x") || arg.starts_with("--exec")),
+            _ => false,
+        };
+        let moves = GIT_MOVES.contains(&args[0].as_str());
+        (!runs_a_program && (moves || GIT_LEAVES_FILES.contains(&args[0].as_str()))).then_some(moves)
+    };
+    segments.iter().map(moves).collect::<Option<Vec<bool>>>().is_some_and(|all| all.contains(&true))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn git_commands_that_bring_in_commits() {
+        for command in
+            ["git pull", "git switch main", "cd app && git fetch && git -C sub rebase origin/main", "git add . && git commit -m x && git checkout old"]
+        {
+            assert!(only_moves_git_state(command), "{command}");
+        }
+        for command in ["", "cd app", "git apply fix.patch", "git am fix.patch", "git pull && make", "git pull; echo x > a.rs", "./git pull"] {
+            assert!(!only_moves_git_state(command), "{command}");
+        }
+        // These edit files as well, and a hook may be what changed them.
+        for command in [
+            "git mv a.rs b.rs",
+            "git rm a.rs",
+            "git clean -f",
+            "git -C sub mv a.rs b.rs",
+            "git switch main && git mv a.rs b.rs",
+            "git commit -m x",
+            "git my-alias",
+            "git rebase main --exec 'cargo fmt'",
+            "git submodule foreach 'make'",
+            "git bisect run make",
+        ] {
+            assert!(!only_moves_git_state(command), "{command}");
+        }
+    }
 
     fn ws() -> PathBuf {
         let dir = std::env::temp_dir().join(format!("tea_shell_analyze_{}", std::process::id()));
@@ -1111,13 +1183,13 @@ mod tests {
 
     #[test]
     fn splits_pipelines_and_chains_outside_quotes() {
-        let (segs, bad) = split_segments("echo 'a; b && c' && ls | grep x > out.txt");
+        let (segs, bad) = split_segments("echo 'a; b && c' && ls | grep x > out.txt", Dialect::Posix);
         assert!(!bad);
         assert_eq!(segs.len(), 3, "{segs:?}");
         assert!(segs[0].contains("a; b && c"));
         assert_eq!(segs[1].trim(), "ls");
         assert_eq!(segs[2].trim(), "grep x > out.txt");
-        let (segs2, bad2) = split_segments("echo \"unclosed");
+        let (segs2, bad2) = split_segments("echo \"unclosed", Dialect::Posix);
         assert!(bad2);
         assert_eq!(segs2.len(), 1);
     }
@@ -1240,7 +1312,12 @@ mod tests {
             assert!(!f.unwrap().rememberable, "{cmd}: {:?}", a.findings);
         }
         // In-workspace / /dev/null / quoted-argument redirects stay clean.
-        for cmd in ["echo hi > out.txt", "echo hi >nul", "echo hi 2>&1", "echo hi >&2", "echo \"a > ../b\"", "echo 'x >> .git/config'"] {
+        let mut clean = vec!["echo hi > out.txt", "echo hi >nul", "echo hi 2>&1", "echo hi >&2", "echo \"a > ../b\""];
+        if !cfg!(windows) {
+            // `cmd.exe` has no single quotes: there this line does write the file.
+            clean.push("echo 'x >> .git/config'");
+        }
+        for cmd in clean {
             let a = ShellAnalysis::analyze(cmd, &root);
             assert!(!a.has(FindingKind::RedirectEscape), "{cmd}: {:?}", a.findings);
         }

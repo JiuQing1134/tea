@@ -10,6 +10,7 @@ tea-context = { path = "../tea-context" }
 tea-team = { path = "../tea-team" }
 tea-bus = { path = "../tea-bus" }
 tea-config = { path = "../tea-config" }
+tea-policy = { path = "../tea-policy" }
 tea-runner = { path = "../tea-runner" }
 tea-office = { path = "../tea-office" }
 tea-dap = { path = "../tea-dap" }
@@ -27,6 +28,7 @@ reqwest.workspace = true
 # Already in Cargo.lock (used by tea-workspace); linear-time regex engine
 # for grep's opt-in `regex: true` mode.
 regex = "1"
+ignore = "0.4"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Console", "Win32_System_JobObjects", "Win32_System_SystemServices", "Win32_System_Threading"] }

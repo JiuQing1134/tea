@@ -1,5 +1,29 @@
 use super::*;
 
+#[test]
+fn pending_approval_keeps_risk_and_diff_when_reattaching_chat() {
+    use crate::rpc::RpcHandle;
+
+    let mut h = Headless::new(1280.0, 800.0);
+    h.app.background.clear();
+    h.app.state.reset_timeline();
+    h.app.state.workspace = temp_dir("approval_reattach").to_string_lossy().to_string();
+    h.app.rpc = Some(RpcHandle { pid: 101, stdin: None });
+    h.app.state.session_id = Some("ses_approval".into());
+    h.app.state.busy = true;
+    let diff = "@@ -1 +1 @@\n-old\n+new";
+    h.app.state.apply_record(&serde_json::json!({
+        "type": "approval_request", "id": "approval", "tool": "edit", "risk": "high", "diff": diff
+    }));
+    h.app.new_chat();
+    assert!(h.app.state.pending_approvals.is_empty());
+    h.app.start_session(Some("ses_approval".into()), &h.ctx);
+    assert_eq!(h.app.state.pending_approvals.len(), 1);
+    let restored = &h.app.state.pending_approvals[0];
+    assert_eq!(restored.risk.as_deref(), Some("high"));
+    assert_eq!(restored.diff.as_deref(), Some(diff));
+}
+
 /// Multi-tasking: switching chats / starting a new chat detaches the running sidecar
 /// into the background registry instead of shutting it down. Records from background
 /// pids never touch the active chat, background turn ends update the background state

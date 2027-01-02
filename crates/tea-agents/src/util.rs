@@ -186,6 +186,18 @@ pub fn truncate_chars(s: &str, max: usize) -> String {
     out
 }
 
+/// Shorten `s` to about `max` characters by leaving out the middle. What a check prints
+/// ends with the reason why it failed.
+pub fn head_and_tail(s: &str, max: usize) -> String {
+    let count = s.chars().count();
+    if count <= max {
+        return s.to_string();
+    }
+    let byte_at = |index: usize| s.char_indices().nth(index).map_or(s.len(), |(byte, _)| byte);
+    let (head, tail) = (max / 4, max - max / 4);
+    format!("{}\n[… {} characters left out …]\n{}", &s[..byte_at(head)], count - max, &s[byte_at(count - tail)..])
+}
+
 pub fn collapse_ws(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -236,6 +248,14 @@ mod tests {
         assert_eq!(parse_iso_ts("2026-12-29T03:05:17.383Z"), parse_iso_ts("2026-12-29T03:05:17Z"));
         assert_eq!(parse_iso_ts("2026-12-29T11:05:17+08:00"), parse_iso_ts("2026-12-29T03:05:17Z"));
         assert_eq!(parse_iso_ts("nope"), None);
+    }
+
+    #[test]
+    fn long_output_loses_its_middle() {
+        assert_eq!(head_and_tail("短文", 2), "短文");
+        let text: String = ('a'..='z').collect();
+        assert_eq!(head_and_tail(&text, 8), "ab\n[… 18 characters left out …]\nuvwxyz");
+        assert_eq!(head_and_tail("一二三四五六七八九", 4), "一\n[… 5 characters left out …]\n七八九");
     }
 
     #[test]

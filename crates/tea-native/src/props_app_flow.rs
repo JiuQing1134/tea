@@ -342,6 +342,7 @@ fn approval_req() -> ApprovalRequest {
         reason: String::new(),
         preview: String::new(),
         rememberable: false,
+        persistable: false,
         task_id: None,
         risk: None,
         diff: None,

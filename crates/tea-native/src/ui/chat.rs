@@ -21,7 +21,7 @@ use crate::ui::{alpha, btn_state_colors, deepen, markdown, row_button_states, st
 pub fn default_model_for_provider(provider: &str) -> &'static str {
     match provider {
         "deepseek" => "deepseek-flash",
-        "anthropic" => "claude-sonnet-4-5",
+        "anthropic" => "claude-sonnet-5-6",
         _ => "",
     }
 }
@@ -3117,7 +3117,7 @@ fn draw_composer(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
         // label is truncated to what remains beside the 30 px send/stop buttons so it never
         // overlaps them or spills out of the composer on a narrow window.
         let right_avail = ui.available_width().max(0.0);
-        let show_stop = app.state.is_busy() || app.connecting;
+        let show_stop = app.state.is_busy() || app.connecting || app.is_compacting();
         let queue_mode = show_stop || app.awaiting_turn_start;
         if show_stop {
             let danger_fg = if pal.dark { pal.canvas } else { Color32::WHITE };

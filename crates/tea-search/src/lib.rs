@@ -38,9 +38,12 @@
 //!   coverage)` plus phrase, whole-word, proximity and recency bonuses.
 //! - **Fallback**: [`scan_search`] runs the same scoring/snippet code directly
 //!   over event logs; [`SessionSearch::search`] falls back to it for
-//!   single-char tokens or when the index cannot be synced/read.
+//!   single-char queries when the selected sources are not already indexed
+//!   and fresh, or when the index cannot be synced/read. A source whose last
+//!   line lacks a newline is scanned individually to include valid JSON tails.
 //! - **Sync**: single-writer; `sync` is incremental (byte cursor) and rebuilds
-//!   a session from scratch when its file shrinks or moves.
+//!   a session from scratch when its file shrinks, moves or is rewritten at
+//!   the same length with a different modification time.
 //!
 //! # Offsets
 //!

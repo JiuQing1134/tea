@@ -22,7 +22,13 @@
 //! `~/.tea/projects/<project-key>/sessions/<session_id>/events.jsonl`
 //! (see the `tea_workspace::sessions` module).
 
+mod owner;
+mod report;
+mod shared_store;
+mod worktrees;
+
 use async_trait::async_trait;
+use report::build_report;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{HashMap, VecDeque};
@@ -36,6 +42,9 @@ use tea_protocol::{Event, EventLog};
 use tea_tools::tool::{ToolCtx, ToolRegistry};
 use tokio::sync::{broadcast, Notify, Semaphore};
 use tokio_util::sync::CancellationToken;
+
+/// True when a folder is inside a git work tree with at least one commit.
+pub use tea_agents::worktree::worktree_supported as git_worktree_supported;
 
 /// Default number of tasks allowed to execute concurrently.
 pub const DEFAULT_MAX_CONCURRENT: usize = 3;
@@ -154,13 +163,17 @@ pub struct TaskReport {
 /// parallel worktrees). The worktree lives at `<workspace>/.tea/worktrees/<task_id>`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TaskWorktree {
-    /// Absolute path of the task's worktree (its working directory).
+    /// Absolute path of the task's worktree.
     pub path: String,
     /// Branch checked out in the worktree (`tea/<task_id>`).
     pub branch: String,
     /// Commit the worktree branched from (HEAD at dispatch time).
     #[serde(default)]
     pub base_ref: Option<String>,
+    /// Where the workspace is in its repository. The task works in the same
+    /// place of the worktree, see [`TaskWorktree::workdir`].
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub folder: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -210,6 +223,9 @@ pub struct Task {
     /// these and runs them in order on the same session.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending_inputs: Vec<String>,
+    /// The process whose worker has the task, until that worker is done.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -381,6 +397,7 @@ struct Inner {
     /// Workspace layout convention (resolved once from the workspace; tasks in
     /// isolated worktrees build their own rules per worktree path).
     layout: Arc<tea_layout::LayoutRules>,
+    owner: owner::Owner,
 }
 
 #[derive(Clone)]
@@ -395,6 +412,7 @@ impl Orchestrator {
         let layout = Arc::new(tea_layout::resolve_for(&cfg.workspace));
         Orchestrator {
             inner: Arc::new(Inner {
+                owner: owner::Owner::new(&cfg.workspace),
                 workspace: cfg.workspace,
                 provider: cfg.provider,
                 registry: cfg.registry,
@@ -620,7 +638,7 @@ impl Orchestrator {
             Some(false) => false,
             None => supported,
         };
-        let worktree = if do_isolate { Some(create_task_worktree(&ws_abs, &task_id)?) } else { None };
+        let worktree = if do_isolate { Some(TaskWorktree::create(&ws_abs, &task_id)?) } else { None };
         let task = Task {
             id: task_id,
             item_id: item.id.clone(),
@@ -643,66 +661,88 @@ impl Orchestrator {
             error: None,
             report: None,
             isolate: do_isolate,
-            worktree: worktree.clone(),
+            worktree,
             pending_inputs: Vec::new(),
+            owner: None,
         };
-        store.data.tasks.push(task.clone());
-        store.save()?;
-        // Create the task's own session log (independent context).
-        let events_path = self.inner.session_events_path(&task.session_id);
-        if let Ok(mut log) = EventLog::with_file(&task.session_id, &events_path) {
-            let cwd = task.worktree.as_ref().map(|w| w.path.clone()).unwrap_or_else(|| self.inner.workspace.display().to_string());
-            log.emit(
-                "session/created",
-                json!({
-                    "cwd": cwd,
-                    "model": task.model,
-                    "provider": "orchestrator",
-                    "transport": "task",
-                    "task_id": task.id,
-                    "item_id": task.item_id,
-                    "worktree": task.worktree.as_ref().map(|w| w.path.clone()),
-                }),
-            );
+        let recorded = self.create_session(&task).and_then(|()| {
+            store.data.tasks.push(task.clone());
+            store.save()
+        });
+        if let Err(error) = recorded {
+            if let Some(wt) = &task.worktree {
+                wt.discard(&ws_abs);
+            }
+            return Err(error);
         }
         self.inner.emit_task(&task);
         Ok(task)
     }
 
+    /// Create the task's own session log (independent context). It also proves
+    /// where the task comes from, see [`Inner::check_origin`].
+    fn create_session(&self, task: &Task) -> Result<(), String> {
+        let path = self.inner.session_events_path(&task.session_id);
+        let mut log = EventLog::with_file(&task.session_id, &path).map_err(|e| format!("cannot create session log {}: {e}", path.display()))?;
+        let cwd = task.worktree.as_ref().map(TaskWorktree::workdir).unwrap_or_else(|| self.inner.workspace.clone());
+        log.emit(
+            "session/created",
+            json!({
+                "cwd": cwd.to_string_lossy(),
+                "model": task.model,
+                "provider": "orchestrator",
+                "transport": "task",
+                "task_id": task.id,
+                "item_id": task.item_id,
+                "worktree": task.worktree.as_ref().map(|w| w.path.clone()),
+                "prompt": task.prompt,
+            }),
+        );
+        log.write_error().map_or(Ok(()), |e| Err(format!("cannot write session log {}: {e}", path.display())))
+    }
+
     /// Pick up tasks that were left `queued` (e.g. created by the CLI without
     /// `--wait`) and start their workers; tasks left `running` /
-    /// `waiting_approval` by a previous process (no live worker) are marked
-    /// `paused` so they can be resumed with [`Orchestrator::resume`]. Each
+    /// `waiting_approval` by a process that is gone are marked `paused` so
+    /// they can be resumed with [`Orchestrator::resume`]. Each
     /// queued task is claimed (`queued -> running`) atomically before its
     /// worker is spawned, so concurrent callers never start two workers.
+    /// Queued tasks that nobody dispatched on this computer stay where they
+    /// are, with an `error` that says so.
     /// Returns the number of tasks whose work was started. Call once at
     /// RPC/desktop startup.
     pub fn resume_queued(&self) -> usize {
         let _control = self.inner.control.lock().unwrap();
-        let live: Vec<String> = self.inner.handles.lock().unwrap().keys().cloned().collect();
         let (to_start, stale) = {
             let Ok(mut store) = Store::open(&self.inner.workspace) else { return 0 };
             let mut to_start: Vec<String> = Vec::new();
             let mut stale: Vec<Task> = Vec::new();
             let now = now_unix();
             for t in store.data.tasks.iter_mut() {
-                let has_live = live.iter().any(|id| id == &t.id);
-                match t.status {
-                    TaskStatus::Queued if !has_live => to_start.push(t.id.clone()),
-                    TaskStatus::Running | TaskStatus::WaitingApproval if !has_live => {
+                let changed = match t.status {
+                    TaskStatus::Queued if !self.inner.has_worker(t) => match self.inner.check_origin(t) {
+                        Ok(()) => {
+                            to_start.push(t.id.clone());
+                            false
+                        }
+                        Err(reason) => t.error.replace(reason.clone()) != Some(reason),
+                    },
+                    TaskStatus::Running | TaskStatus::WaitingApproval if !self.inner.has_worker(t) => {
                         t.status = TaskStatus::Paused;
-                        t.updated_at = now;
-                        stale.push(t.clone());
+                        true
                     }
-                    _ => {}
+                    _ => false,
+                };
+                if changed {
+                    t.updated_at = now;
+                    stale.push(t.clone());
                 }
             }
-            if to_start.is_empty() && stale.is_empty() {
-                return 0;
-            }
-            if let Err(e) = store.save() {
-                eprintln!("orchestrator: {e}");
-                return 0;
+            if !stale.is_empty() {
+                if let Err(e) = store.save() {
+                    eprintln!("orchestrator: {e}");
+                    return 0;
+                }
             }
             (to_start, stale)
         };
@@ -794,6 +834,7 @@ impl Orchestrator {
                 TaskStatus::Paused => format!("task {} cannot be resumed", task.id),
             });
         }
+        self.check_startable(&task)?;
         let queued = self
             .inner
             .update_task(task_id, |t| {
@@ -811,6 +852,15 @@ impl Orchestrator {
                 }
             });
         })
+    }
+
+    /// Whether this process may give the task a new worker. Its own previous
+    /// worker may still be unwinding, see [`Self::start_queued_locked`].
+    fn check_startable(&self, task: &Task) -> Result<(), String> {
+        if self.inner.runs_elsewhere(task) {
+            return Err(format!("task {} is still stopping in another Tea window or terminal; try again in a moment", task.id));
+        }
+        self.inner.check_origin(task)
     }
 
     /// Claim and spawn a task whose persisted status is already `Queued`
@@ -949,7 +999,7 @@ impl Orchestrator {
             TaskStatus::Cancelled => return Err("cancelled task cannot be resumed".into()),
             TaskStatus::Queued => return Err("task has not started yet; wait until it is running before steering".into()),
             TaskStatus::Running | TaskStatus::WaitingApproval => return self.steer_locked(task_id, &text),
-            TaskStatus::Paused | TaskStatus::Done | TaskStatus::Failed => {}
+            TaskStatus::Paused | TaskStatus::Done | TaskStatus::Failed => self.check_startable(&task)?,
         }
         let previous = task.status;
         let queued = self
@@ -977,144 +1027,6 @@ impl Orchestrator {
             });
         })
     }
-
-    /// Remove the git worktree created for an isolated task and optionally
-    /// delete its branch. Refuses active tasks unless `force` (which cancels
-    /// first and waits briefly for the worker to stop).
-    pub fn cleanup(&self, task_id: &str, force: bool, delete_branch: bool) -> Result<Task, String> {
-        let task = self.get_task(task_id)?;
-        let Some(wt) = task.worktree.clone() else {
-            return Err("task has no worktree to clean up".into());
-        };
-        if matches!(task.status, TaskStatus::Running | TaskStatus::WaitingApproval) {
-            if !force {
-                return Err(format!("task is {:?}; pass force to cancel it and clean up the worktree", task.status));
-            }
-            let _ = self.cancel(task_id);
-            for _ in 0..50 {
-                if !self.inner.handles.lock().unwrap().contains_key(task_id) {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(100));
-            }
-        }
-        let ws = abs_path(&self.inner.workspace);
-        let wt_path = Path::new(&wt.path);
-        if wt_path.exists() {
-            let mut args: Vec<&str> = vec!["worktree", "remove"];
-            if force {
-                args.push("--force");
-            }
-            args.push(&wt.path);
-            let out = git_run(&ws, &args)?;
-            if !out.status.success() {
-                let err = String::from_utf8_lossy(&out.stderr);
-                if err.contains("modified") || err.contains("untracked") {
-                    return Err(format!("worktree has uncommitted changes (use force, or inspect `te task diff {}`): {}", task_id, err.trim()));
-                }
-                return Err(format!("git worktree remove failed: {}", err.trim()));
-            }
-        } else {
-            let _ = git_run(&ws, &["worktree", "prune"]);
-        }
-        if delete_branch {
-            let out = git_run(&ws, &["branch", "-D", &wt.branch])?;
-            if !out.status.success() {
-                let err = String::from_utf8_lossy(&out.stderr);
-                if !err.contains("not found") {
-                    return Err(format!("git branch -D failed: {}", err.trim()));
-                }
-            }
-        }
-        self.inner
-            .update_task(task_id, |t| {
-                t.worktree = None;
-            })
-            .ok_or_else(|| format!("task not found after cleanup: {task_id}"))
-    }
-
-    /// Unified diff of a task's worktree (or the main workspace when the task
-    /// is not isolated): `git diff HEAD` (falls back to `git diff`). Capped at
-    /// ~200 KB.
-    pub fn task_diff(&self, task_id: &str) -> Result<String, String> {
-        let task = self.get_task(task_id)?;
-        let dir = task.worktree.as_ref().map(|w| PathBuf::from(&w.path)).unwrap_or_else(|| abs_path(&self.inner.workspace));
-        if !dir.exists() {
-            return Err(format!("diff directory does not exist: {}", dir.display()));
-        }
-        let out = match git_run(&dir, &["diff", "--no-color", "HEAD"]) {
-            Ok(o) if o.status.success() => o,
-            _ => git_run(&dir, &["diff", "--no-color"])?,
-        };
-        if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr);
-            return Err(format!("git diff failed: {}", err.trim()));
-        }
-        let mut text = String::from_utf8_lossy(&out.stdout).to_string();
-        if text.len() > 200_000 {
-            let mut cut = 200_000;
-            while !text.is_char_boundary(cut) {
-                cut -= 1;
-            }
-            text.truncate(cut);
-            text.push_str("\n[... diff truncated ...]\n");
-        }
-        Ok(text)
-    }
-
-    /// Apply an isolated task's complete worktree delta (including new and
-    /// binary files) to the main workspace as an unstaged patch.
-    ///
-    /// The main workspace must have no staged or unstaged tracked changes. The
-    /// patch is checked before application, so a conflict leaves both sides
-    /// untouched. The worktree and branch remain available for review/cleanup.
-    pub fn apply(&self, task_id: &str) -> Result<Task, String> {
-        let task = self.get_task(task_id)?;
-        let Some(wt) = task.worktree.clone() else {
-            return Err("task has no isolated worktree to apply".into());
-        };
-        if self.inner.handles.lock().unwrap().contains_key(task_id) {
-            return Err("task worker is still active; wait for completion or pause/cancel it first".into());
-        }
-        let wt_path = PathBuf::from(&wt.path);
-        if !wt_path.is_dir() {
-            return Err(format!("task worktree does not exist: {}", wt_path.display()));
-        }
-        let ws = abs_path(&self.inner.workspace);
-        for args in [["diff", "--quiet"].as_slice(), ["diff", "--cached", "--quiet"].as_slice()] {
-            let clean = git_run(&ws, args)?;
-            if clean.status.code() == Some(1) {
-                return Err("main workspace has tracked staged or unstaged changes; commit/stash them before applying a task".into());
-            }
-            if !clean.status.success() && clean.status.code() != Some(0) {
-                return Err(format!("git {} failed: {}", args.join(" "), String::from_utf8_lossy(&clean.stderr).trim()));
-            }
-        }
-
-        let added = git_run(&wt_path, &["add", "-A"])?;
-        if !added.status.success() {
-            return Err(format!("git add in task worktree failed: {}", String::from_utf8_lossy(&added.stderr).trim()));
-        }
-        let diff = git_run(&wt_path, &["diff", "--cached", "--binary", "--no-ext-diff", "--no-color", "HEAD"])?;
-        if !diff.status.success() {
-            return Err(format!("git diff in task worktree failed: {}", String::from_utf8_lossy(&diff.stderr).trim()));
-        }
-        if diff.stdout.is_empty() {
-            return Err("task worktree has no changes to apply".into());
-        }
-        if diff.stdout.len() > 20 * 1024 * 1024 {
-            return Err(format!("task patch is too large to apply safely ({} bytes; limit 20 MiB)", diff.stdout.len()));
-        }
-        let checked = git_run_with_input(&ws, &["apply", "--check", "--binary", "-"], &diff.stdout)?;
-        if !checked.status.success() {
-            return Err(format!("task patch does not apply cleanly: {}", String::from_utf8_lossy(&checked.stderr).trim()));
-        }
-        let applied = git_run_with_input(&ws, &["apply", "--binary", "-"], &diff.stdout)?;
-        if !applied.status.success() {
-            return Err(format!("task patch application failed: {}", String::from_utf8_lossy(&applied.stderr).trim()));
-        }
-        Ok(task)
-    }
 }
 
 fn abs_path(p: &Path) -> PathBuf {
@@ -1123,61 +1035,6 @@ fn abs_path(p: &Path) -> PathBuf {
     } else {
         std::env::current_dir().map(|c| c.join(p)).unwrap_or_else(|_| p.to_path_buf())
     }
-}
-
-fn git_run(dir: &Path, args: &[&str]) -> Result<std::process::Output, String> {
-    std::process::Command::new("git").arg("-C").arg(dir).args(args).output().map_err(|e| format!("failed to run git: {e}"))
-}
-
-fn git_run_with_input(dir: &Path, args: &[&str], input: &[u8]) -> Result<std::process::Output, String> {
-    use std::io::Write;
-    let mut child = std::process::Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("failed to run git: {e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(input).map_err(|e| format!("write git stdin: {e}"))?;
-    }
-    child.wait_with_output().map_err(|e| format!("wait for git: {e}"))
-}
-
-fn git_ok_stdout(dir: &Path, args: &[&str]) -> Option<String> {
-    let out = git_run(dir, args).ok()?;
-    if out.status.success() {
-        Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
-    } else {
-        None
-    }
-}
-
-/// True when `workspace` is inside a git work tree with at least one commit.
-pub fn git_worktree_supported(workspace: &Path) -> bool {
-    if git_ok_stdout(workspace, &["rev-parse", "--is-inside-work-tree"]).as_deref() != Some("true") {
-        return false;
-    }
-    git_ok_stdout(workspace, &["rev-parse", "--verify", "HEAD"]).is_some()
-}
-
-fn create_task_worktree(workspace: &Path, task_id: &str) -> Result<TaskWorktree, String> {
-    let base_ref = git_ok_stdout(workspace, &["rev-parse", "HEAD"]);
-    let path = workspace.join(".tea").join("worktrees").join(task_id);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("create worktree dir: {e}"))?;
-    }
-    let branch = format!("{WORKTREE_BRANCH_PREFIX}{task_id}");
-    let path_s = path.to_string_lossy().to_string();
-    let out = git_run(workspace, &["worktree", "add", "-b", &branch, &path_s, "HEAD"])?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        let msg = err.trim();
-        return Err(format!("git worktree add failed: {}", if msg.is_empty() { "unknown error" } else { msg }));
-    }
-    Ok(TaskWorktree { path: path_s, branch, base_ref })
 }
 
 fn make_title(prompt: &str) -> String {
@@ -1224,64 +1081,6 @@ fn apply_totals(task: &mut Task, t: &Totals) {
     task.input_tokens = t.input_tokens;
     task.output_tokens = t.output_tokens;
     task.cache_read_tokens = t.cache_read_tokens;
-}
-
-/// Build the verification report for a task from its append-only event log.
-fn build_report(events: &[Event], outcome: &RunOutcome) -> TaskReport {
-    let mut files: Vec<String> = Vec::new();
-    for e in events {
-        if e.kind == "file/changed" && e.data["scope_violation"] != true {
-            if let Some(p) = e.data["path"].as_str() {
-                if !p.is_empty() && !files.iter().any(|x| x == p) {
-                    files.push(p.to_string());
-                }
-            }
-        }
-    }
-    if files.is_empty() {
-        // Fallback: mutating tool calls (e.g. events predating file/changed).
-        for e in events {
-            if e.kind != "tool/call" {
-                continue;
-            }
-            let name = e.data["name"].as_str().unwrap_or("");
-            if matches!(name, "write" | "edit" | "apply_patch" | "revert" | "office_create" | "office_edit") {
-                if let Some(p) = e.data["args"]["path"].as_str() {
-                    if !p.is_empty() && !files.iter().any(|x| x == p) {
-                        files.push(p.to_string());
-                    }
-                }
-            }
-        }
-    }
-    let mut verification: Vec<String> = Vec::new();
-    let mut last_verify: Option<bool> = None;
-    for e in events {
-        if e.kind != "verify/result" {
-            continue;
-        }
-        let passed = e.data["passed"].as_bool().unwrap_or(false);
-        last_verify = Some(passed);
-        let kind = e.data["kind"].as_str().filter(|k| *k == "office_check").unwrap_or("verify");
-        let head: String = e.data["summary"].as_str().unwrap_or("").lines().next().unwrap_or("").chars().take(200).collect();
-        let exit = e.data["exit_code"].as_i64().map(|c| format!(" exit_code={c}")).unwrap_or_default();
-        verification.push(format!("{} {}: {}{}", if passed { "PASS" } else { "FAIL" }, kind, head.trim(), exit));
-    }
-    let summary = match outcome {
-        RunOutcome::Finished { text } => text.chars().take(MAX_SUMMARY_CHARS).collect(),
-        _ => String::new(),
-    };
-    let mut risks: Vec<String> = Vec::new();
-    if !files.is_empty() && last_verify != Some(true) {
-        risks.push("unverified: files changed without passing verify evidence".to_string());
-    }
-    if last_verify == Some(false) {
-        risks.push("last verification failed".to_string());
-    }
-    if !matches!(outcome, RunOutcome::Finished { .. }) {
-        risks.push("turn did not finish cleanly".to_string());
-    }
-    TaskReport { summary, files, verification, risks }
 }
 
 struct TaskApprover {
@@ -1343,6 +1142,16 @@ impl Inner {
     /// Re-read the store, mutate one task in place, persist and emit
     /// `TaskUpdate`. Returns the updated task (or `None` if it vanished).
     fn update_task(&self, task_id: &str, f: impl FnOnce(&mut Task)) -> Option<Task> {
+        let out = self.edit_task(task_id, |task| {
+            f(task);
+            task.updated_at = now_unix();
+        })?;
+        self.emit_task(&out);
+        Some(out)
+    }
+
+    /// [`Self::update_task`] for what concerns no client.
+    fn edit_task(&self, task_id: &str, f: impl FnOnce(&mut Task)) -> Option<Task> {
         let mut store = match Store::open(&self.workspace) {
             Ok(s) => s,
             Err(e) => {
@@ -1352,12 +1161,10 @@ impl Inner {
         };
         let task = store.data.tasks.iter_mut().find(|t| t.id == task_id)?;
         f(task);
-        task.updated_at = now_unix();
         let out = task.clone();
         if let Err(e) = store.save() {
             eprintln!("orchestrator: {e}");
         }
-        self.emit_task(&out);
         Some(out)
     }
 
@@ -1392,6 +1199,10 @@ impl Inner {
         if task.status != TaskStatus::Queued || !task.status.can_transition(TaskStatus::Running) {
             return Err(format!("task {task_id} is {} and cannot be started", task.status.as_str()));
         }
+        if self.runs_elsewhere(task) {
+            return Err(format!("task {task_id} has a live worker in another process"));
+        }
+        task.owner = Some(self.owner.sign()?);
         task.status = TaskStatus::Running;
         task.error = None;
         task.finished_at = None;
@@ -1413,10 +1224,12 @@ impl Inner {
         Ok(snapshot)
     }
 
-    /// Release a worker's handle (clear `active`, remove the map entry) and
-    /// wake any `resume` waiter. Callers must hold the control lock.
+    /// Release a worker's handle (clear `active`, remove the map entry), let
+    /// other processes have the task and wake any `resume` waiter. Callers
+    /// must hold the control lock.
     fn cleanup_handle_locked(&self, task_id: &str, handle: &Arc<TaskHandle>) {
         handle.active.store(false, Ordering::SeqCst);
+        self.edit_task(task_id, |t| t.owner = t.owner.take().filter(|owner| !self.owner.is_me(owner)));
         {
             let mut g = self.handles.lock().unwrap();
             if let Some(existing) = g.get(task_id) {
@@ -1485,6 +1298,7 @@ impl Inner {
     /// steers on the live handle or preserved pending inputs) or `None` when
     /// the task settled (done / paused / cancelled) and the worker should exit.
     fn finish_turn(&self, task_id: &str, handle: &Arc<TaskHandle>, pending: &mut VecDeque<String>) -> Option<String> {
+        self.obey_store(task_id, handle);
         let _control = self.control.lock().unwrap();
         let now = now_unix();
         if handle.paused.load(Ordering::SeqCst) {
@@ -1580,6 +1394,7 @@ impl Inner {
                 self.stop_worker(&task_id, &handle, None, &mut pending);
                 return;
             }
+            never = self.watch_store(&task_id, &handle) => match never {},
             p = self.sem.clone().acquire_owned() => match p {
                 Ok(p) => p,
                 Err(_) => {
@@ -1591,6 +1406,7 @@ impl Inner {
         handle.active.store(true, Ordering::SeqCst);
         // Re-check under the control lock: the task may have been paused or
         // cancelled between the claim and acquiring a slot.
+        self.obey_store(&task_id, &handle);
         let ready = {
             let _control = self.control.lock().unwrap();
             match self.task_snapshot(&task_id) {
@@ -1618,7 +1434,7 @@ impl Inner {
         };
         // Isolated tasks run with their worktree as the working directory and
         // a policy engine rooted there; everything else uses the main workspace.
-        let task_cwd = task_snapshot.worktree.as_ref().map(|w| PathBuf::from(&w.path)).unwrap_or_else(|| self.workspace.clone());
+        let task_cwd = task_snapshot.worktree.as_ref().map(TaskWorktree::workdir).unwrap_or_else(|| self.workspace.clone());
         let task_policy = if task_snapshot.worktree.is_some() {
             // Root the per-worktree engine at the worktree, but take the live
             // mode/rules from the shared policy so UI mode switches and grant
@@ -1628,7 +1444,7 @@ impl Inner {
             self.policy.clone()
         };
         let events_path = self.session_events_path(&task_snapshot.session_id);
-        // A session log that cannot be replayed (or created) fails the task
+        // A session log that cannot be replayed fails the task
         // loudly. Silently falling back to an in-memory log would drop all
         // persistence for the task and, on resume, restart the conversation
         // from an empty history while the on-disk log stays stale.
@@ -1644,36 +1460,13 @@ impl Inner {
             });
             self.release_worker(&task_id, &handle);
         };
-        let log = if events_path.exists() {
-            match EventLog::replay(&events_path) {
-                Ok(l) => l,
-                Err(error) => {
-                    fail_log(format!("cannot replay session log {}: {error}", events_path.display()));
-                    drop(permit);
-                    return;
-                }
+        let log = match EventLog::replay(&events_path) {
+            Ok(l) => l,
+            Err(error) => {
+                fail_log(format!("cannot replay session log {}: {error}", events_path.display()));
+                drop(permit);
+                return;
             }
-        } else {
-            let mut l = match EventLog::with_file(&task_snapshot.session_id, &events_path) {
-                Ok(l) => l,
-                Err(error) => {
-                    fail_log(format!("cannot create session log {}: {error}", events_path.display()));
-                    drop(permit);
-                    return;
-                }
-            };
-            l.emit(
-                "session/created",
-                json!({
-                    "cwd": self.workspace.display().to_string(),
-                    "model": task_snapshot.model,
-                    "provider": "orchestrator",
-                    "transport": "task",
-                    "task_id": task_id,
-                    "item_id": task_snapshot.item_id,
-                }),
-            );
-            l
         };
         let log = Arc::new(Mutex::new(log));
         let model = task_snapshot.model.clone();
@@ -1719,10 +1512,16 @@ impl Inner {
                 tea_session::resume_state(l.events()).messages
             };
             first_turn = false;
-            let outcome = if history.is_empty() {
-                runner.run_turn(&input, &cfg, handle.cancel.clone()).await
-            } else {
-                runner.resume_turn(history, &input, &cfg, handle.cancel.clone()).await
+            let turn = async {
+                if history.is_empty() {
+                    runner.run_turn(&input, &cfg, handle.cancel.clone()).await
+                } else {
+                    runner.resume_turn(history, &input, &cfg, handle.cancel.clone()).await
+                }
+            };
+            let outcome = tokio::select! {
+                outcome = turn => outcome,
+                never = self.watch_store(&task_id, &handle) => match never {},
             };
             let events_snapshot: Vec<Event> = { log.lock().unwrap().events().to_vec() };
             let totals = totals_from(&events_snapshot);
@@ -1764,7 +1563,6 @@ impl Inner {
 mod tests {
     use super::*;
     use futures_util::stream;
-    use serde_json::Value;
     use std::sync::atomic::AtomicU32;
     use std::time::Duration;
     use tea_llm::mock::MockProvider;
@@ -2662,6 +2460,7 @@ mod tests {
             isolate: false,
             worktree: None,
             pending_inputs: Vec::new(),
+            owner: None,
         });
         store.save().unwrap();
         drop(store); // release the transaction lock before another API call opens it
@@ -2678,27 +2477,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn build_report_handles_missing_verify_and_failed_verify() {
-        let mut log = EventLog::new("ses_t");
-        log.emit("file/changed", json!({"path": "a.rs", "scope_violation": false}));
-        let r = build_report(log.events(), &RunOutcome::Finished { text: "done".into() });
-        assert_eq!(r.files, vec!["a.rs".to_string()]);
-        assert!(r.verification.is_empty());
-        assert!(r.risks.iter().any(|x| x.contains("unverified")));
-
-        log.emit("verify/result", json!({"passed": false, "summary": "cargo test failed", "exit_code": 101}));
-        let r = build_report(log.events(), &RunOutcome::Finished { text: "done".into() });
-        assert_eq!(r.verification[0], "FAIL verify: cargo test failed exit_code=101");
-        assert!(r.risks.iter().any(|x| x.contains("last verification failed")));
-        assert!(r.risks.iter().any(|x| x.contains("unverified")));
-
-        log.emit("verify/result", json!({"passed": true, "summary": "ok\nmore", "exit_code": 0}));
-        let r = build_report(log.events(), &RunOutcome::Finished { text: "done".into() });
-        assert_eq!(r.verification.last().unwrap(), "PASS verify: ok exit_code=0");
-        assert!(r.risks.is_empty(), "{:?}", r.risks);
-        let _: Value = serde_json::to_value(&r).unwrap();
-    }
     fn git(dir: &Path, args: &[&str]) -> bool {
         match std::process::Command::new("git").arg("-C").arg(dir).args(args).output() {
             Ok(o) => o.status.success(),

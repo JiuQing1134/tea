@@ -84,7 +84,7 @@ pub const PROVIDER_CATALOG: &[ProviderCatalogEntry] = &[
         base_url: "https://api.anthropic.com",
         anthropic_base_url: "",
         auth: "x-api-key",
-        default_model: "claude-sonnet-4-5",
+        default_model: "claude-sonnet-5-6",
         website: "https://console.anthropic.com",
         icon: "anthropic",
         note: "Official Messages API",

@@ -379,3 +379,30 @@ fn awaiting_turn_start_times_out_and_esc_cancels_pending_start() {
 
     let _ = std::fs::remove_dir_all(&cfg);
 }
+
+/// A summary that the model writes takes a while, and nothing else can run until then.
+#[test]
+fn a_running_compaction_can_be_stopped() {
+    let cfg = temp_dir("stop_compaction");
+    let mut h = Headless::with_cfg(1280.0, 800.0, cfg.clone());
+    h.app.set_active_tab("agent");
+    h.app.state.connection = crate::state::Connection::Connected;
+    let commands = sent(&mut h, |h| {
+        assert!(h.app.compact_context());
+        h.step(vec![]);
+        h.step(vec![]);
+        let stop = find_text_rect(&h.shapes, "■").expect("the stop button is shown").center();
+        h.click(stop.x, stop.y);
+        h.key(Key::Escape, Modifiers::NONE);
+    });
+    assert_eq!(commands.iter().map(|c| c["type"].as_str().unwrap()).collect::<Vec<_>>(), ["compact", "cancel", "cancel"]);
+
+    let reply = serde_json::json!({"type": "response", "id": commands[0]["id"], "command": "compact", "success": false, "error": "cancelled"});
+    h.app.handle_msg(crate::rpc::UiMsg::Record(reply), &h.ctx);
+    h.step(vec![]);
+    h.step(vec![]);
+    assert!(find_text_rect(&h.shapes, "■").is_none(), "nothing is running any more");
+    let errors: Vec<_> = h.app.state.toasts.iter().filter(|toast| toast.level == "error").map(|toast| &toast.text).collect();
+    assert!(errors.is_empty(), "the user asked for it, so it is no error: {errors:?}");
+    let _ = std::fs::remove_dir_all(&cfg);
+}

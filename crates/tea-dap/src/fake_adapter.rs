@@ -13,7 +13,8 @@
 //! - `stackTrace` → one frame `main` at the current line
 //! - `scopes` → `[{name:"Locals",variablesReference:1}]`
 //! - `variables` → `[{name:"x",value:"42",type:"int"}]`
-//! - `evaluate` → `"43"` for `x+1`, otherwise `"fake:<expr>"`
+//! - `evaluate` → `"43"` for `x+1`, the environment variable for `env:NAME`,
+//!   otherwise `"fake:<expr>"`
 //! - `next` / `stepIn` / `stepOut` → line + 1 + `stopped{reason:"step"}`
 //! - `pause` → `stopped{reason:"pause"}`
 //! - `continue` → `output` + `exited{exitCode:0}` + `terminated`
@@ -211,6 +212,8 @@ impl Adapter {
                     "43".to_string()
                 } else if expr.trim() == "__tea_last_set_breakpoints" {
                     serde_json::to_string(&self.last_set_breakpoints).unwrap_or_else(|_| "[]".to_string())
+                } else if let Some(name) = expr.trim().strip_prefix("env:") {
+                    std::env::var(name).unwrap_or_else(|_| "unset".to_string())
                 } else {
                     format!("fake:{expr}")
                 };

@@ -570,6 +570,8 @@ proptest! {
         let reasoning = reasoning.unwrap_or_default();
         let has_text = !text.is_empty();
         let has_reasoning = !reasoning.trim().is_empty();
+        // The reasoning is looked for among all texts, and must not be found in the body.
+        prop_assume!(!has_reasoning || !text.contains(reasoning.trim()));
         let pal = ThemeId::Light.palette();
         let ctx = egui::Context::default();
         ctx.set_pixels_per_point(1.0);

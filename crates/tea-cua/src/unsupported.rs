@@ -28,6 +28,10 @@ impl CuaBackend for UnsupportedBackend {
         self.unsupported("app_windows")
     }
 
+    fn client_size(&self, _window_id: &str) -> Result<[u32; 2], CuaError> {
+        self.unsupported("client_size")
+    }
+
     fn screenshot(&self, _window_id: &str) -> Result<Screenshot, CuaError> {
         self.unsupported("screenshot")
     }

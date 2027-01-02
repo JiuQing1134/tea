@@ -178,9 +178,11 @@ proptest! {
             );
         }
 
+        // Everything named in a protected directory is protected as well.
+        let protected_cwd = dir.strip_prefix(norm_root()).is_ok_and(|rel| rel.starts_with(".git"));
         if cwd_inside {
-            prop_assert_eq!(d.rememberable, !expected_flag, "cwd={} target={} {:?}", cwd, target, d);
-            if !expected_flag {
+            prop_assert_eq!(d.rememberable, !expected_flag && !protected_cwd, "cwd={} target={} {:?}", cwd, target, d);
+            if !expected_flag && !protected_cwd {
                 prop_assert!(!d.reason.contains("escapes the workspace"), "cwd={} target={} {:?}", cwd, target, d);
                 prop_assert!(!d.reason.contains("targets a protected path"), "cwd={} target={} {:?}", cwd, target, d);
             }
@@ -379,6 +381,24 @@ const ARG_TOKENS: &[&str] = &[
     "/b",
 ];
 
+/// Options of `rg` and `grep` among `ARG_TOKENS` that only search or print.
+/// A cluster ends at a letter that takes a value: `-name` is `-n -a -m e`.
+fn ref_search_options(program: &str, args: &[String]) -> bool {
+    let known = |a: &str| matches!(a, "-a" | "-v" | "-n" | "-c" | "-w" | "-q" | "-la" | "-name" | "-delete" | "-exec") || (program == "grep" && a == "-r");
+    let takes_next_word = if program == "rg" { "-r" } else { "-D" };
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        if arg == takes_next_word {
+            if rest.next().is_some_and(|value| value.starts_with('-')) {
+                return false;
+            }
+        } else if arg.starts_with('-') && !known(arg) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Reference model for the documented built-in allowlist, operating on the
 /// already-tokenized (metacharacter-free) command parts.
 fn ref_builtin_allow(tokens: &[String]) -> bool {
@@ -392,10 +412,13 @@ fn ref_builtin_allow(tokens: &[String]) -> bool {
     let lower: Vec<String> = args.iter().map(|a| a.to_lowercase()).collect();
     let sub = lower.first().map(String::as_str).unwrap_or("");
     let program_ok = match program {
-        "cargo" => matches!(sub, "metadata" | "tree"),
-        "ls" | "dir" | "pwd" | "cat" | "type" | "head" | "tail" | "wc" | "grep" => true,
-        "rg" => !lower.iter().any(|a| a == "--pre" || a.starts_with("--pre=")),
-        "find" => !lower.iter().any(|a| matches!(a.as_str(), "-delete" | "-exec" | "-execdir" | "-ok" | "-okdir" | "-fprint" | "-fprintf" | "-fls")),
+        // Read-only by an allowlist: an option these tables do not know must ask.
+        "cargo" => matches!(sub, "metadata" | "tree") && args.iter().filter(|a| a.starts_with('-')).all(|a| matches!(a.as_str(), "-v" | "-q")),
+        "ls" | "dir" | "pwd" | "cat" | "type" | "head" | "tail" | "wc" => true,
+        "grep" | "rg" => ref_search_options(program, args),
+        "find" => args.iter().filter(|a| a.starts_with('-')).all(|a| matches!(a.as_str(), "-a" | "-name")),
+        // The workspace is no repository: `git diff a b` would compare folders.
+        "git" if sub == "diff" && lower[1..].iter().filter(|a| !a.starts_with('-')).count() > 1 => false,
         "git" => match sub {
             "branch" => lower[1..].iter().all(|a| {
                 matches!(

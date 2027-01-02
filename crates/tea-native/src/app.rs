@@ -15,7 +15,9 @@ use std::time::{Duration, Instant};
 use tea_host::sidecar::{self, RpcStartOptions};
 use tea_host::{fsops, office_view, providers};
 use tea_workspace::index::SharedIndex;
+use tea_workspace::lock::{acquire_workspace_lock, default_lock_timeout, FileLockGuard};
 use tea_workspace::symbols::SharedSymbolIndex;
+use tea_workspace::text_file::TextFile;
 
 use crate::i18n::{self, t, tv, Lang};
 use crate::rpc::{self, CliResult, RpcHandle, UiMsg};
@@ -323,19 +325,22 @@ pub enum MainSurface {
     Team,
 }
 
-/// One pending AI file change derived from the session event log: a `file/changed`
-/// event not yet followed by `change/accepted` or `change/reverted` for the same path.
+/// A file changed by a tool or command since the last accept or revert.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AiChange {
     /// Workspace-relative path with forward slashes (normalized for matching).
     pub path: String,
+    /// The tool that changed the file last.
     pub tool: String,
-    /// Artifact handle of the pre-image snapshot (`None` for a brand-new file).
+    /// Artifact handle of what the file held before the first of its pending changes
+    /// (`None` for a brand-new file).
     pub handle: Option<String>,
-    /// False when the change created the file (no pre-image existed).
+    /// Commands do not save a pre-image. Only an explicit edit can enable undo.
+    pub command_only: bool,
+    /// False when the first edit created the file (no pre-image existed).
     pub existed: bool,
     pub call_id: String,
-    /// Sequence number of the latest `file/changed` event for this path.
+    /// Sequence number of the latest change for this path.
     pub seq: u64,
 }
 
@@ -394,8 +399,11 @@ struct AiChangesCache {
 }
 
 /// Fold history + live session events (both lists of `{seq, type, data}` envelopes) into
-/// the pending AI changes: dedupe by `seq`, sort by `seq`, upsert on `file/changed`, and
+/// the pending AI changes: dedupe by `seq`, sort by `seq`, upsert on edits and non-Git commands, and
 /// drop the path on `change/accepted` / `change/reverted`. Newest change first.
+///
+/// A path keeps the pre-image of its first pending change, so that the diff shows
+/// everything that accepting or reverting is about.
 fn fold_ai_changes(history: &[Value], live: &[Value]) -> Vec<AiChange> {
     let mut by_seq: BTreeMap<u64, &Value> = BTreeMap::new();
     for ev in history.iter().chain(live.iter()) {
@@ -408,25 +416,54 @@ fn fold_ai_changes(history: &[Value], live: &[Value]) -> Vec<AiChange> {
         let etype = ev.get("type").and_then(|v| v.as_str()).unwrap_or("");
         let data = ev.get("data");
         match etype {
-            "file/changed" => {
+            "file/changed" | "workspace/changed" => {
                 let Some(d) = data else { continue };
-                let Some(raw_path) = d.get("path").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else { continue };
-                let path = normalize_change_path(raw_path);
-                if path.is_empty() {
-                    continue;
+                let command = etype == "workspace/changed";
+                let files = if command {
+                    if d["from_git"] == true {
+                        continue;
+                    }
+                    let Some(files) = d["files"].as_array() else { continue };
+                    files.as_slice()
+                } else {
+                    std::slice::from_ref(d)
+                };
+                for file in files {
+                    let Some(raw_path) = file["path"].as_str() else { continue };
+                    let path = normalize_change_path(raw_path);
+                    if path.is_empty() {
+                        continue;
+                    }
+                    // A formatter after an edit keeps the edit's undo point. An edit
+                    // after a command starts its own undo history at that first edit.
+                    let first_edit = pending.remove(&path).filter(|c| !c.command_only);
+                    let command_only = command && first_edit.is_none();
+                    let (handle, existed) = match (file.get("original"), first_edit) {
+                        (None, Some(first)) => (first.handle, first.existed),
+                        (original, _) => {
+                            let original = original.unwrap_or(file);
+                            let handle = original["handle"].as_str().filter(|s| !s.is_empty()).map(str::to_string);
+                            (handle, original["existed"].as_bool().unwrap_or(true))
+                        }
+                    };
+                    // The AI has put the file back itself: there is nothing left to review.
+                    let original = if existed { handle.as_deref().map(Some) } else { Some(None) };
+                    if original.is_some_and(|original| file.get("after").map(Value::as_str) == Some(original)) {
+                        continue;
+                    }
+                    pending.insert(
+                        path.clone(),
+                        AiChange {
+                            path,
+                            tool: d["tool"].as_str().unwrap_or("").to_string(),
+                            handle,
+                            existed,
+                            command_only,
+                            call_id: d["call_id"].as_str().unwrap_or("").to_string(),
+                            seq: ev["seq"].as_u64().unwrap_or(0),
+                        },
+                    );
                 }
-                let handle = d.get("handle").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_string);
-                pending.insert(
-                    path.clone(),
-                    AiChange {
-                        path,
-                        tool: d.get("tool").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                        handle,
-                        existed: d.get("existed").and_then(|v| v.as_bool()).unwrap_or(true),
-                        call_id: d.get("call_id").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                        seq: ev.get("seq").and_then(|v| v.as_u64()).unwrap_or(0),
-                    },
-                );
             }
             "change/accepted" | "change/reverted" => {
                 if let Some(raw_path) = data.and_then(|d| d.get("path")).and_then(|v| v.as_str()) {
@@ -437,7 +474,7 @@ fn fold_ai_changes(history: &[Value], live: &[Value]) -> Vec<AiChange> {
         }
     }
     let mut out: Vec<AiChange> = pending.into_values().collect();
-    out.sort_by_key(|a| std::cmp::Reverse(a.seq));
+    out.sort_by(|a, b| b.seq.cmp(&a.seq).then_with(|| a.path.cmp(&b.path)));
     out
 }
 
@@ -1298,6 +1335,7 @@ pub enum Pending {
     Dispatch,
     TaskAction {
         verb: String,
+        id: String,
     },
     ItemSave {
         editing_id: Option<String>,
@@ -1317,6 +1355,8 @@ pub enum Pending {
     /// `change_revert` response: marks the path reverted, reloads open buffers and toasts.
     ChangeRevert {
         path: String,
+        /// The text in the editor when the undo was requested.
+        editor: Option<String>,
     },
     /// `artifact_read` response for a Diff tab: caches the pre-image content for `path`.
     ArtifactRead {
@@ -1607,6 +1647,9 @@ pub struct NativeApp {
     pub trace_selected_session: Option<String>,
     /// Records loaded on demand for the selected trace session.
     pub trace_records: Vec<tea_trace::TraceRecord>,
+    /// `(path, file byte length, mtime_ms)` for the loaded trace snapshot so
+    /// unchanged refreshes do not re-read and re-parse the entire JSONL file.
+    trace_loaded_signature: Option<(String, u64, u64)>,
     /// Bumped whenever `trace_records` is replaced/cleared, so the trace viewer's
     /// derived caches (filtered indices, rows, pretty detail text) invalidate exactly.
     pub trace_records_version: u64,
@@ -1679,6 +1722,7 @@ pub struct NativeApp {
     /// background probe is running.
     pub cli_subs: Option<Vec<tea_agents::subscription::CliSubscription>>,
     pub close_confirm: Option<CloseConfirm>,
+    pub revert_confirm: Option<crate::ui::revert_confirm::RevertConfirm>,
     // explorer
     pub root_path: Option<PathBuf>,
     pub tree_children: HashMap<String, Vec<fsops::DirEntryInfo>>,
@@ -1838,8 +1882,12 @@ pub struct NativeApp {
     pub item_modal: Option<ItemDraft>,
     pub task_diff: Option<(String, String)>,
     pub task_steer: Option<(String, String)>,
+    /// Task whose worktree was kept because it holds work that would be lost.
+    pub task_cleanup_refused: Option<String>,
     // agent memory (`<workspace>/.tea/MEMORY.md`)
     pub memory_text: String,
+    /// What the file held when it was last loaded or saved.
+    memory_saved: String,
     pub memory_loaded: bool,
     pub memory_error: Option<String>,
     // debug (DAP) — worker thread snapshot + panel form state (persisted in UiSettings)
@@ -2053,6 +2101,7 @@ impl NativeApp {
             trace_sessions: Vec::new(),
             trace_selected_session: None,
             trace_records: Vec::new(),
+            trace_loaded_signature: None,
             trace_records_version: 0,
             trace_query: String::new(),
             trace_role_filter: String::new(),
@@ -2081,6 +2130,7 @@ impl NativeApp {
             diff_tab_rect: None,
             cli_subs: None,
             close_confirm: None,
+            revert_confirm: None,
             root_path: None,
             tree_children: HashMap::new(),
             tree_expanded: HashSet::new(),
@@ -2174,7 +2224,9 @@ impl NativeApp {
             item_modal: None,
             task_diff: None,
             task_steer: None,
+            task_cleanup_refused: None,
             memory_text: String::new(),
+            memory_saved: String::new(),
             memory_loaded: false,
             memory_error: None,
             debug: crate::debug::DebugBridge::spawn(),
@@ -2449,22 +2501,52 @@ impl NativeApp {
         if still_listed {
             self.load_selected_trace_records();
         } else {
+            if !self.trace_records.is_empty() || self.trace_loaded_signature.is_some() {
+                self.trace_records_version = self.trace_records_version.wrapping_add(1);
+            }
             self.trace_selected_session = None;
             self.trace_records.clear();
+            self.trace_loaded_signature = None;
             self.trace_selected_record = None;
         }
     }
 
     /// Load the records of the currently selected trace session on demand.
     fn load_selected_trace_records(&mut self) {
-        self.trace_records_version = self.trace_records_version.wrapping_add(1);
         let summary = self.trace_selected_session.as_deref().and_then(|id| self.trace_sessions.iter().find(|summary| summary.id == id)).cloned();
         let Some(summary) = summary else {
+            if !self.trace_records.is_empty() || self.trace_loaded_signature.is_some() {
+                self.trace_records_version = self.trace_records_version.wrapping_add(1);
+            }
             self.trace_records.clear();
+            self.trace_loaded_signature = None;
             self.trace_selected_record = None;
             return;
         };
+        let source_path = if summary.source == tea_trace::TraceSource::Tea {
+            let dir = std::path::Path::new(&summary.path);
+            let trace = tea_trace::trace_path(dir);
+            if trace.is_file() {
+                trace
+            } else {
+                dir.join("events.jsonl")
+            }
+        } else {
+            std::path::PathBuf::from(&summary.path)
+        };
+        let (len, mtime_ms) = std::fs::metadata(&source_path)
+            .map(|meta| {
+                let ms = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as u64).unwrap_or(0);
+                (meta.len(), ms)
+            })
+            .unwrap_or((0, summary.updated_ms));
+        let signature = (summary.path.clone(), len, mtime_ms);
+        if self.trace_loaded_signature.as_ref() == Some(&signature) {
+            return;
+        }
+        self.trace_records_version = self.trace_records_version.wrapping_add(1);
         self.trace_records = crate::trace_service::load_trace_records(&summary);
+        self.trace_loaded_signature = Some(signature);
         if !self.trace_role_filter.is_empty() && !self.trace_records.iter().any(|record| record.role_key() == self.trace_role_filter) {
             self.trace_role_filter.clear();
         }
@@ -2502,14 +2584,14 @@ impl NativeApp {
                 return cache.indices.clone();
             }
         }
+        let matcher = tea_trace::TraceSearchQuery::new(&query);
         let indices: Vec<usize> = self
             .trace_records
             .iter()
             .enumerate()
             .filter_map(|(index, record)| {
                 let role_matches = role.is_empty() || record.role_key() == role;
-                let query_matches = query.is_empty() || !tea_trace::search(std::slice::from_ref(record), &query).is_empty();
-                (role_matches && query_matches).then_some(index)
+                (role_matches && (query.is_empty() || matcher.matches_record(record))).then_some(index)
             })
             .collect();
         self.trace_view.filter_cache = Some(crate::ui::trace::TraceFilterCache { key, indices: indices.clone() });
@@ -2912,6 +2994,7 @@ impl NativeApp {
         self.refresh_balance(ctx);
         self.refresh_changes(ctx);
         self.memory_text.clear();
+        self.memory_saved.clear();
         self.memory_loaded = false;
         self.memory_error = None;
         self.load_memory();
@@ -3034,7 +3117,7 @@ impl NativeApp {
 
     /// True while a blocking modal is active: a fail-closed pending interaction (approval,
     /// question or Computer Use consent prompt) or a destructive/unsaved confirmation
-    /// (delete chat, unsaved changes). Blocking modals sit above the command palette and
+    /// (delete chat, undo, unsaved changes). Blocking modals sit above the command palette and
     /// every other overlay, suspend global shortcuts except Esc, and are handled first by
     /// the single Esc dispatcher.
     pub fn blocking_modal_active(&self) -> bool {
@@ -3042,6 +3125,7 @@ impl NativeApp {
             || !self.state.pending_questions.is_empty()
             || !self.state.pending_consents.is_empty()
             || self.close_confirm.is_some()
+            || self.revert_confirm.is_some()
             || self.delete_session_confirm.is_some()
     }
 
@@ -3186,13 +3270,16 @@ impl NativeApp {
     }
 
     /// Read a workspace-relative (or absolute) file as display text, truncated to 512 KiB
-    /// on a UTF-8 char boundary. Returns `(display_text, full_byte_size)`.
-    fn read_display_file(root: &Path, path: &str) -> std::io::Result<(String, u64)> {
+    /// on a UTF-8 char boundary. Returns the text, the size of the file and whether the text
+    /// was truncated, which the size does not tell for other encodings.
+    fn read_display_file(root: &Path, path: &str) -> std::io::Result<(String, u64, bool)> {
         let p = Path::new(path);
         let full = if p.is_absolute() { p.to_path_buf() } else { root.join(path) };
-        let content = std::fs::read_to_string(&full)?;
-        let size = content.len() as u64;
-        Ok((truncate_utf8_bytes(content, 512 * 1024), size))
+        let file = TextFile::read(&full, None)?;
+        let whole = file.text.len();
+        let text = truncate_utf8_bytes(file.text, 512 * 1024);
+        let truncated = text.len() < whole;
+        Ok((text, file.bytes.len() as u64, truncated))
     }
 
     fn read_diff_after(&mut self, path: &str) {
@@ -3202,7 +3289,7 @@ impl NativeApp {
             return;
         };
         match Self::read_display_file(&root, path) {
-            Ok((content, _)) => {
+            Ok((content, ..)) => {
                 self.diff_after.insert(path.to_string(), content);
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -3280,17 +3367,6 @@ impl NativeApp {
         self.rpc_request(json!({"type": "change_accept", "path": path.clone()}), Pending::ChangeAccept { path });
     }
 
-    /// Send `change_revert` for a pending AI change. Without a running session, toast
-    /// and do nothing.
-    pub fn request_change_revert(&mut self, path: &str) {
-        if self.rpc.is_none() {
-            self.state.toast("error", t("No session running"));
-            return;
-        }
-        let path = normalize_change_path(path);
-        self.rpc_request(json!({"type": "change_revert", "path": path.clone()}), Pending::ChangeRevert { path });
-    }
-
     /// Refresh an open editor buffer from disk after an AI revert restored (or deleted)
     /// the file, clearing the dirty flag.
     fn reload_open_file_from_disk(&mut self, path: &str) {
@@ -3299,8 +3375,7 @@ impl NativeApp {
         }
         let Some(root) = self.diff_workspace_root() else { return };
         match Self::read_display_file(&root, path) {
-            Ok((content, size)) => {
-                let truncated = size > content.len() as u64;
+            Ok((content, size, truncated)) => {
                 if let Some(buf) = self.files.get_mut(path) {
                     buf.content = content.clone();
                     buf.original = content;
@@ -3559,15 +3634,17 @@ impl NativeApp {
         }
         let content = buf.content.clone();
         let original = buf.original.clone();
+        let _lock = lock_for_saving(&root, &root.join(path))?;
         let disk = fsops::read_text(&root, path).map_err(|e| format!("cannot verify the file on disk before saving: {e}"))?;
-        if disk.content != original {
+        // A file that has grown beyond what the editor loads looks the same up to there.
+        if disk.truncated || disk.content != original {
             return Err("file changed on disk since it was opened; reopen it to load the external version or discard your local edits".into());
         }
-        fsops::write_text(&root, path, &content)?;
+        let written = fsops::write_text(&root, path, &content)?;
         if let Some(buf) = self.files.get_mut(path) {
             buf.original = content;
             buf.dirty = false;
-            buf.size = buf.original.len() as u64;
+            buf.size = written.bytes as u64;
         }
         settings::clear_editor_draft(&self.cfg_dir, &root, path);
         Ok(())
@@ -4908,8 +4985,14 @@ impl NativeApp {
         self.composer_draft = None;
     }
 
+    /// Stop the running turn or compaction.
     pub fn cancel_turn(&mut self) {
         self.rpc_request(json!({"type": "cancel"}), Pending::Other);
+    }
+
+    /// A compaction that the user asked for is running.
+    pub fn is_compacting(&self) -> bool {
+        self.pending.values().any(|pending| matches!(pending, Pending::Compact))
     }
 
     pub fn respond_approval(&mut self, id: &str, decision: &str, feedback: &str) {
@@ -5339,8 +5422,12 @@ impl NativeApp {
             self.rpc_request(json!({"type": "task_apply", "task_id": task_id}), Pending::TaskApply);
             return;
         }
-        let cmd = json!({"type": format!("task_{verb}"), "task_id": task_id});
-        self.rpc_request(cmd, Pending::TaskAction { verb: verb.to_string() });
+        let mut cmd = json!({"type": format!("task_{verb}"), "task_id": task_id});
+        if verb == "cleanup" {
+            // Asking again after a refusal means that the work is not wanted.
+            cmd["force"] = json!(self.task_cleanup_refused.as_deref() == Some(task_id));
+        }
+        self.rpc_request(cmd, Pending::TaskAction { verb: verb.to_string(), id: task_id.to_string() });
     }
 
     pub fn steer_task(&mut self, task_id: &str, text: String) {
@@ -5812,6 +5899,8 @@ impl NativeApp {
                         // Same turn-end race as Pending::Prompt: retry shortly.
                         self.pending_compact = true;
                         self.schedule_drain_retry(ctx);
+                    } else if err == "cancelled" {
+                        self.state.toast("info", t("Cancelled"));
                     } else {
                         self.state.toast("error", tv("Compact failed: {error}", &[("error", err)]));
                     }
@@ -5841,12 +5930,14 @@ impl NativeApp {
                     }
                 }
             }
-            Pending::TaskAction { verb } => {
+            Pending::TaskAction { verb, id } => {
+                if verb == "cleanup" {
+                    self.task_cleanup_refused = (!ok).then_some(id);
+                }
                 if ok {
                     if let Some(task) = data.get("task") {
                         self.upsert_orch_task(task);
                     }
-                    let _ = verb;
                 } else {
                     let err = resp.get("error").and_then(|v| v.as_str()).unwrap_or("unknown error");
                     self.state.toast("error", tv("Task action failed: {error}", &[("error", err)]));
@@ -5913,23 +6004,30 @@ impl NativeApp {
                     self.state.toast("error", err.to_string());
                 }
             }
-            Pending::ChangeRevert { path } => {
+            Pending::ChangeRevert { path, editor } => {
                 if ok {
                     let p = data.get("path").and_then(|v| v.as_str()).map(normalize_change_path).unwrap_or_else(|| normalize_change_path(&path));
                     self.diff_decisions.insert(p.clone(), "reverted".to_string());
                     // Reload the "after" side (or empty when a new file was removed) and
                     // refresh any open editor buffer so the revert is reflected immediately.
                     self.read_diff_after(&p);
-                    self.reload_open_file_from_disk(&p);
+                    // Text typed after the request stays. The buffer still knows the
+                    // old file, so that saving does not overwrite the restored one.
+                    let typed_since = self.files.get(&p).is_some_and(|buffer| buffer.dirty && editor.as_ref() != Some(&buffer.content));
+                    if !typed_since {
+                        self.reload_open_file_from_disk(&p);
+                    }
                     self.diff_after_error.remove(&p);
                     // Reverting may delete a file a chat link referenced.
                     crate::ui::markdown::invalidate_link_cache(ctx);
                     self.changes.pending = true;
                     self.changes.last_change = Some(Instant::now());
-                    self.state.toast("success", t("Change reverted"));
+                    self.state.toast("success", crate::ui::revert_confirm::reverted_text(&data));
+                    if typed_since {
+                        self.state.toast("info", tv("{path} was reverted on disk. What you typed meanwhile is still in the editor.", &[("path", &p)]));
+                    }
                 } else {
-                    let err = resp.get("error").and_then(|v| v.as_str()).unwrap_or("unknown error");
-                    self.state.toast("error", err.to_string());
+                    self.change_revert_failed(&path, resp);
                 }
             }
             Pending::ArtifactRead { path, handle } => {
@@ -6029,28 +6127,18 @@ impl NativeApp {
                 }
                 self.refresh_sessions(ctx);
             }
-            CliResult::SkillsList(res) => {
+            CliResult::SkillsList { query, result } => {
                 self.skills.loading = false;
                 self.skills.loaded = true;
-                match res {
+                match result {
                     Ok(v) => {
                         self.skills.installed = v.get("skills").and_then(|x| x.as_array()).cloned().unwrap_or_default();
                         // Listing also refreshes the catalog results (bundled, installed,
-                        // external Claude Code / Codex / DeepSeek skills and connected repos).
-                        self.skills.results = if let Some(results) = v.get("results").and_then(|x| x.as_array()) {
-                            results.clone()
-                        } else {
-                            self.skills
-                                .installed
-                                .iter()
-                                .map(|s| {
-                                    let mut o = s.clone();
-                                    o["source"] = json!("installed");
-                                    o["installed"] = json!(true);
-                                    o
-                                })
-                                .collect()
-                        };
+                        // external Claude Code / Codex / DeepSeek skills and connected repos),
+                        // unless the user has searched for something else meanwhile.
+                        if self.skills.query == query {
+                            self.skills.results = v.get("results").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+                        }
                         self.skills.error = None;
                     }
                     Err(e) => self.skills.error = Some(e),
@@ -6078,13 +6166,15 @@ impl NativeApp {
                     Err(e) => self.state.toast("error", e),
                 }
             }
-            CliResult::PluginsList(res) => {
+            CliResult::PluginsList { query, result } => {
                 self.plugins.loading = false;
                 self.plugins.loaded = true;
-                match res {
+                match result {
                     Ok(v) => {
                         self.plugins.installed = v.get("plugins").and_then(|x| x.as_array()).cloned().unwrap_or_default();
-                        self.plugins.results = v.get("results").and_then(|x| x.as_array()).cloned().unwrap_or_else(|| self.plugins.installed.clone());
+                        if self.plugins.query == query {
+                            self.plugins.results = v.get("results").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+                        }
                         self.plugins.error = None;
                     }
                     Err(e) => self.plugins.error = Some(e),
@@ -6562,6 +6652,7 @@ impl NativeApp {
         self.skills.loading = true;
         let root = self.root_path.clone().unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
         let cfg = tea_workspace::config_dir();
+        let query = self.skills.query.clone();
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         rpc::spawn_work(&ctx, tx, move || {
@@ -6573,8 +6664,8 @@ impl NativeApp {
                 }
             }
             let list = tea_workspace::skills::list_installed(&root, &cfg);
-            let results = tea_workspace::skills::search_all(&root, &cfg, "", home.as_deref());
-            CliResult::SkillsList(serde_json::to_value(json!({"skills": list, "results": results})).map_err(|e| e.to_string()))
+            let results = tea_workspace::skills::search_all(&root, &cfg, &query, home.as_deref());
+            CliResult::SkillsList { query, result: serde_json::to_value(json!({"skills": list, "results": results})).map_err(|e| e.to_string()) }
         });
     }
 
@@ -6614,12 +6705,13 @@ impl NativeApp {
         self.plugins.loading = true;
         let root = self.root_path.clone().unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
         let cfg = tea_workspace::config_dir();
+        let query = self.plugins.query.clone();
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         rpc::spawn_work(&ctx, tx, move || {
             let list = tea_workspace::plugins::list(&root, &cfg);
-            let results = tea_workspace::plugins::search_all(&root, &cfg, "", tea_workspace::home_dir().as_deref());
-            CliResult::PluginsList(serde_json::to_value(json!({"plugins": list, "results": results})).map_err(|e| e.to_string()))
+            let results = tea_workspace::plugins::search_all(&root, &cfg, &query, tea_workspace::home_dir().as_deref());
+            CliResult::PluginsList { query, result: serde_json::to_value(json!({"plugins": list, "results": results})).map_err(|e| e.to_string()) }
         });
     }
 
@@ -7344,14 +7436,16 @@ impl NativeApp {
     /// empty memory, not an error).
     pub fn load_memory(&mut self) {
         self.memory_error = None;
+        self.memory_saved.clear();
         let Some(path) = self.memory_path() else {
             self.memory_text.clear();
             self.memory_loaded = false;
             return;
         };
-        match std::fs::read_to_string(&path) {
-            Ok(text) => {
-                self.memory_text = text;
+        match TextFile::read(&path, None) {
+            Ok(file) => {
+                self.memory_saved.clone_from(&file.text);
+                self.memory_text = file.text;
                 self.memory_loaded = true;
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -7366,21 +7460,34 @@ impl NativeApp {
     }
 
     /// Write `memory_text` back to `<workspace>/.tea/MEMORY.md`, creating the
-    /// `.tea` directory when needed. Toasts the outcome.
+    /// `.tea` directory when needed. An existing file keeps its encoding.
+    /// Toasts the outcome.
     pub fn save_memory(&mut self) {
         let Some(path) = self.memory_path() else {
             self.state.toast("warn", t("Open a workspace folder first"));
             return;
         };
-        let res = (|| -> Result<(), String> {
+        let res = (|| {
+            let _lock = path.parent().and_then(Path::parent).map(|root| lock_for_saving(root, &path)).transpose().map_err(std::io::Error::other)?;
+            let bytes = match TextFile::read(&path, None) {
+                Ok(old) if old.text != self.memory_saved => {
+                    return Err(std::io::Error::other("file changed on disk since it was opened; copy what you have written and reload the memory"));
+                }
+                Ok(old) => old.with_text(&self.memory_text)?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => self.memory_text.clone().into_bytes(),
+                // The editor does not show what this file holds.
+                Err(e) => return Err(e),
+            };
             if let Some(dir) = path.parent() {
-                std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+                std::fs::create_dir_all(dir)?;
             }
-            std::fs::write(&path, self.memory_text.as_bytes()).map_err(|e| e.to_string())
-        })();
+            std::fs::write(&path, bytes)
+        })()
+        .map_err(|e| e.to_string());
         match res {
             Ok(()) => {
                 self.memory_error = None;
+                self.memory_saved.clone_from(&self.memory_text);
                 self.memory_loaded = true;
                 self.state.toast("success", t("Memory saved"));
             }
@@ -7627,7 +7734,7 @@ pub fn open_terminal_with_command(ws: &str, command: Option<&str>) -> Result<(),
             line.push_str(cmd);
         }
         let mut c = std::process::Command::new("cmd.exe");
-        c.args(["/K", &line]).creation_flags(CREATE_NEW_CONSOLE);
+        c.raw_arg(format!("/S /K \"{line}\"")).creation_flags(CREATE_NEW_CONSOLE);
         c.spawn().map(|_| ()).map_err(|e| format!("cmd.exe: {e}"))
     }
     #[cfg(target_os = "macos")]
@@ -7720,6 +7827,9 @@ fn approval_request_record(a: &crate::state::ApprovalRequest) -> Value {
         "reason": a.reason,
         "preview": a.preview,
         "rememberable": a.rememberable,
+        "persistable": a.persistable,
+        "risk": a.risk,
+        "diff": a.diff,
     });
     if let Some(tid) = &a.task_id {
         rec["task_id"] = json!(tid);
@@ -7751,7 +7861,15 @@ pub fn load_cua_config_from(config_dir: &Path) -> tea_config::cua::CuaConfig {
     tea_config::cua::load_cua_config_in(config_dir)
 }
 
+/// Keeps agents from writing `target` until it is saved. Where no agent has
+/// worked yet, there is no `.tea` folder, and none is created for this.
+fn lock_for_saving(root: &Path, target: &Path) -> Result<Option<FileLockGuard>, String> {
+    let owner = format!("{}:editor", std::process::id());
+    root.join(".tea").is_dir().then(|| acquire_workspace_lock(root, target, &owner, "editor", default_lock_timeout())).transpose()
+}
+
 /// Save the Computer Use config (`cua_config.json`) into an explicit config dir.
+#[cfg(test)]
 pub fn save_cua_config_to(config_dir: &Path, cfg: &tea_config::cua::CuaConfig) -> Result<(), String> {
     tea_config::cua::save_cua_config_in(config_dir, cfg)
 }
@@ -7773,9 +7891,9 @@ impl NativeApp {
         load_cua_config_from(&self.cua_config_dir())
     }
 
-    /// Persist the Computer Use config atomically.
-    pub fn save_cua_config(&self, cfg: &tea_config::cua::CuaConfig) -> Result<(), String> {
-        save_cua_config_to(&self.cua_config_dir(), cfg)
+    /// Change the saved Computer Use config; running sessions add grants to it.
+    pub fn update_cua_config(&self, change: impl FnOnce(&mut tea_config::cua::CuaConfig)) -> Result<(), String> {
+        tea_config::cua::update_cua_config_in(&self.cua_config_dir(), change)
     }
 }
 
@@ -7787,6 +7905,7 @@ pub fn project_list(s: &str) -> Vec<String> {
 pub fn trust_view(root: &Path) -> Value {
     let config_dir = tea_config::default_config_dir();
     let eff = tea_config::load_effective_in(root, &config_dir);
+    let layout = tea_layout::resolve_for_in(root, &config_dir);
     json!({
         "root": display_path(root),
         "config_dir": config_dir.display().to_string(),
@@ -7794,7 +7913,7 @@ pub fn trust_view(root: &Path) -> Value {
         "project_config_path": eff.project_config_path.display().to_string(),
         "trusted": eff.trusted,
         "project_config_loaded": eff.project_config_loaded,
-        "warnings": eff.warnings,
+        "warnings": eff.warnings.iter().chain(&layout.problem).collect::<Vec<_>>(),
         "effective": {
             "provider": eff.config.provider,
             "model": eff.config.model,

@@ -13,6 +13,7 @@ name = "tea-fake-dap"
 path = "src/bin/tea-fake-dap.rs"
 
 [dependencies]
+tea-runner = { path = "../tea-runner" }
 tokio.workspace = true
 serde_json.workspace = true
 

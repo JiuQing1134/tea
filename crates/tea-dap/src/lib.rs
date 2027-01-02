@@ -245,7 +245,18 @@ async fn reader_loop(inner: Arc<Inner>, stdout: tokio::process::ChildStdout) {
 impl DapClient {
     /// Spawn a debug adapter process (`program args...`) and return a client.
     pub fn spawn(program: &str, args: &[String]) -> Result<DapClient, String> {
-        let mut cmd = Command::new(program);
+        Self::start(Command::new(tea_runner::launch::program(program)), program, args)
+    }
+
+    /// Like [`Self::spawn`], for a session that the agent starts: the debugged
+    /// program sees the same environment as a shell command, without API keys.
+    pub fn spawn_restricted(program: &str, args: &[String]) -> Result<DapClient, String> {
+        let mut cmd = Command::new(tea_runner::launch::program(program));
+        tea_runner::env::restrict(cmd.as_std_mut());
+        Self::start(cmd, program, args)
+    }
+
+    fn start(mut cmd: Command, program: &str, args: &[String]) -> Result<DapClient, String> {
         cmd.args(args).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::inherit()).kill_on_drop(true);
         let mut child = cmd.spawn().map_err(|e| format!("failed to start debug adapter `{program}`: {e}"))?;
         let stdin = child.stdin.take().ok_or_else(|| "debug adapter has no stdin".to_string())?;

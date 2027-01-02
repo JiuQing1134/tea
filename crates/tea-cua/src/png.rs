@@ -38,6 +38,21 @@ pub fn encode_rgba_png(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, 
     Ok(out)
 }
 
+/// Resize the client capture once, before encoding. Screenshots are opaque,
+/// so RGB fits the 5 MiB base64 upload budget even for noisy images at the
+/// maximum patch count (1568 × 28 × 28 × 3 bytes before base64).
+pub(crate) fn encode_client_png(rgba: Vec<u8>, width: u32, height: u32) -> Result<(Vec<u8>, u32, u32), CuaError> {
+    let [w, h] = crate::picture_size([width, height]);
+    let image = image::RgbaImage::from_raw(width, height, rgba).ok_or_else(|| CuaError::ScreenshotFailed("invalid client bitmap".into()))?;
+    let rgb = image::DynamicImage::ImageRgba8(image).into_rgb8();
+    let scaled = if (width, height) == (w, h) { rgb } else { image::imageops::resize(&rgb, w, h, image::imageops::FilterType::Triangle) };
+    let mut png = Vec::new();
+    PngEncoder::new_with_quality(&mut png, CompressionType::Fast, FilterType::Adaptive)
+        .write_image(&scaled, w, h, ExtendedColorType::Rgb8)
+        .map_err(|e| CuaError::ScreenshotFailed(format!("PNG encoding failed: {e}")))?;
+    Ok((png, w, h))
+}
+
 /// Build a small deterministic, fully opaque RGBA test pattern of `width x height` pixels
 /// (dimensions are clamped to at least 1). Used for [`crate::FakeBackend::with_screenshot_png`].
 pub(crate) fn test_pattern_rgba(width: u32, height: u32) -> Vec<u8> {
@@ -60,6 +75,14 @@ mod tests {
     use super::*;
 
     const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+
+    #[test]
+    fn scaled_client_png_reports_actual_encoded_size() {
+        let (png, w, h) = encode_client_png(test_pattern_rgba(3136, 16), 3136, 16).unwrap();
+        assert_eq!((w, h), (1568, 8));
+        let decoded = image::load_from_memory(&png).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (w, h));
+    }
 
     #[test]
     fn bgra_to_rgba_swaps_channels_and_forces_opaque() {

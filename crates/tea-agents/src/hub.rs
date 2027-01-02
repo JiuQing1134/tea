@@ -191,6 +191,9 @@ impl Hub {
     pub fn paths(&self) -> &AgentPaths {
         &self.paths
     }
+    pub(crate) fn worktrees(&self) -> &BTreeMap<String, WorktreeInfo> {
+        &self.worktrees
+    }
     pub fn agents(&self) -> &[AgentSummary] {
         &self.agents
     }
@@ -1067,12 +1070,20 @@ impl Hub {
                 p.path, p.other
             ));
         }
-        match agent.provider {
+        let outcome = match agent.provider {
             Provider::Claude => self.send_claude(&agent, text, force),
             Provider::Codex => self.send_codex(&agent, text),
             Provider::Acp => self.send_acp(&agent, text),
             Provider::Tea => Err("Tea sessions are answered in Tea Chats; open this session there (or use `te rpc`).".into()),
+        }?;
+        // A copy goes on in the same folder, and its changes are the ones to merge.
+        if outcome.key != key {
+            if let Some(worktree) = self.worktrees.remove(key) {
+                self.worktrees.insert(outcome.key.clone(), worktree);
+                self.save_state();
+            }
         }
+        Ok(outcome)
     }
 
     // ------------------------------------------------------------------ capabilities
@@ -1566,7 +1577,15 @@ impl Hub {
         } else {
             None
         };
-        let effective_cwd = prepared.as_ref().map(|w| w.path.clone()).unwrap_or_else(|| cwd_path.clone());
+        // The agent works where the user is, which need not be the top of the repository.
+        let folder = if prepared.is_some() { worktree::folder_in_repo(&cwd_path).unwrap_or_default() } else { String::new() };
+        let effective_cwd = match &prepared {
+            Some(w) if folder.is_empty() => w.path.clone(),
+            Some(w) => w.path.join(folder),
+            None => cwd_path.clone(),
+        };
+        // Git knows no empty folders. If this fails, so does the start, with the same reason.
+        let _ = std::fs::create_dir_all(&effective_cwd);
         // Claude Code keys linked-worktree trust on the main checkout root; record it so a
         // freshly created Tea worktree does not stall on an interactive trust prompt.
         let mut trust_note: Option<String> = None;
@@ -1761,7 +1780,7 @@ impl Hub {
     /// Base commit for showing/applying an agent's own delta: the merge-base of its branch
     /// and the current main HEAD, so commits synced from main are not attributed to the agent.
     fn wt_delta_base(wt: &WorktreeInfo) -> String {
-        worktree::agent_delta_base(Path::new(&wt.path), Path::new(&wt.repo_root)).unwrap_or_else(|| wt.base_ref.clone())
+        worktree::agent_delta_base(Path::new(&wt.path), Path::new(&wt.repo_root), &wt.base_ref)
     }
 
     /// Unified diff of an isolated agent's worktree against its base (its own changes only).
@@ -1779,7 +1798,7 @@ impl Hub {
     /// first). Refuses while the agent is still busy or when the main workspace is dirty.
     pub fn agent_apply(&mut self, key: &str) -> Result<String, String> {
         let (agent, wt) = self.require_worktree(key)?;
-        if agent.status.is_busy() || matches!(agent.status, AgentStatus::WaitingApproval | AgentStatus::WaitingInput) {
+        if agent.status.is_occupied() {
             return Err("Agent is still working; wait for it to finish, stop it, or interrupt before applying its worktree.".into());
         }
         let repo = PathBuf::from(&wt.repo_root);
@@ -1798,8 +1817,18 @@ impl Hub {
     /// main workspace. A failing check or conflict leaves the main workspace untouched.
     /// With `commit`, the merged paths are staged and committed on the current branch.
     pub fn agent_merge(&mut self, key: &str, checks: &[String], commit: bool, timeout_secs: u64) -> Result<worktree::MergeOutcome, String> {
+        self.merge_one(key, checks, commit, timeout_secs).map_err(|failure| failure.message)
+    }
+
+    pub(crate) fn merge_one(
+        &mut self,
+        key: &str,
+        checks: &[String],
+        commit: bool,
+        timeout_secs: u64,
+    ) -> Result<worktree::MergeOutcome, worktree::MergeFailure> {
         let (agent, wt) = self.require_worktree(key)?;
-        if agent.status.is_busy() || matches!(agent.status, AgentStatus::WaitingApproval | AgentStatus::WaitingInput) {
+        if agent.status.is_occupied() {
             return Err("Agent is still working; wait for it to finish, stop it, or interrupt before merging its worktree.".into());
         }
         let integration_id = format!("merge_{}", self.next_worktree_id());
@@ -1833,7 +1862,7 @@ impl Hub {
     /// conflict markers there (resolve + `git add`, then `te agents merge` again).
     pub fn agent_sync(&mut self, key: &str, abort: bool) -> Result<worktree::SyncOutcome, String> {
         let (agent, wt) = self.require_worktree(key)?;
-        if agent.status.is_busy() || matches!(agent.status, AgentStatus::WaitingApproval | AgentStatus::WaitingInput) {
+        if agent.status.is_occupied() {
             return Err("Agent is still working; wait for it to finish, stop it, or interrupt before syncing its worktree with main.".into());
         }
         let outcome = worktree::sync_worktree_with_main(Path::new(&wt.path), Path::new(&wt.repo_root), &wt.branch, abort)?;
@@ -1846,7 +1875,7 @@ impl Hub {
     /// Remove an agent's isolated worktree and branch (refuses dirty worktrees unless forced).
     pub fn agent_cleanup(&mut self, key: &str, force: bool) -> Result<String, String> {
         let (agent, wt) = self.require_worktree(key)?;
-        if !force && (agent.status.is_busy() || matches!(agent.status, AgentStatus::WaitingApproval | AgentStatus::WaitingInput)) {
+        if !force && agent.status.is_occupied() {
             return Err("Agent is still working; stop it first or pass force to clean up its worktree.".into());
         }
         let branch_deleted = worktree::remove_worktree(Path::new(&wt.repo_root), Path::new(&wt.path), &wt.branch, force, false)?;
@@ -2060,7 +2089,7 @@ impl Hub {
             if !agent.capabilities.follow_up || agent.capabilities.fork_required {
                 continue;
             }
-            if agent.status.is_busy() || matches!(agent.status, AgentStatus::WaitingApproval | AgentStatus::WaitingInput) {
+            if agent.status.is_occupied() {
                 continue;
             }
             let Some(text) = self.outbox.get_mut(&key).and_then(|q| q.pop_front()) else { continue };
@@ -2105,7 +2134,7 @@ impl Hub {
             if !agent.capabilities.follow_up || agent.capabilities.fork_required {
                 continue;
             }
-            if agent.status.is_busy() || matches!(agent.status, AgentStatus::WaitingApproval | AgentStatus::WaitingInput) {
+            if agent.status.is_occupied() {
                 if !d.last_busy {
                     d.last_busy = true;
                     self.directives.insert(key.clone(), d.clone());
@@ -2584,7 +2613,7 @@ fn codex_rollout_status(info: &CodexThreadInfo, now: i64) -> AgentStatus {
     }
 }
 
-fn normalize_scope(path: &Path) -> String {
+pub(crate) fn normalize_scope(path: &Path) -> String {
     let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let s = canon.to_string_lossy().replace('\\', "/");
     let s = s.strip_prefix("//?/").unwrap_or(&s).trim_end_matches('/').to_string();

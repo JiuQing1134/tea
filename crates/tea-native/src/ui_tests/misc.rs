@@ -1072,7 +1072,11 @@ fn headless_ui_flow() {
     h.step(vec![]);
     h.step(vec![]); // renders the plugin eco badge and the toolbar repositories entry
     h.app.plugin_action("install", "demo-plug", &h.ctx);
-    assert!(h.wait_for(300, |_a| root.join("plugins/demo-plug/plugin.json").is_file()), "repo plugin converts + installs: {:?}", h.app.plugins.error);
+    assert!(
+        h.wait_for(300, |a| !a.plugins.loading && root.join("plugins/demo-plug/plugin.json").is_file()),
+        "repo plugin converts + installs: {:?}",
+        h.app.plugins.error
+    );
     assert!(root.join("plugins/demo-plug/skills/demo-skill/SKILL.md").is_file());
     h.app.plugin_action("enable", "demo-plug", &h.ctx);
     assert!(
@@ -1115,7 +1119,8 @@ fn headless_ui_flow() {
     h.app.set_active_tab("agent");
     h.app.left_view = LeftView::Skills;
     h.app.dialog = None;
-    h.app.skills.query.clear();
+    // A search text, so that the result of a reload that still runs is not taken over.
+    h.app.skills.query = "skill".into();
     h.app.skills.loading = false;
     h.app.skills.error = None;
     h.app.skills.results = (0..30)
@@ -1142,6 +1147,7 @@ fn headless_ui_flow() {
         "the search box stays pinned at the top while the list scrolls: {srect:?} -> {srect2:?}"
     );
     // The pinned search box is still clickable after scrolling: click it and type.
+    h.app.skills.query.clear();
     h.click(srect2.center().x, srect2.center().y);
     h.text("pinned-query");
     assert_eq!(h.app.skills.query, "pinned-query", "typing after scrolling reaches the pinned search box");
@@ -1152,7 +1158,7 @@ fn headless_ui_flow() {
 
     // Plugins view pins its toolbar too.
     h.app.left_view = LeftView::Plugins;
-    h.app.plugins.query.clear();
+    h.app.plugins.query = "plugin".into();
     h.app.plugins.loading = false;
     h.app.plugins.error = None;
     h.app.plugins.results = (0..30)

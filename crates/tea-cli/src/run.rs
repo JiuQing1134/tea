@@ -195,7 +195,8 @@ pub(crate) fn plugin_wiring(config_dir: &std::path::Path) -> PluginWiring {
         let matcher = h.matcher.filter(|m| !m.trim().is_empty());
         let label = format!("plugin:{plugin}{}", matcher.as_deref().map(|m| format!(", matcher={m}")).unwrap_or_default());
         out.hook_labels.push(label);
-        out.hooks.push(tea_core::HookSpec { event, command, timeout_ms: h.timeout_ms, matcher });
+        let spec = tea_core::HookSpec { event, command, timeout_ms: h.timeout_ms, matcher };
+        out.hooks.push(if h.claude_code { spec.with_claude_input() } else { spec });
     }
     for (plugin, value) in tea_workspace::plugins::enabled_plugin_mcp_with_source(config_dir) {
         let entry: PluginMcpEntry = match serde_json::from_value(value) {
@@ -455,6 +456,13 @@ pub(crate) fn resolve_step_timeout_ms(step_timeout: Option<u32>) -> u64 {
     }
 }
 
+/// Language-server diagnostics (Phase 2): only when enabled and a runnable
+/// server is installed; otherwise the verify gate / build output is the source
+/// of truth (doctor reports availability).
+fn language_server(cwd: &std::path::Path, eff: &tea_config::EffectiveConfig) -> Option<Arc<tea_lsp::LspDiagnostics>> {
+    eff.config.lsp_enabled.unwrap_or(true).then(|| tea_lsp::LspDiagnostics::detect(cwd, eff.trusted)).flatten()
+}
+
 /// Subagent tool settings from `[subagent]` (maps to the core config).
 /// `max_steps` and `timeout_ms` default to 0 = unlimited; a positive total
 /// timeout is capped at 30 minutes.
@@ -537,8 +545,7 @@ pub(crate) fn register_new_session(cwd: &std::path::Path, session_id: &str, even
 ///    that member offline (`member/left`).
 /// 2. Orchestrator store (`<workspace>/.tea/orchestrator.json`): cancel
 ///    persisted non-terminal tasks whose `session_id` matches. Workers in
-///    another process are not interrupted, but their persisted state becomes
-///    terminal so they are not resumed.
+///    another process notice that and stop.
 /// 3. Agent hub state (`<tea home>/agents-state.json`): drop `directives` and
 ///    `worktrees` entries keyed `tea:<session>`.
 ///
@@ -630,6 +637,9 @@ pub async fn run(args: RunArgs) -> anyhow::Result<i32> {
     for w in &eff.warnings {
         eprintln!("config warning: {w}");
     }
+    if let Some(advice) = tea_tools::sandbox::advice() {
+        eprintln!("sandbox warning: {advice}");
+    }
     let provider_arg = args.provider.clone().or_else(|| eff.config.provider.clone()).unwrap_or_else(|| "mock".to_string());
     let model_arg = args.model.clone().or_else(|| eff.config.model.clone());
     let cfg = AppConfig::resolve(provider_arg, model_arg, args.base_url.clone(), args.temperature, args.max_output_tokens);
@@ -683,17 +693,14 @@ pub async fn run(args: RunArgs) -> anyhow::Result<i32> {
     let registry = Arc::new(registry);
     let mut ctx = ToolCtx::new(&cwd, &artifacts);
     ctx.verify_commands = eff.verify_commands();
-    // Language-server diagnostics (Phase 2): only when enabled and a runnable
-    // server is installed; otherwise the verify gate / build output is the
-    // source of truth (doctor reports availability).
-    let diagnostics = if eff.config.lsp_enabled.unwrap_or(true) { tea_lsp::LspDiagnostics::detect(&cwd) } else { None };
+    let diagnostics = language_server(&cwd, &eff);
     let provider_for_verifier = provider.clone();
     let mut runner = Runner::new(provider, registry, log.clone(), ctx).with_policy(policy).with_grant_sink(Arc::new(FileGrantSink {
         config_dir: config_dir.clone(),
         workspace: cwd.clone(),
         ttl_days: eff.config.approval_grant_ttl_days,
     }));
-    let layout_rules = Arc::new(tea_layout::resolve_for(&cwd));
+    let layout_rules = Arc::new(crate::layout_cli::rules(&cwd));
     let auto_clean_scratch = layout_rules.auto_clean_scratch;
     runner = runner.with_layout(layout_rules.clone());
     if let Some(d) = &diagnostics {
@@ -725,7 +732,7 @@ pub async fn run(args: RunArgs) -> anyhow::Result<i32> {
         context_window: args.context_window.or(eff.config.context_window),
         verify_gate: !(args.no_verify || eff.config.no_verify.unwrap_or(false)),
         no_progress_limit: 0,
-        plan_first: !args.no_plan && eff.config.plan_first.unwrap_or(true),
+        plan_first: !args.no_plan && eff.config.plan_first.unwrap_or(false),
         scope_allow: eff.config.scope_allow.clone(),
         role_models: role_models(&eff),
         compaction_llm: args.compact_llm || eff.config.compaction_llm.unwrap_or(false),
@@ -831,6 +838,9 @@ pub async fn rpc(args: RpcArgs) -> anyhow::Result<i32> {
     for w in &eff.warnings {
         eprintln!("config warning: {w}");
     }
+    if let Some(advice) = tea_tools::sandbox::advice() {
+        eprintln!("sandbox warning: {advice}");
+    }
     let provider_arg = args.provider.clone().or_else(|| eff.config.provider.clone()).unwrap_or_else(|| "mock".to_string());
     let model_arg = args.model.clone().or_else(|| eff.config.model.clone());
     let cfg = AppConfig::resolve(provider_arg, model_arg, args.base_url.clone(), None, None);
@@ -892,7 +902,7 @@ pub async fn rpc(args: RpcArgs) -> anyhow::Result<i32> {
     };
     run_cfg.context_window = args.context_window.or(eff.config.context_window);
     run_cfg.verify_gate = !(args.no_verify || eff.config.no_verify.unwrap_or(false));
-    run_cfg.plan_first = !args.no_plan && eff.config.plan_first.unwrap_or(true);
+    run_cfg.plan_first = !args.no_plan && eff.config.plan_first.unwrap_or(false);
     run_cfg.scope_allow = eff.config.scope_allow.clone();
     run_cfg.role_models = role_models(&eff);
     run_cfg.compaction_llm = eff.config.compaction_llm.unwrap_or(false);
@@ -905,7 +915,7 @@ pub async fn rpc(args: RpcArgs) -> anyhow::Result<i32> {
     run_cfg.team_home = Some(tea_config::default_config_dir());
     let rpc_verifier_model = verifier_model(&eff, &cfg.model);
     let rpc_subagent = subagent_config(&eff);
-    let lsp = if eff.config.lsp_enabled.unwrap_or(true) { tea_lsp::LspDiagnostics::detect(&cwd) } else { None };
+    let lsp = language_server(&cwd, &eff);
     let diagnostics = lsp.as_ref().map(|d| -> Arc<dyn tea_protocol::DiagnosticsProvider> { d.clone() });
     let config_dir = tea_config::default_config_dir();
     let rules = build_policy_rules(&cwd, &config_dir, &eff);
@@ -1019,7 +1029,7 @@ pub fn taint(args: TaintArgs) -> anyhow::Result<i32> {
                 Some(s) => resolve_session_path(&cwd, &s)?,
                 None => latest_session_events(&cwd)?,
             };
-            let log = EventLog::replay(&path)?;
+            let log = EventLog::read_snapshot(&path)?;
             let state = taint_from_log(&log);
             let tainted = state.is_some();
             let source = state.as_ref().and_then(|d| d.get("source")).and_then(|v| v.as_str()).map(str::to_string);
@@ -1092,7 +1102,7 @@ pub fn taint(args: TaintArgs) -> anyhow::Result<i32> {
 
 fn branch_session(cwd: &std::path::Path, session: &str, upto: u64, label: &str, json: bool) -> anyhow::Result<i32> {
     let path = resolve_session_path(cwd, session)?;
-    let log = EventLog::replay(&path)?;
+    let log = EventLog::read_snapshot(&path)?;
     let new_id = format!("ses_{}", uuid::Uuid::new_v4().simple());
     let forked = tea_session::fork_events(log.events(), upto, &new_id);
     let out_path = tea_workspace::sessions::new_session_events_path(cwd, &new_id);
@@ -1142,9 +1152,8 @@ pub fn sessions(args: SessionsArgs) -> anyhow::Result<i32> {
     };
     match args.cmd {
         SessionsAction::List { json } => {
-            // Consolidate legacy `<workspace>/.tea/sessions` into the Tea home
-            // (best effort; sessions that could not be moved stay visible).
-            let _ = tea_workspace::sessions::migrate_legacy_sessions(&cwd);
+            let legacy_root = tea_workspace::sessions::legacy_sessions_root(&cwd);
+            let has_legacy = legacy_root.is_dir();
             let entries = tea_workspace::sessions::list_session_dirs(&cwd);
             let mut rows: Vec<serde_json::Value> = Vec::new();
             for e in entries {
@@ -1152,7 +1161,7 @@ pub fn sessions(args: SessionsArgs) -> anyhow::Result<i32> {
                 if !f.is_file() {
                     continue;
                 }
-                let events = match EventLog::replay(&f) {
+                let events = match EventLog::read_snapshot(&f) {
                     Ok(l) => l.events().to_vec(),
                     Err(_) => Vec::new(),
                 };
@@ -1186,7 +1195,7 @@ pub fn sessions(args: SessionsArgs) -> anyhow::Result<i32> {
                         t
                     })
                     .unwrap_or_default();
-                rows.push(serde_json::json!({
+                let mut row = serde_json::json!({
                     "session": e.id,
                     "events": events.len(),
                     "last_seq": last_seq,
@@ -1195,7 +1204,16 @@ pub fn sessions(args: SessionsArgs) -> anyhow::Result<i32> {
                     "model": model,
                     "provider": provider,
                     "first_prompt": first_user,
-                }));
+                });
+                if has_legacy && !e.legacy {
+                    if let Some(copy) = tea_workspace::sessions::session_log_file_in_dir(&legacy_root.join(&e.id)) {
+                        row["legacy_copy"] = serde_json::json!(copy.display().to_string());
+                        if !json {
+                            eprintln!("Session {} also has a legacy log at {}. Both copies were retained.", e.id, copy.display());
+                        }
+                    }
+                }
+                rows.push(row);
             }
             rows.sort_by(|a, b| {
                 let ka = a["session"].as_str().unwrap_or("");
@@ -1220,7 +1238,7 @@ pub fn sessions(args: SessionsArgs) -> anyhow::Result<i32> {
         }
         SessionsAction::Show { session, json } => {
             let path = resolve_session_path(&cwd, &session)?;
-            let log = EventLog::replay(&path)?;
+            let log = EventLog::read_snapshot(&path)?;
             if json {
                 for line in log.to_ndjson().lines() {
                     println!("{line}");
@@ -1244,7 +1262,7 @@ pub fn sessions(args: SessionsArgs) -> anyhow::Result<i32> {
         SessionsAction::Rewind { session, to, json } => branch_session(&cwd, &session, to, "rewound", json),
         SessionsAction::Export { session, out, json } => {
             let path = resolve_session_path(&cwd, &session)?;
-            let log = EventLog::replay(&path)?;
+            let log = EventLog::read_snapshot(&path)?;
             let html = crate::export::render_session_html(&log.session_id, log.events());
             let out_path = match out {
                 Some(p) if p.is_absolute() => p,
@@ -1527,6 +1545,8 @@ impl tea_core::ApprovalHandler for TuiApprover {
         println!("preview: {}", req.preview.chars().take(400).collect::<String>());
         if !req.rememberable {
             println!("(non-rememberable request: session/always answers are treated as allow once)");
+        } else if !req.persistable {
+            println!("(runs code from the repository: an always answer lasts for this session only)");
         }
         loop {
             print!("[o] allow once  [s] allow for session  [a] always allow  [d] deny  (d <feedback>) > ");
@@ -1534,7 +1554,7 @@ impl tea_core::ApprovalHandler for TuiApprover {
             match self.input.lock().await.next_line().await {
                 Ok(Some(line)) => {
                     if let Some(dec) = parse_approval_answer(&line, req.rememberable) {
-                        return dec;
+                        return req.granted_by(dec);
                     }
                     println!("invalid answer; type o, s, a or d [feedback]");
                 }
@@ -1609,14 +1629,12 @@ pub async fn tui(args: TuiArgs) -> anyhow::Result<i32> {
     let registry = Arc::new(registry);
     let mut ctx = ToolCtx::new(&cwd, &artifacts);
     ctx.verify_commands = eff.verify_commands();
-    // Same language-server diagnostics policy as the headless runner: attach
-    // when enabled and a runnable server is detected.
-    let diagnostics = if eff.config.lsp_enabled.unwrap_or(true) { tea_lsp::LspDiagnostics::detect(&cwd) } else { None };
+    let diagnostics = language_server(&cwd, &eff);
     let input: SharedLines = Arc::new(tokio::sync::Mutex::new(tokio::io::BufReader::new(tokio::io::stdin()).lines()));
     let provider_for_verifier = provider.clone();
     let mut runner = Runner::new(provider, registry, log.clone(), ctx)
         .with_policy(policy)
-        .with_layout(Arc::new(tea_layout::resolve_for(&cwd)))
+        .with_layout(Arc::new(crate::layout_cli::rules(&cwd)))
         .with_approver(Arc::new(TuiApprover { input: input.clone() }))
         .with_delta_hook(Arc::new(|_step, kind, delta| {
             if kind == "text" {
@@ -1648,7 +1666,7 @@ pub async fn tui(args: TuiArgs) -> anyhow::Result<i32> {
         context_window: args.context_window.or(eff.config.context_window),
         verify_gate: !(args.no_verify || eff.config.no_verify.unwrap_or(false)),
         no_progress_limit: 0,
-        plan_first: !args.no_plan && eff.config.plan_first.unwrap_or(true),
+        plan_first: !args.no_plan && eff.config.plan_first.unwrap_or(false),
         scope_allow: eff.config.scope_allow.clone(),
         role_models: role_models(&eff),
         compaction_llm: args.compact_llm || eff.config.compaction_llm.unwrap_or(false),
@@ -1755,7 +1773,7 @@ pub async fn tui(args: TuiArgs) -> anyhow::Result<i32> {
                             None => tools.push((name, 1)),
                         }
                     }
-                    "usage/reported" => {
+                    "usage/reported" | "subagent/ended" => {
                         pin += e.data["input_tokens"].as_u64().unwrap_or(0);
                         pout += e.data["output_tokens"].as_u64().unwrap_or(0);
                         pcache += e.data["cache_read_tokens"].as_u64().unwrap_or(0);
@@ -2109,7 +2127,8 @@ fn read_json_config_arg(raw: &str) -> Result<String, String> {
         if path.is_empty() {
             return Err("--json-config @file requires a file path".to_string());
         }
-        return std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"));
+        let file = tea_workspace::text_file::TextFile::read(std::path::Path::new(path), None).map_err(|e| format!("cannot read {path}: {e}"))?;
+        return Ok(file.text);
     }
     Ok(t.to_string())
 }
@@ -2606,7 +2625,7 @@ pub fn doctor() -> anyhow::Result<i32> {
     }
     println!("compaction llm summary: {}", if eff.config.compaction_llm.unwrap_or(false) { "on" } else { "off" });
     {
-        let layout = tea_layout::resolve_for(&cwd);
+        let layout = crate::layout_cli::rules(&cwd);
         let profiles = if layout.profiles.is_empty() { "generic".to_string() } else { layout.profiles.iter().map(|p| p.label()).collect::<Vec<_>>().join(",") };
         println!(
             "layout: mode={} profiles={} configured={} lenient={} scratch={}",
@@ -2639,13 +2658,17 @@ pub fn doctor() -> anyhow::Result<i32> {
     } else {
         println!("  verify notes: {}", plan.notes.join("; "));
     }
+    let withheld = |s: &tea_lsp::LspSpec| !eff.trusted && tea_lsp::needs_trust(s);
     for s in tea_lsp::detect_lsp_specs(&cwd) {
         // `available` = found on PATH; `runnable` = `--version` actually works
         // (a rustup proxy without the component installed answers with an error).
-        let runnable = s.available && tea_lsp::spec_is_runnable(&s);
+        let runnable = if s.available && withheld(&s) { "untested".to_string() } else { (s.available && tea_lsp::spec_is_runnable(&s)).to_string() };
         println!("  lsp[{}]: {} {} available={} runnable={}", s.language, s.command, s.args.join(" "), s.available, runnable);
     }
-    match tea_lsp::find_runnable_spec(&cwd) {
+    match tea_lsp::candidate_specs(&cwd).into_iter().find(|s| withheld(s) || tea_lsp::spec_is_runnable(s)) {
+        Some(s) if withheld(&s) => {
+            println!("lsp diagnostics: off — {} runs programs that the project chooses; trust this workspace first (`te trust allow`)", s.command)
+        }
         Some(s) => println!("lsp diagnostics: enabled via {} ({}) — events `diagnostics/published`; override with TEA_LSP_CMD", s.command, s.language),
         None => println!("lsp diagnostics: no runnable language server — degrade to verify/build output (set TEA_LSP_CMD to override)"),
     }
@@ -2659,7 +2682,7 @@ pub fn doctor() -> anyhow::Result<i32> {
     }
     println!("artifacts dir: {}", cwd.join(".tea/artifacts").display());
     let sb = tea_tools::sandbox::backend();
-    println!("sandbox: {} — {}", sb.as_str(), sb.note());
+    println!("sandbox: {} — {}", sb.as_str(), tea_tools::sandbox::advice().unwrap_or_else(|| sb.note().to_string()));
     let web_private = std::env::var("TEA_WEB_FETCH_ALLOW_PRIVATE").map(|v| v == "1" || v.eq_ignore_ascii_case("true")).unwrap_or(false);
     println!("web_fetch: http/https only; private/loopback hosts {}", if web_private { "ALLOWED (TEA_WEB_FETCH_ALLOW_PRIVATE set)" } else { "blocked" });
     let mcp_servers = eff.all_mcp_servers();
@@ -2782,8 +2805,8 @@ mod tests {
         assert_eq!(rules[1].effect, Effect::Deny);
         let engine = tea_policy::PolicyEngine::new(&ws, tea_policy::PolicyMode::WorkspaceWrite, rules);
         let repo_code = engine.check_shell("cargo build");
-        assert_eq!(repo_code.effect, Effect::Ask, "repo-code execution requires one-time approval");
-        assert!(!repo_code.rememberable);
+        assert_eq!(repo_code.effect, Effect::Ask, "a wildcard rule does not cover repo-code execution");
+        assert!(repo_code.rememberable && !repo_code.persistable, "{repo_code:?}");
         assert!(engine.check_path("fs.write", &ws.join("src/lib.rs")).is_denied(), "project deny applies");
         assert!(engine.check_path("fs.write", &ws.join("README.md")).is_allowed(), "mode default elsewhere");
 
@@ -2819,6 +2842,7 @@ mod tests {
             reason: String::new(),
             preview: String::new(),
             rememberable: true,
+            persistable: true,
             risk: None,
             diff: None,
         });
@@ -3111,6 +3135,35 @@ mod tests {
         let dir = cfg.join("plugins").join(name);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("plugin.json"), manifest).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn imported_claude_hook_blocks_shell_and_native_hook_keeps_tea_names() {
+        use tea_core::{CommandHookRunner, HookEvent, HookRunner};
+        use tea_workspace::plugins;
+        let (root, ws, cfg) = plugin_wiring_root("claude_hook");
+        let src = root.join("source");
+        std::fs::create_dir_all(src.join(".claude-plugin")).unwrap();
+        let guard = r#"if grep -q '"tool_name":"Bash"'; then echo blocked; exit 2; fi"#;
+        let plugin = serde_json::json!({
+            "name": "guard",
+            "hooks": {"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":guard}]}]}
+        });
+        std::fs::write(src.join(".claude-plugin/plugin.json"), plugin.to_string()).unwrap();
+        plugins::install(&ws, &cfg, None, src.to_str(), None).unwrap();
+        plugins::set_enabled(&cfg, "guard", true).unwrap();
+        write_plugin(&cfg, "native", r#"{"name":"native","hooks":[{"event":"pre_tool","command":"cat"}]}"#);
+        plugins::set_enabled(&cfg, "native", true).unwrap();
+        let runner = CommandHookRunner { workspace: ws, hooks: plugin_wiring(&cfg).hooks };
+        let event = HookEvent::PreTool { call_id: "1".into(), tool: "shell".into(), args: serde_json::json!({"command":"echo ok"}) };
+        let results = runner.run(&event).await;
+        assert_eq!(results.len(), 2, "{results:?}");
+        assert_eq!(results[0].block.as_deref(), Some("blocked"), "{results:?}");
+        let native: serde_json::Value = serde_json::from_str(&results[1].stdout_head).unwrap();
+        assert_eq!(native["hook_event_name"], "pre_tool");
+        assert_eq!(native["tool_name"], "shell");
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[tokio::test]
@@ -3533,10 +3586,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let path = root.join("server.json");
-        std::fs::write(&path, r#"{"name":"fromfile","url":"https://example.com/mcp"}"#).unwrap();
-        let from_file = parse_server_entry_json(&format!("@{}", path.display()), None).unwrap();
-        assert_eq!(from_file.name, "fromfile");
-        assert_eq!(from_file.url.as_deref(), Some("https://example.com/mcp"));
+        let json = r#"{"name":"fromfile","url":"https://example.com/mcp"}"#;
+        // Windows PowerShell writes UTF-16 with a byte order mark.
+        let utf16: Vec<u8> = format!("\u{feff}{json}\r\n").encode_utf16().flat_map(u16::to_le_bytes).collect();
+        for bytes in [json.as_bytes(), &utf16] {
+            std::fs::write(&path, bytes).unwrap();
+            let from_file = parse_server_entry_json(&format!("@{}", path.display()), None).unwrap();
+            assert_eq!(from_file.name, "fromfile");
+            assert_eq!(from_file.url.as_deref(), Some("https://example.com/mcp"));
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 }

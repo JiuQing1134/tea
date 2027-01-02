@@ -76,15 +76,20 @@ fn dead_probe_spec() -> (TempDir, LspSpec) {
     (dir, LspSpec { language: "python".into(), command: "ping".into(), args: vec!["-n".into(), "0".into(), "127.0.0.1".into()], available: true })
 }
 
+/// Writes a script that can be run at once. A shell does it, because a process
+/// that another test starts meanwhile would inherit our descriptor, and Linux
+/// does not run a file that anyone has open for writing.
+#[cfg(unix)]
+fn write_script(path: &Path, text: &str) {
+    let write = "printf %s \"$1\" > \"$0\" && chmod 755 \"$0\"";
+    assert!(std::process::Command::new("sh").args(["-c", write]).arg(path).arg(text).status().unwrap().success());
+}
+
 #[cfg(unix)]
 fn unix_script_spec(tag: &str, body: &str) -> (TempDir, LspSpec) {
-    use std::os::unix::fs::PermissionsExt;
     let dir = TempDir::new(tag);
     let script = dir.path.join("probe-lsp.sh");
-    std::fs::write(&script, body).unwrap();
-    let mut perms = std::fs::metadata(&script).unwrap().permissions();
-    perms.set_mode(0o755);
-    std::fs::set_permissions(&script, perms).unwrap();
+    write_script(&script, body);
     let spec = LspSpec { language: "python".into(), command: script.to_string_lossy().into_owned(), args: vec![], available: true };
     (dir, spec)
 }
@@ -516,7 +521,6 @@ fn write_delayed_server(root: &Path, uri: &str, long_delay: bool) -> PathBuf {
 
 #[cfg(unix)]
 fn write_delayed_server(root: &Path, uri: &str, long_delay: bool) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let init = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"capabilities\":{\"textDocumentSync\":1}}}".to_string();
     let empty = batch_json(uri, "");
     let real = batch_json(uri, real_diag());
@@ -533,10 +537,7 @@ fn write_delayed_server(root: &Path, uri: &str, long_delay: bool) -> PathBuf {
         }
     }
     let path = root.join("delayed-server.sh");
-    std::fs::write(&path, script).unwrap();
-    let mut perms = std::fs::metadata(&path).unwrap().permissions();
-    perms.set_mode(0o755);
-    std::fs::set_permissions(&path, perms).unwrap();
+    write_script(&path, &script);
     path
 }
 
@@ -604,22 +605,10 @@ fn prop_bug_122_delayed_real_batch_past_empty_quiet_window_is_not_awaited() {
 }
 
 // ---------------------------------------------------------------------------
-// BUG-123 (LSP half): `.cmd`/`.bat` shims are launched via `cmd /C` and quoted
-// arguments survive verbatim.
+// BUG-123 (LSP half): arguments reach `.cmd`/`.bat` shims verbatim, spaces
+// included.
 // ---------------------------------------------------------------------------
 
-#[cfg(windows)]
-fn shim_arg() -> impl Strategy<Value = String> {
-    // NOTE: single tokens without whitespace. `cmd /C "<shim>" "<arg with space>"`
-    // hits cmd.exe's quote-stripping rule (first and last quote removed when the
-    // command line has more than two quotes), which breaks quoted arguments for
-    // `.cmd` shims. That latent limitation of the `server_command` wrapper was
-    // found by this property and is recorded in the task-3 report instead of
-    // being asserted here.
-    prop::sample::select(vec!["alpha", "beta", "a-b", "x.y", "dir/sub", "Z9", "one"]).prop_map(str::to_string)
-}
-
-#[cfg(unix)]
 fn shim_arg() -> impl Strategy<Value = String> {
     let w = prop::sample::select(vec!["alpha", "beta", "a-b", "x.y", "dir/sub", "Z9", "one"]);
     prop::collection::vec(w, 1..=2).prop_map(|parts| parts.join(" "))
@@ -638,7 +627,7 @@ proptest! {
         let spec = LspSpec { language: "python".into(), command: shim.to_string_lossy().into_owned(), args: args.clone(), available: true };
         let mut cmd = server_command(&spec);
         let rt = runtime();
-        let out = rt.block_on(async { cmd.output().await }).expect("run .cmd shim through cmd /C");
+        let out = rt.block_on(async { cmd.output().await }).expect("run .cmd shim");
         prop_assert!(out.status.success(), "shim failed: {:?} stderr={}", out.status, String::from_utf8_lossy(&out.stderr));
         let stdout = String::from_utf8_lossy(&out.stdout);
         let got: Vec<String> = stdout.lines().map(str::trim_end).map(str::to_string).collect();
@@ -653,13 +642,9 @@ proptest! {
 
     #[test]
     fn prop_bug_123_unix_script_receives_args_verbatim(args in prop::collection::vec(shim_arg(), 1..=3)) {
-        use std::os::unix::fs::PermissionsExt;
         let dir = TempDir::new("shim");
         let shim = dir.path.join("fake-tool.sh");
-        std::fs::write(&shim, "#!/bin/sh\nfor a in \"$@\"; do printf '[%s]\\n' \"$a\"; done\n").unwrap();
-        let mut perms = std::fs::metadata(&shim).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&shim, perms).unwrap();
+        write_script(&shim, "#!/bin/sh\nfor a in \"$@\"; do printf '[%s]\\n' \"$a\"; done\n");
         let spec = LspSpec { language: "python".into(), command: shim.to_string_lossy().into_owned(), args: args.clone(), available: true };
         let mut cmd = server_command(&spec);
         let rt = runtime();

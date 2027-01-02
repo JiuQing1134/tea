@@ -5,7 +5,7 @@
 //!
 //! ```text
 //! <index_dir>/
-//!   manifest.json                      { version, sessions: { id: { path, size, mtime_ns, cursor, docs, title, updated_at, last_seq } } }
+//!   manifest.json                      { version, sessions: { id: { path, size, mtime_ns, cursor, pending_calls, docs, title, updated_at, last_seq } } }
 //!   seg-<safe_session_id>.bin          append-only frames; see `crate::segment`
 //! ```
 //!
@@ -19,12 +19,12 @@
 //! search call.
 
 use crate::events::{extract_doc_map, parse_events, read_events};
-use crate::extract::{extract_docs_detailed, Doc, Extracted};
+use crate::extract::{extract_batch, Doc, Extracted};
 use crate::hash::index_dir_in;
 use crate::manifest::{load_manifest, write_manifest, Manifest, SessionEntry};
 use crate::output::{elapsed_ms, emit_results, DocMatch, SessionAccum};
 use crate::scoring::score_and_snippet;
-use crate::segment::{encode_frame, read_segment, segment_file_name, Chunk, ChunkDoc, Posting, SegmentRead};
+use crate::segment::{encode_frame, read_segment, segment_file_name, Chunk, ChunkDoc, SegmentRead};
 use crate::timeutil::{format_rfc3339_secs, mtime_ns, mtime_secs, now_unix_secs};
 use crate::tokenize::{query_tokens, text_terms, token_terms};
 use crate::types::{Field, SearchError, SearchFrame, SearchRequest, SessionSource, SyncStats};
@@ -61,6 +61,29 @@ pub fn default_index_dir(tea_home: &Path, workspace: &Path) -> PathBuf {
 pub struct SessionSearch {
     index_dir: PathBuf,
     state: Mutex<Manifest>,
+    verified: Mutex<HashMap<String, SegmentStamp>>,
+}
+
+/// Fingerprint of a fully validated segment plus the source metadata it
+/// indexed. Lets repeated `sync` calls skip decoding unchanged segment JSON.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SegmentStamp {
+    source_size: u64,
+    source_mtime_ns: u64,
+    segment_len: u64,
+    segment_mtime_ns: u64,
+    docs: usize,
+}
+
+fn segment_stamp(source_meta: &std::fs::Metadata, seg_path: &Path, docs: usize) -> Option<SegmentStamp> {
+    let seg_meta = std::fs::metadata(seg_path).ok().filter(|m| m.is_file())?;
+    Some(SegmentStamp {
+        source_size: source_meta.len(),
+        source_mtime_ns: mtime_ns(source_meta),
+        segment_len: seg_meta.len(),
+        segment_mtime_ns: mtime_ns(&seg_meta),
+        docs,
+    })
 }
 
 impl SessionSearch {
@@ -71,7 +94,7 @@ impl SessionSearch {
         let index_dir = index_dir.into();
         std::fs::create_dir_all(&index_dir)?;
         let manifest = load_manifest(&index_dir);
-        Ok(SessionSearch { index_dir, state: Mutex::new(manifest) })
+        Ok(SessionSearch { index_dir, state: Mutex::new(manifest), verified: Mutex::new(HashMap::new()) })
     }
 
     /// The index directory this instance manages.
@@ -90,7 +113,7 @@ impl SessionSearch {
     ///
     /// For every [`SessionSource`]:
     /// - missing event log + manifest entry -> evict (segment + manifest entry);
-    /// - unknown session, changed event path, or file shrunk below the cursor
+    /// - unknown session, changed event path, file shrink, or same-size rewrite
     ///   -> rebuild the session's segment from scratch;
     /// - unchanged size and mtime -> skip;
     /// - otherwise read complete (`\n`-terminated) new lines from the cursor,
@@ -103,7 +126,7 @@ impl SessionSearch {
         let mut stats = SyncStats::default();
         for src in sessions {
             stats.sessions_scanned += 1;
-            sync_one(&self.index_dir, &mut guard, src, &mut stats)?;
+            sync_one(&self.index_dir, &mut guard, src, &mut stats, &self.verified)?;
         }
         stats.docs_total = guard.sessions.values().map(|e| e.docs).sum();
         Ok(stats)
@@ -112,8 +135,12 @@ impl SessionSearch {
     /// Stream search results as [`SearchFrame`]s.
     ///
     /// Sessions whose event log differs from the manifest are synced first
-    /// (best-effort). If a token is a single char, or syncing / reading the
-    /// index fails, the request falls back to [`scan_search`](crate::scan_search)
+    /// (best-effort). Single-char tokens are resolved through indexed posting
+    /// candidates (`w:<c>` plus every `b:` bigram containing `<c>`) only when
+    /// every selected existing source is already indexed and fresh — such a
+    /// query never syncs; unsynced or stale sources keep the raw
+    /// [`scan_search`](crate::scan_search) fallback so no-manifest behavior is
+    /// unchanged. Syncing / reading the index failing also falls back to scan
     /// over the selected sessions. An empty query — or one with no matching
     /// session — emits only `Done` (no empty `SessionHits` batch).
     pub fn search(&self, req: &SearchRequest, sessions: &[SessionSource], out: &mut dyn FnMut(SearchFrame)) -> Result<(), SearchError> {
@@ -122,11 +149,6 @@ impl SessionSearch {
         if tokens.is_empty() {
             out(SearchFrame::Done { elapsed_ms: elapsed_ms(start), truncated: false });
             return Ok(());
-        }
-        // Single-char tokens cannot be resolved through the index (substring
-        // inside longer lexemes is not a term): scan the logs directly.
-        if tokens.iter().any(|t| t.chars().count() == 1) {
-            return crate::scan::scan_search(sessions, req, out);
         }
         let selected: Vec<SessionSource> = {
             // Filter by session_filter and ignore duplicate session ids (first wins).
@@ -140,6 +162,24 @@ impl SessionSearch {
         };
         let limit = req.effective_limit();
 
+        // Single-char tokens: serve from the index only when every selected
+        // existing source is already indexed and fresh (this query never
+        // syncs). Anything unsynced/stale falls back to the raw scan so the
+        // pre-index behavior is unchanged.
+        if tokens.iter().any(|t| t.chars().count() == 1) {
+            let fresh = {
+                let guard = self.lock();
+                selected.iter().all(|s| match std::fs::metadata(&s.events_path) {
+                    Ok(_) => !needs_sync(&guard, s),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => !guard.sessions.contains_key(&s.session_id),
+                    Err(_) => false,
+                })
+            };
+            if !fresh {
+                return crate::scan::scan_search(&selected, req, out);
+            }
+        }
+
         // Best-effort sync of sessions that changed since the last sync.
         let stale: Vec<SessionSource> = {
             let guard = self.lock();
@@ -151,6 +191,7 @@ impl SessionSearch {
 
         // Snapshot manifest entries and segment contents under the lock, so a
         // concurrent sync cannot rewrite files while they are being read.
+        let mut uncommitted = Vec::new();
         let snapshot: Option<Vec<SessionSnapshot>> = {
             let guard = self.lock();
             let mut list: Vec<SessionSnapshot> = Vec::new();
@@ -179,6 +220,12 @@ impl SessionSearch {
                         break;
                     }
                 }
+                // A final JSON value can be valid before its newline arrives.
+                // Keep the commit cursor conservative and scan just this source.
+                if entry.cursor < entry.size {
+                    uncommitted.push(src);
+                    continue;
+                }
                 let seg_path = self.index_dir.join(segment_file_name(&src.session_id));
                 match read_segment(&seg_path) {
                     Ok(seg) if seg.total_docs == entry.docs => list.push(SessionSnapshot { source: src.clone(), entry, chunks: seg.chunks }),
@@ -198,15 +245,22 @@ impl SessionSearch {
         let now_secs = now_unix_secs();
         let plans: Vec<TokenPlan> = tokens.iter().map(|t| TokenPlan::for_token(t)).collect();
         let mut truncated = false;
-        let mut accums: Vec<SessionAccum> = Vec::new();
+        let mut accums: Vec<SessionAccum> =
+            uncommitted.into_iter().filter_map(|src| crate::scan::scan_session(src, &tokens, fields.as_ref(), now_secs)).collect();
         // Session events are read and extracted at most once per search call.
         let mut doc_cache: HashMap<String, Option<HashMap<(u64, Field), String>>> = HashMap::new();
 
         for snap in snapshot {
+            let raw_candidates = candidate_docs(&snap.chunks, &plans);
+            if raw_candidates.is_empty() {
+                continue;
+            }
+            // Only materialize/clone doc metadata for sessions that have at
+            // least one posting candidate.
             let flat = flatten_docs(&snap.chunks);
             // Field filtering happens before the candidate cap so a
             // field-restricted query is not truncated by docs in other fields.
-            let mut candidates: Vec<u32> = candidate_docs(&snap.chunks, &plans)
+            let mut candidates: Vec<u32> = raw_candidates
                 .into_iter()
                 .filter(|doc_id| match flat.get(*doc_id as usize) {
                     Some(meta) => fields.as_ref().is_none_or(|f| f.contains(&meta.field)),
@@ -323,6 +377,10 @@ fn needs_sync(manifest: &Manifest, src: &SessionSource) -> bool {
 
 /// One query token's posting-key plan.
 enum TokenPlan {
+    /// 1-char token: the exact one-char whole word `w:<c>` plus every char
+    /// bigram containing `<c>` (`b:<c>?` and `b:?<c>`), i.e. every occurrence
+    /// of the character inside a lexeme.
+    SingleChar(char),
     /// 2-char token: union of `w:<token>` and `b:<token>`.
     Union(Vec<String>),
     /// 3+ char token: intersection of its `t:` trigram keys.
@@ -331,6 +389,10 @@ enum TokenPlan {
 
 impl TokenPlan {
     fn for_token(token: &str) -> Self {
+        let mut chars = token.chars();
+        if let (Some(c), None) = (chars.next(), chars.next()) {
+            return TokenPlan::SingleChar(c);
+        }
         let keys = token_terms(token);
         if token.chars().count() == 2 {
             TokenPlan::Union(keys)
@@ -344,8 +406,30 @@ fn postings_docs(chunks: &[Chunk], key: &str) -> HashSet<u32> {
     let mut set = HashSet::new();
     for chunk in chunks {
         if let Some(list) = chunk.postings.get(key) {
-            for p in list {
-                set.insert(p.doc);
+            set.extend(list.iter().copied());
+        }
+    }
+    set
+}
+
+/// Docs with a posting for the single character `c`: the exact one-char whole
+/// word (`w:<c>`) plus every char bigram containing `c` (`b:<c>?` / `b:?<c>`).
+/// Every occurrence of `c` inside a lexeme of length >= 2 belongs to at least
+/// one of its bigrams, and a 1-char lexeme emits `w:<c>`, so the union is a
+/// complete candidate set for a single-char substring query.
+fn single_char_docs(chunks: &[Chunk], c: char) -> HashSet<u32> {
+    let mut set = HashSet::new();
+    let whole = format!("w:{c}");
+    for chunk in chunks {
+        if let Some(ids) = chunk.postings.get(&whole) {
+            set.extend(ids.iter().copied());
+        }
+        // `b:` bigram keys are contiguous at the start of the `>= "b:"` range.
+        for (key, ids) in chunk.postings.range::<str, _>((std::ops::Bound::Included("b:"), std::ops::Bound::Unbounded)) {
+            let Some(rest) = key.strip_prefix("b:") else { break };
+            let mut chars = rest.chars();
+            if chars.next() == Some(c) || chars.next() == Some(c) {
+                set.extend(ids.iter().copied());
             }
         }
     }
@@ -358,6 +442,7 @@ fn candidate_docs(chunks: &[Chunk], plans: &[TokenPlan]) -> Vec<u32> {
     let mut acc: Option<HashSet<u32>> = None;
     for plan in plans {
         let token_docs: HashSet<u32> = match plan {
+            TokenPlan::SingleChar(c) => single_char_docs(chunks, *c),
             TokenPlan::Union(keys) => {
                 let mut set = HashSet::new();
                 for key in keys {
@@ -466,8 +551,12 @@ fn build_chunk(base_doc: u32, cursor_after: u64, docs: &[(Doc, bool)]) -> Chunk 
         let doc_id = base_doc + i as u32;
         chunk.docs.push(ChunkDoc { seq: doc.seq, field: doc.field, kind: doc.kind.clone(), char_len: doc.text.chars().count() as u32, truncated: *truncated });
         for occ in text_terms(&doc.text) {
-            chunk.postings.entry(occ.term).or_default().push(Posting { doc: doc_id, pos: occ.pos, off: occ.off });
+            chunk.postings.entry(occ.term).or_default().push(doc_id);
         }
+    }
+    for ids in chunk.postings.values_mut() {
+        ids.sort_unstable();
+        ids.dedup();
     }
     chunk
 }
@@ -486,13 +575,22 @@ fn prepare_batch(extracted: Extracted, had_title: bool) -> (Vec<(Doc, bool)>, Op
     }
 }
 
-fn sync_one(index_dir: &Path, manifest: &mut Manifest, src: &SessionSource, stats: &mut SyncStats) -> Result<(), SearchError> {
+fn sync_one(
+    index_dir: &Path,
+    manifest: &mut Manifest,
+    src: &SessionSource,
+    stats: &mut SyncStats,
+    verified: &Mutex<HashMap<String, SegmentStamp>>,
+) -> Result<(), SearchError> {
     let seg_path = index_dir.join(segment_file_name(&src.session_id));
     let path_str = path_string(&src.events_path);
     let meta = match std::fs::metadata(&src.events_path) {
         Ok(m) if m.is_file() => m,
         Ok(_) => return Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if let Ok(mut map) = verified.lock() {
+                map.remove(&src.session_id);
+            }
             // Vanished event log: evict the indexed entry.
             if let Some(removed) = manifest.sessions.remove(&src.session_id) {
                 match write_manifest(index_dir, manifest) {
@@ -518,14 +616,33 @@ fn sync_one(index_dir: &Path, manifest: &mut Manifest, src: &SessionSource, stat
     let existing = manifest.sessions.get(&src.session_id).cloned();
     let need_rebuild = match &existing {
         None => true,
-        Some(e) => e.path != path_str || size < e.cursor,
+        Some(e) => e.path != path_str || size < e.cursor || size < e.size || (size == e.size && mtime != e.mtime_ns),
     };
     if need_rebuild {
+        if let Ok(mut map) = verified.lock() {
+            map.remove(&src.session_id);
+        }
         return rebuild_one(index_dir, manifest, src, &seg_path, &path_str, size, mtime, &updated_at, stats);
     }
     let e = existing.expect("need_rebuild handled None");
-    if size == e.size && mtime == e.mtime_ns && seg_path.is_file() && segment_consistent(&seg_path, e.docs) {
-        return Ok(()); // unchanged and the segment still decodes to the committed doc count
+    if size == e.size && mtime == e.mtime_ns && seg_path.is_file() {
+        let current_stamp = segment_stamp(&meta, &seg_path, e.docs);
+        let cached_stamp = verified.lock().ok().and_then(|map| map.get(&src.session_id).copied());
+        if current_stamp.is_some() && cached_stamp == current_stamp {
+            return Ok(()); // unchanged and already fully verified for this exact file fingerprint
+        }
+        if segment_consistent(&seg_path, e.docs) {
+            if let (Some(stamp), Ok(mut map)) = (current_stamp, verified.lock()) {
+                if map.len() > 4096 {
+                    map.clear();
+                }
+                map.insert(src.session_id.clone(), stamp);
+            }
+            return Ok(()); // unchanged and the segment still decodes to the committed doc count
+        }
+    }
+    if let Ok(mut map) = verified.lock() {
+        map.remove(&src.session_id);
     }
     if !seg_path.is_file() {
         // Segment file lost: rebuild it from the event log.
@@ -564,7 +681,8 @@ fn sync_one(index_dir: &Path, manifest: &mut Manifest, src: &SessionSource, stat
     let new_cursor = e.cursor + last_nl as u64 + 1;
     let complete = &new_bytes[..=last_nl];
     let events = parse_events(&String::from_utf8_lossy(complete));
-    let extracted = extract_docs_detailed(&events);
+    let mut pending_calls = e.pending_calls.clone();
+    let extracted = extract_batch(&events, &mut pending_calls);
     // An explicit title change replaces the session's title doc; rebuild so
     // there is exactly one Title doc (the latest explicit title).
     if extracted.title_explicit {
@@ -604,6 +722,7 @@ fn sync_one(index_dir: &Path, manifest: &mut Manifest, src: &SessionSource, stat
         size: recorded_size,
         mtime_ns: mtime,
         cursor: new_cursor,
+        pending_calls,
         docs: e.docs + docs.len(),
         title: new_title.or_else(|| e.title.clone()),
         updated_at: Some(updated_at),
@@ -642,7 +761,8 @@ fn rebuild_one(
     let bytes = std::fs::read(&src.events_path)?;
     let (complete, cursor) = complete_lines_prefix(&bytes);
     let events = parse_events(&String::from_utf8_lossy(complete));
-    let extracted = extract_docs_detailed(&events);
+    let mut pending_calls = Default::default();
+    let extracted = extract_batch(&events, &mut pending_calls);
     let Extracted { docs, title, title_explicit: _, max_seq } = extracted;
 
     // Rebuild chunks from scratch.
@@ -665,6 +785,7 @@ fn rebuild_one(
         size: size.max(cursor),
         mtime_ns: mtime,
         cursor,
+        pending_calls,
         docs: docs.len(),
         title,
         updated_at: Some(updated_at.to_string()),
@@ -759,6 +880,17 @@ mod tests {
         assert_eq!(committed_end(&seg_big, 1), None, "a 2-doc chunk cannot satisfy a 1-doc commit");
         assert_eq!(committed_end(&seg_big, 2), Some(seg_big.ends[0]));
         assert_eq!(committed_end(&read_segment_from(&[]), 0), Some(0));
+    }
+
+    #[test]
+    fn build_chunk_deduplicates_and_sorts_posting_doc_ids() {
+        let docs = vec![
+            (Doc { seq: 1, field: Field::User, kind: "user".into(), text: "cache cache cache cache layer".into() }, false),
+            (Doc { seq: 2, field: Field::User, kind: "user".into(), text: "cache cache layer".into() }, false),
+        ];
+        let chunk = build_chunk(10, 100, &docs);
+        assert!(chunk.postings.values().all(|ids| ids.windows(2).all(|pair| pair[0] < pair[1])), "postings must be strictly increasing");
+        assert_eq!(postings_docs(&[chunk], "w:cache").len(), 2);
     }
 
     fn read_segment_from(bytes: &[u8]) -> SegmentRead {
@@ -1025,5 +1157,34 @@ mod tests {
                 let _ = std::fs::remove_dir_all(&root);
             }
         }
+    }
+    #[test]
+    fn single_char_candidates_cover_single_char_lexeme_and_containing_bigrams() {
+        let docs = vec![
+            (Doc { seq: 1, field: Field::User, kind: "user".into(), text: "alpha beta gamma".into() }, false),
+            (Doc { seq: 2, field: Field::User, kind: "user".into(), text: "xyz".into() }, false),
+            (Doc { seq: 3, field: Field::User, kind: "user".into(), text: "a".into() }, false),
+            (Doc { seq: 4, field: Field::User, kind: "user".into(), text: "xay".into() }, false),
+            (Doc { seq: 5, field: Field::User, kind: "user".into(), text: "zzz".into() }, false),
+        ];
+        let chunk = build_chunk(0, 100, &docs);
+        assert!(chunk.postings.contains_key("w:a"), "single-char lexeme emits the whole-word key");
+        assert!(!chunk.postings.keys().any(|k| k == "b:a"), "no bigram exists for a 1-char lexeme");
+        // doc ids 0 (alpha), 2 (single-char 'a' via w:a), 3 (xay); docs 1 and 4 have no 'a'.
+        let plan = [TokenPlan::for_token("a")];
+        assert_eq!(candidate_docs(std::slice::from_ref(&chunk), &plan), vec![0, 2, 3]);
+        // AND across a single-char plan and a word plan narrows to the doc with both.
+        let plans = [TokenPlan::for_token("a"), TokenPlan::for_token("beta")];
+        assert_eq!(candidate_docs(std::slice::from_ref(&chunk), &plans), vec![0]);
+
+        // CJK: chars inside a longer lexeme (bigrams) and a 1-char lexeme (w:).
+        let zh_docs = vec![
+            (Doc { seq: 1, field: Field::User, kind: "user".into(), text: "全文搜索".into() }, false),
+            (Doc { seq: 2, field: Field::User, kind: "user".into(), text: "搜".into() }, false),
+            (Doc { seq: 3, field: Field::User, kind: "user".into(), text: "文字".into() }, false),
+        ];
+        let zh_chunk = build_chunk(0, 100, &zh_docs);
+        assert_eq!(candidate_docs(std::slice::from_ref(&zh_chunk), &[TokenPlan::for_token("搜")]), vec![0, 1]);
+        assert_eq!(candidate_docs(std::slice::from_ref(&zh_chunk), &[TokenPlan::for_token("文")]), vec![0, 2]);
     }
 }

@@ -1,4 +1,3 @@
-use crate::lock::{acquire_workspace_lock, default_lock_timeout};
 use crate::tool::*;
 use async_trait::async_trait;
 use serde_json::json;
@@ -31,6 +30,21 @@ impl Tool for EditTool {
     }
 
     async fn execute(&self, call: &ToolCall, ctx: &ToolCtx) -> ToolResult {
+        let call = call.clone();
+        let ctx = ctx.clone();
+        let call_id = call.id.clone();
+        match tokio::task::spawn_blocking(move || EditTool.run_blocking(&call, &ctx)).await {
+            Ok(result) => result,
+            Err(error) => ToolResult::error(&call_id, format!("edit task failed: {error}")),
+        }
+    }
+}
+
+impl EditTool {
+    /// Synchronous critical section (workspace file lock, read, ledger check,
+    /// write and ledger update) run on a blocking thread so lock waits and
+    /// file IO never stall a Tokio worker.
+    fn run_blocking(&self, call: &ToolCall, ctx: &ToolCtx) -> ToolResult {
         let Some(path_str) = arg_str(&call.arguments, "path") else {
             return missing_arg_error(&call.id, "edit", "path");
         };
@@ -50,52 +64,24 @@ impl Tool for EditTool {
         }
         // Cross-process workspace lock: held from before reading the file until
         // after the write and ledger update.
-        let owner = format!("{}:{}", std::process::id(), call.id);
-        let _lock = match acquire_workspace_lock(&ctx.cwd, &path, &owner, "edit", default_lock_timeout()) {
-            Ok(guard) => guard,
+        let _lock = match ctx.lock_for_change(std::slice::from_ref(&path), "edit", &call.id) {
+            Ok(lock) => lock,
             Err(e) => return ToolResult::error(&call.id, e),
         };
 
-        let content = match std::fs::read_to_string(&path) {
-            Ok(c) => c,
+        let doc = match crate::text_file::TextFile::read(&path, ctx.named_encoding(&path)) {
+            Ok(doc) => doc,
             Err(e) => return ToolResult::error(&call.id, format!("read failed: {path_str}: {e}")),
         };
-        // Fingerprints always hash the real on-disk bytes (the ledger records
-        // raw file bytes from `read`), independent of newline normalization.
-        let current_fp = FileFingerprint::from_bytes(&path, content.as_bytes());
-        // Newline-style handling: `read` displays LF text, so match against an
-        // LF-normalized view of the file and splice the replacement back into
-        // the original bytes using the matched region's / file's own EOL style.
-        let (norm, norm_map) = normalize_for_match(&content);
-        let old_norm = normalize_newlines(&old_string);
-        let new_norm = normalize_newlines(&new_string);
-        let file_eol = detect_eol(&content);
-        let matches = norm.matches(&old_norm).count();
-        if matches == 0 {
-            let hint = closest_line_hint(&norm, &old_norm).map(|h| format!(" Closest line: {h}.")).unwrap_or_default();
-            return ToolResult::error(
-                &call.id,
-                format!("old_string not found in {path_str} ({} lines).{hint} Read the file again and copy the exact text.", norm.lines().count()),
-            );
-        }
-        if matches > 1 && !replace_all {
-            return ToolResult::error(&call.id, format!("old_string matched {matches} times in {path_str}; provide more context or set replace_all=true"));
-        }
-
-        // Match positions are byte offsets into the LF-normalized view; line
-        // numbers are identical to the raw file (CRLF->LF keeps every '\n').
-        let positions: Vec<usize> = if replace_all { norm.match_indices(&old_norm).map(|(i, _)| i).collect() } else { vec![norm.find(&old_norm).unwrap_or(0)] };
-        // read-before-edit v2: fingerprint + full/partial range + writer claim.
-        // Every occurrence modified by `replace_all` must lie inside a read
-        // range — checking only the first match lets an edit reach unread lines.
-        let span_lines = old_norm.lines().count().max(1);
-        let line_ranges: Vec<(usize, usize)> = positions
-            .iter()
-            .map(|&pos| {
-                let start_line = norm[..pos].bytes().filter(|b| *b == b'\n').count() + 1;
-                (start_line, start_line + span_lines - 1)
-            })
-            .collect();
+        let current_fp = FileFingerprint::from_bytes(&path, &doc.bytes);
+        let EditPlan { updated: new_content, line_ranges } = match plan_edit(&doc.text, &path_str, &old_string, &new_string, replace_all) {
+            Ok(plan) => plan,
+            Err(e) => return ToolResult::error(&call.id, e),
+        };
+        let encoded = match doc.with_text(&new_content) {
+            Ok(bytes) => bytes,
+            Err(e) => return ToolResult::error(&call.id, format!("edit: {path_str}: {e}")),
+        };
         {
             let mut ledger = match ctx.ledger.lock() {
                 Ok(l) => l,
@@ -112,33 +98,87 @@ impl Tool for EditTool {
 
         // Pre-image is the exact original bytes on disk (including CRLF), so
         // `revert` restores the file byte-for-byte.
-        let pre_image = crate::artifact::ArtifactStore::new(&ctx.artifact_dir).save_for_path(&content, &path).ok();
-        let new_content = splice_replacements(&content, &norm_map, &positions, old_norm.len(), &new_norm, file_eol);
-        if let Err(e) = std::fs::write(&path, &new_content) {
+        let handle = match ctx.save_pre_image(&doc.bytes, &path) {
+            Ok(h) => h,
+            Err(e) => {
+                if let Ok(mut ledger) = ctx.ledger.lock() {
+                    ledger.release(&path, &call.id);
+                }
+                return ToolResult::error(&call.id, format!("edit: save pre-image: {e}"));
+            }
+        };
+        if let Err(e) = std::fs::write(&path, &encoded) {
             if let Ok(mut ledger) = ctx.ledger.lock() {
                 ledger.release(&path, &call.id);
             }
             return ToolResult::error(&call.id, format!("write failed: {path_str}: {e}"));
         }
-        let new_fp = FileFingerprint::from_bytes(&path, new_content.as_bytes());
+        let new_fp = FileFingerprint::from_bytes(&path, &encoded);
         if let Ok(mut ledger) = ctx.ledger.lock() {
             ledger.release(&path, &call.id);
             ledger.record_written(&path, new_fp);
         }
-        let diff = make_diff(&content, &new_content);
+        let diff = make_diff(&doc.text, &new_content);
         let mut result = ToolResult::ok(&call.id, diff);
         result.truncated = result.preview.chars().count() > MAX_DIFF_CHARS;
         if result.truncated {
             let cut: String = result.preview.chars().take(MAX_DIFF_CHARS).collect();
             result.preview = format!("{cut}\n...[diff truncated]");
         }
-        if let Some(h) = pre_image {
-            result.preview.push_str(&format!("\n[pre-image: {h}; use revert(path=\"{path_str}\", handle=\"{h}\") to undo]"));
-            result.pre_images.push(PreImage { path: path_str.clone(), handle: Some(h.clone()), existed: true });
-            result.artifact = Some(h);
-        }
+        result.preview.push_str(&format!("\n[pre-image: {handle}; use revert(path=\"{path_str}\", handle=\"{handle}\") to undo]"));
+        result.pre_images.push(PreImage { path: path_str, handle: Some(handle.clone()), existed: true });
+        result.artifact = Some(handle);
         result
     }
+}
+
+struct EditPlan {
+    updated: String,
+    line_ranges: Vec<(usize, usize)>,
+}
+
+/// Use identical matching, multiplicity and EOL handling for approval and execution.
+pub fn preview_edit(content: &str, path_str: &str, old_string: &str, new_string: &str, replace_all: bool) -> Option<String> {
+    let plan = plan_edit(content, path_str, old_string, new_string, replace_all).ok()?;
+    Some(make_diff(content, &plan.updated))
+}
+
+fn plan_edit(content: &str, path_str: &str, old_string: &str, new_string: &str, replace_all: bool) -> Result<EditPlan, String> {
+    if old_string.is_empty() {
+        return Err("old_string must not be empty".into());
+    }
+    // Newline-style handling: `read` displays LF text, so match against an
+    // LF-normalized view of the file and splice the replacement back into
+    // the original bytes using the matched region's / file's own EOL style.
+    let (norm, norm_map) = normalize_for_match(content);
+    let old_norm = normalize_newlines(old_string);
+    let new_norm = normalize_newlines(new_string);
+    let file_eol = detect_eol(content);
+    let matches = norm.matches(&old_norm).count();
+    if matches == 0 {
+        let hint = closest_line_hint(&norm, &old_norm).map(|h| format!(" Closest line: {h}.")).unwrap_or_default();
+        return Err(format!("old_string not found in {path_str} ({} lines).{hint} Read the file again and copy the exact text.", norm.lines().count()));
+    }
+    if matches > 1 && !replace_all {
+        return Err(format!("old_string matched {matches} times in {path_str}; provide more context or set replace_all=true"));
+    }
+
+    // Match positions are byte offsets into the LF-normalized view; line
+    // numbers are identical to the raw file (CRLF->LF keeps every '\n').
+    let positions: Vec<usize> = if replace_all { norm.match_indices(&old_norm).map(|(i, _)| i).collect() } else { vec![norm.find(&old_norm).unwrap_or(0)] };
+    // read-before-edit v2: fingerprint + full/partial range + writer claim.
+    // Every occurrence modified by `replace_all` must lie inside a read
+    // range — checking only the first match lets an edit reach unread lines.
+    let span_lines = old_norm.lines().count().max(1);
+    let line_ranges: Vec<(usize, usize)> = positions
+        .iter()
+        .map(|&pos| {
+            let start_line = norm[..pos].bytes().filter(|b| *b == b'\n').count() + 1;
+            (start_line, start_line + span_lines - 1)
+        })
+        .collect();
+    let updated = splice_replacements(content, &norm_map, &positions, old_norm.len(), &new_norm, file_eol);
+    Ok(EditPlan { updated, line_ranges })
 }
 
 /// Line-ending style of a text file.

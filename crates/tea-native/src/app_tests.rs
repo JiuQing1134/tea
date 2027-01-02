@@ -59,6 +59,38 @@ fn ai_changes_track_pending_file_changes_across_accept_revert_and_readd() {
     let _ = std::fs::remove_dir_all(&cfg);
 }
 
+/// Accepting or reverting is about all pending edits of a file, so the diff has to start
+/// from what the file was before the first of them.
+#[test]
+fn ai_changes_of_a_file_add_up() {
+    let changed = |seq: u64, tool: &str, before: Value, after: Value| {
+        ev(seq, "file/changed", json!({"call_id": "c", "tool": tool, "path": "a.rs", "handle": before, "existed": !before.is_null(), "after": after}))
+    };
+    let edits = [changed(1, "edit", json!("h1"), json!("h2")), changed(2, "write", json!("h2"), json!("h3"))];
+    let list = fold_ai_changes(&edits, &[]);
+    assert_eq!(list.len(), 1);
+    assert_eq!((list[0].handle.as_deref(), list[0].existed, list[0].tool.as_str(), list[0].seq), (Some("h1"), true, "write", 2));
+
+    // A file that the AI created stays a new one.
+    let created = [changed(1, "write", json!(null), json!("h1")), changed(2, "edit", json!("h1"), json!("h2"))];
+    let list = fold_ai_changes(&created, &[]);
+    assert_eq!((list[0].handle.as_deref(), list[0].existed), (None, false));
+
+    // After a decision the count starts again.
+    let accepted = [ev(3, "change/accepted", json!({"path": "a.rs"})), changed(4, "edit", json!("h3"), json!("h4"))];
+    assert_eq!(fold_ai_changes(&edits, &accepted)[0].handle.as_deref(), Some("h3"));
+
+    // Only the newest part of a long session is loaded. Then the event says where it began.
+    let mut late = changed(9, "edit", json!("h8"), json!("h9"));
+    late["data"]["original"] = json!({"handle": null, "existed": false});
+    let list = fold_ai_changes(&[late], &[]);
+    assert_eq!((list[0].handle.as_deref(), list[0].existed), (None, false));
+
+    // The AI took its own change back.
+    assert!(fold_ai_changes(&edits, &[changed(3, "revert", json!("h3"), json!("h1"))]).is_empty());
+    assert!(fold_ai_changes(&created, &[changed(3, "apply_patch", json!("h2"), json!(null))]).is_empty());
+}
+
 #[test]
 fn file_hits_ranked_by_name_then_score() {
     let mut hits = vec![

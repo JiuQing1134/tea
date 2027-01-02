@@ -20,6 +20,7 @@ pub mod mcp;
 pub mod menu;
 pub mod overlays;
 pub mod palette;
+pub mod revert_confirm;
 pub mod settings;
 pub mod sidebar;
 pub mod sidechat;
@@ -1667,7 +1668,7 @@ fn handle_shortcuts(app: &mut NativeApp, ctx: &egui::Context) {
 ///
 /// 1. fail-closed pending prompts (approval / question / consent): Esc is swallowed and
 ///    changes nothing — they require an explicit decision;
-/// 2. delete-chat confirmation and unsaved-changes confirmation: Esc dismisses only the
+/// 2. delete-chat, unsaved-changes and undo confirmation: Esc dismisses only the
 ///    confirmation (never a running turn underneath);
 /// 3. the command palette;
 /// 4. in-progress drags: chat dock drag and activity-rail drag (cancelled; the later
@@ -1694,7 +1695,7 @@ fn dispatch_escape(app: &mut NativeApp, ctx: &egui::Context) {
         app.cancel_delete_session();
         return;
     }
-    if app.close_confirm.take().is_some() {
+    if app.close_confirm.take().is_some() || app.revert_confirm.take().is_some() {
         return;
     }
     // 3. Command palette: it floats above the non-blocking UI.
@@ -1718,7 +1719,15 @@ fn dispatch_escape(app: &mut NativeApp, ctx: &egui::Context) {
     if app.menu_open.take().is_some() {
         return;
     }
-    if app.model_popup || app.ws_popup || app.ctx_popup || app.subagent_popup || app.policy_popup || app.session_menu.is_some() || app.rail_menu.is_some() {
+    if app.model_popup
+        || app.ws_popup
+        || app.ctx_popup
+        || app.subagent_popup
+        || app.policy_popup
+        || app.session_menu.is_some()
+        || app.rail_menu.is_some()
+        || app.catalog_menu.is_some()
+    {
         app.model_popup = false;
         app.ws_popup = false;
         app.ctx_popup = false;
@@ -1726,6 +1735,7 @@ fn dispatch_escape(app: &mut NativeApp, ctx: &egui::Context) {
         app.policy_popup = false;
         app.session_menu = None;
         app.rail_menu = None;
+        app.catalog_menu = None;
         return;
     }
     // 6. Non-blocking floating editors / dialogs.
@@ -1777,7 +1787,7 @@ fn dispatch_escape(app: &mut NativeApp, ctx: &egui::Context) {
         app.drain_queued();
         return;
     }
-    if app.state.is_busy() && !app.connecting {
+    if (app.state.is_busy() || app.is_compacting()) && !app.connecting {
         app.cancel_turn();
         return;
     }

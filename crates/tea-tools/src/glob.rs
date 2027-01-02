@@ -6,6 +6,8 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use tea_protocol::{ToolCall, ToolResult, ToolSpec};
 
 pub const WALK_SKIP_DIRS: &[&str] = &[".git", "target", "node_modules", ".tea", ".venv", "__pycache__"];
@@ -16,7 +18,12 @@ pub struct GlobTool;
 impl GlobTool {
     /// Implementation of the tool with an injectable walk cap (the public
     /// `execute` uses [`MAX_WALK_FILES`]; tests use a small cap).
+    #[cfg(test)]
     async fn run(&self, call: &ToolCall, ctx: &ToolCtx, max_walk_files: usize) -> ToolResult {
+        self.run_blocking(call, ctx, max_walk_files)
+    }
+
+    fn run_blocking(&self, call: &ToolCall, ctx: &ToolCtx, max_walk_files: usize) -> ToolResult {
         let Some(pattern) = arg_str(&call.arguments, "pattern") else {
             return missing_arg_error(&call.id, "glob", "pattern");
         };
@@ -33,15 +40,18 @@ impl GlobTool {
             return ToolResult::error(&call.id, format!("path escapes workspace: {base}"));
         }
         let display_root = display_root(&cwd_canon, &base_canon);
-        let (files, walk_truncated) = walk_files(&base_canon, max_walk_files);
         // Compile the pattern once for the whole walk (no per-path parsing).
-        let compiled = CompiledGlob::compile(&pattern);
+        let compiled = Arc::new(CompiledGlob::compile(&pattern));
+        let filter_compiled = Arc::clone(&compiled);
+        let rel_root = display_root.to_path_buf();
+        let (files, walk_truncated) = walk_filtered(&base_canon, max_walk_files, 500_000, move |full: &Path| {
+            let rel = relative_display(&rel_root, full);
+            filter_compiled.matches(&rel)
+        });
         let mut matches: Vec<String> = Vec::new();
         for f in files {
             let rel = relative_display(display_root, &f);
-            if compiled.matches(&rel) {
-                matches.push(rel);
-            }
+            matches.push(rel);
         }
         matches.sort();
         matches.dedup();
@@ -82,52 +92,107 @@ impl Tool for GlobTool {
     }
 
     async fn execute(&self, call: &ToolCall, ctx: &ToolCtx) -> ToolResult {
-        self.run(call, ctx, MAX_WALK_FILES).await
+        let call = call.clone();
+        let ctx = ctx.clone();
+        let call_id = call.id.clone();
+        match tokio::task::spawn_blocking(move || GlobTool.run_blocking(&call, &ctx, MAX_WALK_FILES)).await {
+            Ok(result) => result,
+            Err(error) => ToolResult::error(&call_id, format!("glob task failed: {error}")),
+        }
     }
 }
 
-/// Deterministically walk files under `root`, skipping vendored/VCS dirs.
+pub(crate) fn walk_builder(root: &Path) -> ignore::WalkBuilder {
+    let mut builder = ignore::WalkBuilder::new(root);
+    builder.hidden(false).git_ignore(true).git_global(false).git_exclude(true).parents(true).ignore(true).require_git(false).follow_links(false).filter_entry(
+        |entry| {
+            if entry.depth() == 0 {
+                return true;
+            }
+            let is_dir = entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false);
+            if is_dir {
+                if let Some(name) = entry.file_name().to_str() {
+                    return !WALK_SKIP_DIRS.contains(&name);
+                }
+            }
+            true
+        },
+    );
+    builder
+}
+
+struct WalkShared {
+    out: Mutex<Vec<PathBuf>>,
+    visited: AtomicUsize,
+    limited: std::sync::atomic::AtomicBool,
+}
+
+/// Parallel `ignore` walker for predicate-filtered matches. It respects
+/// `.gitignore` (even without `.git`), skips VCS/vendor dirs, never follows
+/// symlinks, and applies `predicate` during traversal so nonmatching files do
+/// not consume `match_cap`. Matching paths are collected up to `visited_cap`,
+/// sorted, then truncated to `match_cap` so the returned subset is deterministic
+/// regardless of worker scheduling.
+fn walk_filtered<F>(root: &Path, match_cap: usize, visited_cap: usize, predicate: F) -> (Vec<PathBuf>, bool)
+where
+    F: Fn(&Path) -> bool + Send + Sync + 'static,
+{
+    let shared = Arc::new(WalkShared { out: Mutex::new(Vec::new()), visited: AtomicUsize::new(0), limited: std::sync::atomic::AtomicBool::new(false) });
+    let predicate = Arc::new(predicate);
+    let builder = walk_builder(root);
+    builder.build_parallel().run(|| {
+        let shared = shared.clone();
+        let predicate = predicate.clone();
+        Box::new(move |result| {
+            let Ok(entry) = result else { return ignore::WalkState::Continue };
+            let is_file = entry.file_type().map(|ft| ft.is_file()).unwrap_or(false);
+            if !is_file {
+                return ignore::WalkState::Continue;
+            }
+            let visited = shared.visited.fetch_add(1, Ordering::Relaxed) + 1;
+            if visited > visited_cap {
+                shared.limited.store(true, Ordering::Relaxed);
+                return ignore::WalkState::Quit;
+            }
+            if !predicate(entry.path()) {
+                return ignore::WalkState::Continue;
+            }
+            if let Ok(mut out) = shared.out.lock() {
+                out.push(entry.path().to_path_buf());
+            }
+            ignore::WalkState::Continue
+        })
+    });
+    let mut files = shared.out.lock().map(|mut guard| std::mem::take(&mut *guard)).unwrap_or_default();
+    let visited_limited = shared.limited.load(Ordering::Relaxed);
+    files.sort();
+    let match_limited = files.len() > match_cap;
+    files.truncate(match_cap);
+    let limited = visited_limited || match_limited;
+    (files, limited)
+}
+
+/// Deterministically walk files under `root`, skipping vendored/VCS/gitignored
+/// dirs. Stops after visiting `max_files + 1` files so large trees are bounded.
 ///
 /// Returns `(files, truncated)`: `files` holds at most `max_files` paths in
 /// sorted order, and `truncated` is `true` only when the tree contains at
 /// least one more file beyond the cap (i.e. the listing is incomplete).
 pub fn walk_files(root: &Path, max_files: usize) -> (Vec<PathBuf>, bool) {
+    let mut builder = walk_builder(root);
+    builder.sort_by_file_name(|a, b| a.cmp(b));
     let mut out = Vec::new();
-    let mut stack = vec![root.to_path_buf()];
     let mut truncated = false;
-    while let Some(dir) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&dir) else {
+    for entry in builder.build() {
+        let Ok(entry) = entry else { continue };
+        if !entry.file_type().map(|ft| ft.is_file()).unwrap_or(false) {
             continue;
-        };
-        let mut entries: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).collect();
-        entries.sort();
-        for p in entries {
-            let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            // Never follow symlinks (or Windows junctions): a workspace can
-            // contain `docs -> /home/user/.ssh` or `loop -> .`, which would
-            // otherwise leak files outside the workspace or loop forever.
-            // `symlink_metadata` does not follow the final component.
-            let Ok(meta) = std::fs::symlink_metadata(&p) else { continue };
-            let ft = meta.file_type();
-            if ft.is_symlink() {
-                continue;
-            }
-            if ft.is_dir() {
-                if WALK_SKIP_DIRS.contains(&name) {
-                    continue;
-                }
-                stack.push(p);
-            } else if ft.is_file() {
-                if out.len() >= max_files {
-                    truncated = true;
-                    break;
-                }
-                out.push(p);
-            }
         }
-        if truncated {
+        if out.len() >= max_files {
+            truncated = true;
             break;
         }
+        out.push(entry.into_path());
     }
     out.sort();
     (out, truncated)
@@ -559,6 +624,30 @@ mod tests {
         let (none, truncated) = walk_files(&dir, 0);
         assert!(none.is_empty());
         assert!(truncated);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn nonmatching_files_do_not_consume_walk_cap_and_gitignore_is_respected() {
+        let dir = std::env::temp_dir().join(format!("tea_glob_gitignore_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("docs")).unwrap();
+        std::fs::create_dir_all(dir.join("ignored_dir")).unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        // No `.git` directory: `.gitignore` must still apply.
+        std::fs::write(dir.join(".gitignore"), "ignored_dir/\n").unwrap();
+        for i in 0..40 {
+            std::fs::write(dir.join("docs").join(format!("f{i:03}.txt")), "not rust").unwrap();
+        }
+        std::fs::write(dir.join("ignored_dir/secret.rs"), "fn secret() {}").unwrap();
+        std::fs::write(dir.join("src/needle.rs"), "fn needle() {}").unwrap();
+        let ctx = ToolCtx::new(&dir, dir.join("artifacts"));
+        let call = ToolCall { id: "cap".into(), name: "glob".into(), arguments: json!({"pattern": "**/*.rs", "max_results": 50}) };
+        let r = GlobTool.run(&call, &ctx, 5).await;
+        assert_eq!(r.status, tea_protocol::ToolStatus::Ok, "{}", r.preview);
+        assert!(r.preview.contains("src/needle.rs"), "target must be found beyond 40 nonmatching files: {}", r.preview);
+        assert!(!r.preview.contains("secret.rs"), "gitignored directory must not be scanned: {}", r.preview);
+        assert!(!r.truncated, "nonmatching .txt files must not trigger walk truncation: {}", r.preview);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

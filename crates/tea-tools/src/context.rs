@@ -98,6 +98,7 @@ impl ContextView {
     /// Build a view from the model-visible messages (`messages[1..]`, system prompt
     /// excluded). `token_fn` returns an approximate token count for one message.
     pub fn build(visible: &[Message], context_window: Option<u64>, token_fn: &dyn Fn(&Message) -> u64, note: Option<String>) -> Self {
+        let request = tea_context::compact::current_request_index(visible);
         let protected_from = visible.iter().rposition(|m| m.role == Role::Assistant).map(|i| i + 1).unwrap_or(visible.len() + 1);
         let mut entries = Vec::with_capacity(visible.len());
         let mut total_tokens: u64 = 0;
@@ -128,6 +129,7 @@ impl ContextView {
                         text_chars += text.chars().count();
                         has_reasoning = true;
                     }
+                    Block::RedactedReasoning { .. } => has_reasoning = true,
                     Block::ToolCall { id, name, arguments } => {
                         has_calls = true;
                         call_ids.push(id.clone());
@@ -178,7 +180,7 @@ impl ContextView {
                 chars: text_chars,
                 preview: truncate_chars(&one_line(&raw_preview), PREVIEW_CHARS),
                 call_ids,
-                protected: index >= protected_from,
+                protected: index >= protected_from || Some(i) == request,
             });
         }
         Self { entries, total_tokens, context_window, protected_from, note }
@@ -207,6 +209,9 @@ pub fn validate_context_edit(view: &ContextView, from: usize, to: usize, replace
         return Err(format!(
             "messages #{pf}–#{len} are protected (the current turn: the latest assistant message and anything after it) and cannot be edited; the last editable message is #{last_editable}"
         ));
+    }
+    if let Some(request) = view.entries[from - 1..to].iter().find(|entry| entry.protected) {
+        return Err(format!("message #{} contains the current user request and is protected from removal and replacement", request.index));
     }
     if let Some(summary) = replacement {
         let trimmed = summary.trim();
@@ -309,7 +314,16 @@ pub fn render_context_view(view: &ContextView) -> String {
     if pf <= len {
         let editable = pf.saturating_sub(1);
         if editable >= 1 {
-            lines.push(format!("Editable: #1–#{editable}. Protected (current turn): #{pf}–#{len}."));
+            let mut start = 1;
+            let mut ranges = Vec::new();
+            for end in view.entries.iter().take(editable).filter(|e| e.protected).map(|e| e.index).chain([pf]) {
+                if end > start {
+                    ranges.push(format!("#{start}–#{}", end - 1));
+                }
+                start = end + 1;
+            }
+            let allowed = if ranges.is_empty() { "none".to_string() } else { ranges.join(", ") };
+            lines.push(format!("Editable: {allowed}. Protected (current turn): #{pf}–#{len}. The active request is also protected."));
         } else {
             lines.push(format!("Editable: none yet (the whole current turn, #{pf}–#{len}, is protected)."));
         }
@@ -333,7 +347,7 @@ impl Tool for ContextTool {
                 action=view lists the messages sent to you with 1-based numbers, rough token counts and short previews. \
                 action=drop removes messages #from..#to (inclusive) from what is sent on your next call; \
                 action=replace removes them and inserts your short `summary` instead (keep the gist of old turns while freeing tokens). \
-                Rules: the latest assistant message and anything after it (the current turn) are protected; a tool-call message and its tool-result message must be edited in the same range; after a drop at least one user instruction must remain (otherwise use replace). \
+                Rules: the current user request, the latest assistant message and anything after it (the current turn) are protected; a tool-call message and its tool-result message must be edited in the same range; after a drop at least one user instruction must remain (otherwise use replace). \
                 Edits only affect this session's context (no files change), take effect on your next model call and are recorded in the session log. \
                 Use it when old tool output or stale discussion is bloating the context or distracting you."
                 .to_string(),
@@ -453,7 +467,7 @@ mod tests {
         assert_eq!(v.entries[2].kind, "tool_result");
         assert_eq!(v.entries[2].call_ids, vec!["c1".to_string()]);
         assert_eq!(v.protected_from, 6, "latest assistant message is protected from #6 on");
-        assert!(!v.entries[4].protected);
+        assert!(v.entries[4].protected);
         assert!(v.entries[5].protected);
         let text = render_context_view(&v);
         assert!(text.contains("#1 "), "{text}");
@@ -476,9 +490,19 @@ mod tests {
         assert!(validate_context_edit(&v, 3, 2, None).is_err());
         assert!(validate_context_edit(&v, 1, 5, None).is_err(), "dropping #1–#5 would remove the last user instruction");
         assert!(validate_context_edit(&v, 1, 5, Some("   ")).is_err(), "empty summary");
-        assert!(validate_context_edit(&v, 1, 5, Some("Task: fix lib.rs; read lib.rs; found the bug.")).is_ok());
+        assert!(validate_context_edit(&v, 1, 5, Some("Task: fix lib.rs; read lib.rs; found the bug.")).is_err());
         let long = "x".repeat(MAX_CONTEXT_EDIT_SUMMARY_CHARS + 1);
         assert!(validate_context_edit(&v, 1, 5, Some(&long)).is_err());
+    }
+
+    #[test]
+    fn active_request_cannot_be_replaced_even_after_injected_notes() {
+        let view =
+            view_of(vec![Message::user("earlier"), Message::user("current"), Message::user("[verify gate] run tests"), Message::assistant(vec![])], None);
+        for summary in [None, Some("replacement")] {
+            assert!(validate_context_edit(&view, 1, 1, summary).is_ok());
+            assert!(validate_context_edit(&view, 2, 2, summary).is_err());
+        }
     }
 
     #[test]
@@ -497,6 +521,6 @@ mod tests {
             None,
         );
         assert!(validate_context_edit(&v2, 1, 2, None).is_err());
-        assert!(validate_context_edit(&v2, 1, 2, Some("short summary")).is_ok());
+        assert!(validate_context_edit(&v2, 1, 2, Some("short summary")).is_err());
     }
 }

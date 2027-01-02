@@ -57,6 +57,7 @@ fn arm_row(arm: &str, task: &str, run: u32, success: bool) -> AbArmResult {
         success,
         check_error: if success { None } else { Some("fail".into()) },
         steps: 1,
+        aux_model_calls: 0,
         tool_calls: 0,
         input_tokens: 0,
         output_tokens: 0,

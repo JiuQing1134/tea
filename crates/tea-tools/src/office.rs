@@ -1,5 +1,3 @@
-use crate::artifact::ArtifactStore;
-use crate::lock::{acquire_workspace_lock, default_lock_timeout};
 use crate::tool::*;
 use async_trait::async_trait;
 use serde_json::json;
@@ -146,6 +144,21 @@ impl Tool for OfficeCreateTool {
     }
 
     async fn execute(&self, call: &ToolCall, ctx: &ToolCtx) -> ToolResult {
+        let call = call.clone();
+        let ctx = ctx.clone();
+        let call_id = call.id.clone();
+        match tokio::task::spawn_blocking(move || OfficeCreateTool.run_blocking(&call, &ctx)).await {
+            Ok(result) => result,
+            Err(error) => ToolResult::error(&call_id, format!("office_create task failed: {error}")),
+        }
+    }
+}
+
+impl OfficeCreateTool {
+    /// Synchronous critical section (workspace file lock, read, ledger check,
+    /// write and ledger update) run on a blocking thread so lock waits and
+    /// file IO never stall a Tokio worker.
+    fn run_blocking(&self, call: &ToolCall, ctx: &ToolCtx) -> ToolResult {
         let Some(path_str) = arg_str(&call.arguments, "path") else {
             return missing_arg_error(&call.id, "office_create", "path");
         };
@@ -162,15 +175,20 @@ impl Tool for OfficeCreateTool {
         };
         // Cross-process workspace lock: held from before reading the existing
         // file until after the write and ledger update.
-        let owner = format!("{}:{}", std::process::id(), call.id);
-        let _lock = match acquire_workspace_lock(&ctx.cwd, &path, &owner, "office_create", default_lock_timeout()) {
-            Ok(guard) => guard,
+        let _lock = match ctx.lock_for_change(std::slice::from_ref(&path), "office_create", &call.id) {
+            Ok(lock) => lock,
             Err(e) => return ToolResult::error(&call.id, e),
         };
-        let existing = std::fs::read(&path).ok();
-        let current_fp = FileFingerprint::read(&path);
-        let pre_image: Option<String> =
-            existing.as_ref().and_then(|b| std::str::from_utf8(b).ok()).and_then(|s| ArtifactStore::new(&ctx.artifact_dir).save_for_path(s, &path).ok());
+        let existing = match std::fs::read(&path) {
+            Ok(bytes) => Some(bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return ToolResult::error(&call.id, format!("cannot read {path_str}: {e}")),
+        };
+        let current_fp = FileFingerprint::from_bytes(&path, existing.as_deref().unwrap_or_default());
+        let pre_image = match existing.as_deref().map(|b| ctx.save_pre_image(b, &path)).transpose() {
+            Ok(handle) => handle,
+            Err(e) => return ToolResult::error(&call.id, format!("cannot save original {path_str}: {e}")),
+        };
         {
             let mut ledger = match ctx.ledger.lock() {
                 Ok(l) => l,
@@ -236,13 +254,11 @@ impl Tool for OfficeCreateTool {
         }
         let mut result = ToolResult::ok(&call.id, String::new());
         if let Some(h) = pre_image {
-            summary.push_str(&format!("\n[pre-image: {h}; overwrite snapshot of the previous file]"));
+            summary.push_str(&format!("\n[pre-image: {h}; use revert(path=\"{path_str}\", handle=\"{h}\") to undo]"));
             result.pre_images.push(PreImage { path: path_str.clone(), handle: Some(h.clone()), existed: true });
             result.artifact = Some(h);
         } else {
-            // New file, or an existing binary office file (zip bytes are not
-            // UTF-8, so no text pre-image could be saved): still report the path.
-            result.pre_images.push(PreImage { path: path_str.clone(), handle: None, existed: existing.is_some() });
+            result.pre_images.push(PreImage { path: path_str.clone(), handle: None, existed: false });
         }
         result.preview = summary;
         result
@@ -280,6 +296,21 @@ impl Tool for OfficeEditTool {
     }
 
     async fn execute(&self, call: &ToolCall, ctx: &ToolCtx) -> ToolResult {
+        let call = call.clone();
+        let ctx = ctx.clone();
+        let call_id = call.id.clone();
+        match tokio::task::spawn_blocking(move || OfficeEditTool.run_blocking(&call, &ctx)).await {
+            Ok(result) => result,
+            Err(error) => ToolResult::error(&call_id, format!("office_edit task failed: {error}")),
+        }
+    }
+}
+
+impl OfficeEditTool {
+    /// Synchronous critical section (workspace file lock, read, ledger check,
+    /// write and ledger update) run on a blocking thread so lock waits and
+    /// file IO never stall a Tokio worker.
+    fn run_blocking(&self, call: &ToolCall, ctx: &ToolCtx) -> ToolResult {
         let Some(path_str) = arg_str(&call.arguments, "path") else {
             return missing_arg_error(&call.id, "office_edit", "path");
         };
@@ -316,9 +347,8 @@ impl Tool for OfficeEditTool {
         }
         // Cross-process workspace lock: held from before reading the file until
         // after the write and ledger update.
-        let owner = format!("{}:{}", std::process::id(), call.id);
-        let _lock = match acquire_workspace_lock(&ctx.cwd, &path, &owner, "office_edit", default_lock_timeout()) {
-            Ok(guard) => guard,
+        let _lock = match ctx.lock_for_change(std::slice::from_ref(&path), "office_edit", &call.id) {
+            Ok(lock) => lock,
             Err(e) => return ToolResult::error(&call.id, e),
         };
         let bytes = match std::fs::read(&path) {
@@ -362,6 +392,15 @@ impl Tool for OfficeEditTool {
                 format!("no occurrences found in {path_str}; run office_read to inspect exact text (placeholders may be split across runs)"),
             );
         }
+        let handle = match ctx.save_pre_image(&bytes, &path) {
+            Ok(handle) => handle,
+            Err(e) => {
+                if let Ok(mut ledger) = ctx.ledger.lock() {
+                    ledger.release(&path, &call.id);
+                }
+                return ToolResult::error(&call.id, format!("cannot save original {path_str}: {e}"));
+            }
+        };
         if let Err(e) = std::fs::write(&path, &new_bytes) {
             if let Ok(mut ledger) = ctx.ledger.lock() {
                 ledger.release(&path, &call.id);
@@ -373,7 +412,13 @@ impl Tool for OfficeEditTool {
             ledger.release(&path, &call.id);
             ledger.record_written(&path, new_fp);
         }
-        ToolResult::ok(&call.id, format!("office_edit: replaced {changes} occurrence(s) in {path_str} ({} -> {} bytes)", bytes.len(), new_bytes.len()))
+        let mut result = ToolResult::ok(
+            &call.id,
+            format!("office_edit: replaced {changes} occurrence(s) in {path_str} ({} -> {} bytes)\n[pre-image: {handle}]", bytes.len(), new_bytes.len()),
+        );
+        result.pre_images.push(PreImage { path: path_str, handle: Some(handle.clone()), existed: true });
+        result.artifact = Some(handle);
+        result
     }
 }
 
@@ -498,12 +543,17 @@ mod tests {
         assert!(!r.status.is_error(), "{}", r.preview);
         assert_eq!(r.pre_images, vec![PreImage { path: "report.docx".into(), handle: None, existed: false }]);
 
-        // Second create overwrites the existing (binary, non-UTF-8) docx:
-        // existed=true, but no text pre-image handle is available.
+        let original = std::fs::read(dir.join("report.docx")).unwrap();
         let overwrite = ToolCall { id: "c2".into(), name: "office_create".into(), arguments: json!({"path":"report.docx","content":"# Title\nbye\n"}) };
         let r2 = OfficeCreateTool.execute(&overwrite, &ctx).await;
         assert!(!r2.status.is_error(), "{}", r2.preview);
-        assert_eq!(r2.pre_images, vec![PreImage { path: "report.docx".into(), handle: None, existed: true }]);
+        assert_ne!(std::fs::read(dir.join("report.docx")).unwrap(), original);
+        let handle = r2.artifact.expect("overwritten docx has a raw pre-image");
+        assert_eq!(r2.pre_images, vec![PreImage { path: "report.docx".into(), handle: Some(handle.clone()), existed: true }]);
+        let revert = ToolCall { id: "r".into(), name: "revert".into(), arguments: json!({"path":"report.docx", "handle":handle}) };
+        let result = crate::RevertTool.execute(&revert, &ctx).await;
+        assert!(!result.status.is_error(), "{}", result.preview);
+        assert_eq!(std::fs::read(dir.join("report.docx")).unwrap(), original);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -5,6 +5,7 @@
 //! Declared from `verify.rs` as `#[cfg(test)] #[path = "verify_props.rs"] mod props;`.
 
 use super::*;
+use crate::shell::build_shell_command_with;
 use proptest::prelude::*;
 
 fn prop_cfg() -> ProptestConfig {
@@ -180,7 +181,7 @@ fn expected_wrapper(spec: &CmdSpec, ws: &std::path::Path, mode: crate::sandbox::
     use crate::sandbox::{lowbox_helper_args, lowbox_helper_exe, SandboxMode};
     if matches!(mode, SandboxMode::Lowbox) {
         let raw = if spec.shell {
-            format!("cmd.exe /C {}", spec.args.join(" "))
+            format!("cmd.exe /S /C \"{}\"", spec.args.join(" "))
         } else {
             let mut raw = windows_quote(&spec.program);
             for a in &spec.args {
@@ -191,76 +192,26 @@ fn expected_wrapper(spec: &CmdSpec, ws: &std::path::Path, mode: crate::sandbox::
         };
         (lowbox_helper_exe().to_string_lossy().into_owned(), lowbox_helper_args(ws, &raw))
     } else if spec.shell {
-        ("cmd".to_string(), vec!["/C".to_string(), spec.args.join(" ")])
+        ("cmd".to_string(), vec![format!("/S /C \"{}\"", spec.args.join(" "))])
     } else {
-        (spec.program.clone(), spec.args.clone())
+        // `npm` is `npm.cmd` there, so the program is looked up on PATH first.
+        (tea_runner::launch::program(&spec.program).to_string_lossy().into_owned(), spec.args.clone())
     }
 }
 
-#[cfg(target_os = "linux")]
+/// What the shell tool puts in front of `sh -c <command>` goes in front of a
+/// program as well.
+#[cfg(unix)]
 fn expected_wrapper(spec: &CmdSpec, ws: &std::path::Path, mode: crate::sandbox::SandboxMode) -> (String, Vec<String>) {
-    use crate::sandbox::{bwrap_launch_argv, find_bwrap, LaunchPlan, SandboxMode};
-    let (program, args) = if spec.shell { ("sh".to_string(), vec!["-c".to_string(), spec.args.join(" ")]) } else { (spec.program.clone(), spec.args.clone()) };
-    if matches!(mode, SandboxMode::Auto | SandboxMode::Bwrap) && find_bwrap().is_some() {
-        if let LaunchPlan::Wrapped { program, args } = bwrap_launch_argv(&program, &args, ws) {
-            return (program, args);
-        }
-    }
-    (program, args)
-}
-
-#[cfg(target_os = "macos")]
-fn expected_wrapper(spec: &CmdSpec, ws: &std::path::Path, mode: crate::sandbox::SandboxMode) -> (String, Vec<String>) {
-    use crate::sandbox::{seatbelt_launch, LaunchPlan, SandboxMode};
-    let (program, args) = if spec.shell { ("sh".to_string(), vec!["-c".to_string(), spec.args.join(" ")]) } else { (spec.program.clone(), spec.args.clone()) };
-    if matches!(mode, SandboxMode::Auto | SandboxMode::Seatbelt) && std::path::Path::new("/usr/bin/sandbox-exec").exists() {
-        if let LaunchPlan::Wrapped { program, args } = seatbelt_launch(&program, &args, ws) {
-            return (program, args);
-        }
-    }
-    (program, args)
-}
-
-#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
-fn expected_wrapper(spec: &CmdSpec, _ws: &std::path::Path, _mode: crate::sandbox::SandboxMode) -> (String, Vec<String>) {
+    let (program, args) = cmd_parts(build_shell_command_with("", ws, ws, mode));
+    let mut argv: Vec<String> = std::iter::once(program).chain(args).collect();
+    assert_eq!(argv.split_off(argv.len() - 3), ["sh", "-c", ""]);
     if spec.shell {
-        ("sh".to_string(), vec!["-c".to_string(), spec.args.join(" ")])
+        argv.extend(["sh".to_string(), "-c".to_string(), spec.args.join(" ")]);
     } else {
-        (spec.program.clone(), spec.args.clone())
+        argv.extend(std::iter::once(&spec.program).chain(&spec.args).cloned());
     }
-}
-
-#[cfg(not(windows))]
-fn expected_shell_command(command: &str, ws: &std::path::Path, mode: crate::sandbox::SandboxMode) -> (String, Vec<String>) {
-    use crate::sandbox::SandboxMode;
-    #[cfg(target_os = "linux")]
-    {
-        use crate::sandbox::{bwrap_launch, find_bwrap, LaunchPlan};
-        let _ = (ws, mode);
-        if matches!(mode, SandboxMode::Auto | SandboxMode::Bwrap) && find_bwrap().is_some() {
-            if let LaunchPlan::Wrapped { program, args } = bwrap_launch(command, ws) {
-                return (program, args);
-            }
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        use crate::sandbox::{seatbelt_launch, LaunchPlan};
-        if matches!(mode, SandboxMode::Auto | SandboxMode::Seatbelt) && std::path::Path::new("/usr/bin/sandbox-exec").exists() {
-            if let LaunchPlan::Wrapped { program, args } = seatbelt_launch("sh", &["-c".to_string(), command.to_string()], ws) {
-                return (program, args);
-            }
-        }
-    }
-    let _ = (ws, mode);
-    ("sh".to_string(), vec!["-c".to_string(), command.to_string()])
-}
-
-#[cfg(windows)]
-fn expected_shell_command(command: &str, ws: &std::path::Path, mode: crate::sandbox::SandboxMode) -> (String, Vec<String>) {
-    // On Windows the shell wrapper is `cmd /C <command>` (or the lowbox helper).
-    let spec = CmdSpec { name: "sh".into(), program: String::new(), args: vec![command.to_string()], shell: true };
-    expected_wrapper(&spec, ws, mode)
+    (argv.remove(0), argv)
 }
 
 proptest! {
@@ -296,7 +247,7 @@ proptest! {
             // A shell verify command is wrapped exactly like the shell tool's
             // command string (same program and argv prefix).
             let command = &spec.args[0];
-            let (shell_prog, shell_args) = expected_shell_command(command, &ws_path, mode);
+            let (shell_prog, shell_args) = cmd_parts(build_shell_command_with(command, &ws_path, &ws_path, mode));
             prop_assert_eq!(got_prog.to_ascii_lowercase(), shell_prog.to_ascii_lowercase(), "shell wrapper program differs");
             prop_assert_eq!(got_args, shell_args, "shell wrapper args differ for command={:?} mode={:?}", command, mode);
         }

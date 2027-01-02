@@ -11,10 +11,10 @@
 
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Condvar, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{json, Value};
 use time::format_description::well_known::Rfc3339;
@@ -34,12 +34,28 @@ const LOCK_RETRY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Handle to one workspace's Team board directory.
 ///
-/// The handle is stateless (only the directory path); it is cheap to clone and
-/// safe to share across threads and processes. Every mutation re-reads the log
-/// under the exclusive lock, so concurrent handles always observe each other.
+/// Cheap to clone and safe to share across threads and processes. Clones share
+/// an advisory projection cache revalidated from its last applied byte offset
+/// under the exclusive lock, so concurrent handles still observe each other.
 #[derive(Debug, Clone)]
 pub struct Board {
     dir: PathBuf,
+    cache: Arc<Mutex<BoardCache>>,
+}
+
+#[derive(Debug)]
+struct BoardCache {
+    state: BoardState,
+    offset: u64,
+    next_line_no: usize,
+    initialized: bool,
+    file_modified: Option<SystemTime>,
+}
+
+impl Default for BoardCache {
+    fn default() -> Self {
+        Self { state: BoardState::default(), offset: 0, next_line_no: 1, initialized: false, file_modified: None }
+    }
 }
 
 impl Board {
@@ -50,7 +66,7 @@ impl Board {
     pub fn open(dir: impl Into<PathBuf>) -> Result<Board, TeamError> {
         let dir = dir.into();
         fs::create_dir_all(&dir).map_err(|e| io_err(&format!("create board dir {}", dir.display()), &e))?;
-        Ok(Board { dir })
+        Ok(Board { dir, cache: Arc::new(Mutex::new(BoardCache::default())) })
     }
 
     /// Directory holding `board.jsonl` and `board.lock`.
@@ -69,7 +85,7 @@ impl Board {
     /// and the failure surfaces as [`TeamError::Io`] on later mutations.
     pub fn discover(cwd: &Path, tea_home: &Path) -> Board {
         let dir = project::board_dir(cwd, tea_home);
-        Board::open(dir.clone()).unwrap_or(Board { dir })
+        Board::open(dir.clone()).unwrap_or_else(|_| Board { dir, cache: Arc::new(Mutex::new(BoardCache::default())) })
     }
 
     /// Deterministic project key for `workspace` (git-worktree aware). Same
@@ -482,36 +498,99 @@ impl Board {
         self.dir.join(BOARD_LOG)
     }
 
-    /// Projection read (no lock): ignores an incomplete last line.
+    /// Projection read (no lock): ignores an incomplete last line and reuses
+    /// the validated cache offset across calls.
     fn read_state(&self) -> Result<BoardState, TeamError> {
-        let path = self.log_path();
-        let bytes = match fs::read(&path) {
-            Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BoardState::default()),
-            Err(e) => return Err(io_err(&format!("read {}", path.display()), &e)),
-        };
-        events::replay(&bytes[..complete_prefix_len(&bytes)])
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        self.refresh_cache(&mut cache, false)?;
+        Ok(cache.state.clone())
     }
 
-    /// Reload under the exclusive lock; repairs (truncates) a torn last line
-    /// left by a crashed writer so the next append starts on a clean line
-    /// boundary. The valid prefix is replayed before truncating so corrupt
-    /// complete lines never cause a destructive write.
-    fn load_locked(&self) -> Result<BoardState, TeamError> {
+    fn reload_cache(&self, cache: &mut BoardCache, repair: bool) -> Result<(), TeamError> {
         let path = self.log_path();
         let bytes = match fs::read(&path) {
             Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BoardState::default()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                *cache = BoardCache { initialized: true, ..Default::default() };
+                return Ok(());
+            }
             Err(e) => return Err(io_err(&format!("read {}", path.display()), &e)),
         };
         let valid_len = complete_prefix_len(&bytes);
         let state = events::replay(&bytes[..valid_len])?;
-        if valid_len < bytes.len() {
-            let file = OpenOptions::new().write(true).open(&path).map_err(|e| io_err(&format!("open {} to repair torn tail", path.display()), &e))?;
-            file.set_len(valid_len as u64).map_err(|e| io_err(&format!("truncate torn tail of {}", path.display()), &e))?;
-            file.sync_data().map_err(|e| io_err(&format!("sync repaired {}", path.display()), &e))?;
+        if repair && valid_len < bytes.len() {
+            truncate_board_log(&path, valid_len as u64)?;
         }
-        Ok(state)
+        let line_count = bytes[..valid_len].iter().filter(|&&b| b == b'\n').count();
+        let file_modified = fs::metadata(&path).ok().and_then(|m| m.modified().ok());
+        *cache = BoardCache { state, offset: valid_len as u64, next_line_no: line_count + 1, initialized: true, file_modified };
+        Ok(())
+    }
+
+    fn apply_new_bytes(&self, cache: &mut BoardCache, bytes: &[u8]) -> Result<usize, TeamError> {
+        let valid_len = complete_prefix_len(bytes);
+        let mut pos = 0usize;
+        while pos < valid_len {
+            let end = bytes[pos..valid_len]
+                .iter()
+                .position(|&b| b == b'\n')
+                .map(|rel| pos + rel)
+                .ok_or_else(|| TeamError::Json("missing newline inside complete prefix".into()))?;
+            let line = &bytes[pos..end];
+            if !line.iter().all(|b| b.is_ascii_whitespace()) {
+                let env: Envelope = serde_json::from_slice(line)
+                    .map_err(|e| TeamError::Json(format!("board.jsonl line {}: invalid event envelope: {e}", cache.next_line_no)))?;
+                events::apply(&mut cache.state, env, cache.next_line_no)?;
+            }
+            cache.offset = cache.offset.saturating_add((end + 1 - pos) as u64);
+            cache.next_line_no += 1;
+            pos = end + 1;
+        }
+        Ok(valid_len)
+    }
+
+    fn refresh_cache(&self, cache: &mut BoardCache, repair: bool) -> Result<(), TeamError> {
+        let path = self.log_path();
+        let meta = match fs::metadata(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if !cache.initialized || cache.offset != 0 {
+                    return self.reload_cache(cache, false);
+                }
+                cache.file_modified = None;
+                return Ok(());
+            }
+            Err(e) => return Err(io_err(&format!("stat {}", path.display()), &e)),
+        };
+        let len = meta.len();
+        let modified = meta.modified().ok();
+        if !cache.initialized
+            || len < cache.offset
+            || (len == cache.offset && cache.file_modified != modified && (cache.offset > 0 || cache.file_modified.is_some()))
+        {
+            return self.reload_cache(cache, repair);
+        }
+        if len == cache.offset {
+            cache.file_modified = modified;
+            return Ok(());
+        }
+        let mut file = File::open(&path).map_err(|e| io_err(&format!("open {} for incremental read", path.display()), &e))?;
+        file.seek(SeekFrom::Start(cache.offset)).map_err(|e| io_err(&format!("seek {} for incremental read", path.display()), &e))?;
+        let mut tail = Vec::new();
+        file.read_to_end(&mut tail).map_err(|e| io_err(&format!("read tail {}", path.display()), &e))?;
+        match self.apply_new_bytes(cache, &tail) {
+            Ok(valid_len) => {
+                if repair && valid_len < tail.len() {
+                    truncate_board_log(&path, cache.offset)?;
+                }
+                cache.file_modified = fs::metadata(&path).ok().and_then(|m| m.modified().ok());
+                Ok(())
+            }
+            Err(_) => {
+                *cache = BoardCache::default();
+                self.reload_cache(cache, repair)
+            }
+        }
     }
 
     /// Run one locked read-modify-append transaction. The closure sees the
@@ -520,30 +599,53 @@ impl Board {
     /// and are written with a single `write_all` + `sync_data`.
     fn mutate<T>(&self, f: impl FnOnce(&mut Batch<'_>) -> Result<T, TeamError>) -> Result<T, TeamError> {
         let _lock = acquire_lock(&self.dir)?;
-        let state = self.load_locked()?;
-        let mut batch = Batch::new(&state, now_rfc3339());
-        let out = f(&mut batch)?;
-        let pending = batch.finish();
-        if !pending.is_empty() {
-            self.append_events(state.last_seq, &pending)?;
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        self.refresh_cache(&mut cache, true)?;
+        let (pending, out) = {
+            let mut batch = Batch::new(&cache.state, now_rfc3339());
+            let out = f(&mut batch)?;
+            (batch.finish(), out)
+        };
+        if pending.is_empty() {
+            return Ok(out);
+        }
+        let base_seq = cache.state.last_seq;
+        let (envelopes, written_bytes) = self.append_events(base_seq, &pending)?;
+        let env_count = envelopes.len();
+        let first_line_no = cache.next_line_no;
+        cache.offset = cache.offset.saturating_add(written_bytes as u64);
+        let mut apply_failed = false;
+        for (i, env) in envelopes.into_iter().enumerate() {
+            if events::apply(&mut cache.state, env, first_line_no + i).is_err() {
+                apply_failed = true;
+                break;
+            }
+        }
+        cache.next_line_no = first_line_no.saturating_add(env_count);
+        cache.file_modified = fs::metadata(self.log_path()).ok().and_then(|m| m.modified().ok());
+        if apply_failed {
+            *cache = BoardCache::default();
         }
         Ok(out)
     }
 
-    fn append_events(&self, base_seq: u64, pending: &[PendingEvent]) -> Result<(), TeamError> {
+    fn append_events(&self, base_seq: u64, pending: &[PendingEvent]) -> Result<(Vec<Envelope>, usize), TeamError> {
         let mut buf = String::new();
+        let mut envelopes = Vec::with_capacity(pending.len());
         for (i, ev) in pending.iter().enumerate() {
             let envelope =
                 Envelope { seq: base_seq + 1 + i as u64, ts: ev.ts.clone(), actor: ev.actor.clone(), kind: ev.kind.to_string(), data: ev.data.clone() };
             let line = serde_json::to_string(&envelope).map_err(|e| TeamError::Json(format!("serialize event: {e}")))?;
             buf.push_str(&line);
             buf.push('\n');
+            envelopes.push(envelope);
         }
+        let written = buf.len();
         let path = self.log_path();
         let mut file = OpenOptions::new().create(true).append(true).open(&path).map_err(|e| io_err(&format!("open {} for append", path.display()), &e))?;
         file.write_all(buf.as_bytes()).map_err(|e| io_err(&format!("append {}", path.display()), &e))?;
         file.sync_data().map_err(|e| io_err(&format!("sync {}", path.display()), &e))?;
-        Ok(())
+        Ok((envelopes, written))
     }
 }
 
@@ -619,6 +721,13 @@ impl<'a> Batch<'a> {
 /// no newline). Anything after it is an incomplete / torn final line.
 fn complete_prefix_len(bytes: &[u8]) -> usize {
     bytes.iter().rposition(|&b| b == b'\n').map(|i| i + 1).unwrap_or(0)
+}
+
+fn truncate_board_log(path: &Path, len: u64) -> Result<(), TeamError> {
+    let file = OpenOptions::new().write(true).open(path).map_err(|e| io_err(&format!("open {} to repair torn tail", path.display()), &e))?;
+    file.set_len(len).map_err(|e| io_err(&format!("truncate torn tail of {}", path.display()), &e))?;
+    file.sync_data().map_err(|e| io_err(&format!("sync repaired {}", path.display()), &e))?;
+    Ok(())
 }
 
 fn now_rfc3339() -> String {
@@ -726,5 +835,57 @@ fn is_lock_contention(e: &std::io::Error, contended: Option<i32>) -> bool {
         // ERROR_LOCK_VIOLATION (Windows), EAGAIN/EWOULDBLOCK (Unix).
         (Some(code), _) => code == 33 || code == 11 || code == 35,
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod incremental_cache_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn temp_dir(name: &str) -> PathBuf {
+        static NEXT: AtomicUsize = AtomicUsize::new(1);
+        let dir = std::env::temp_dir().join(format!("tea_board_cache_{name}_{}_{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn join(member_id: &str) -> MemberJoin {
+        MemberJoin {
+            member_id: member_id.into(),
+            vendor: "tea".into(),
+            name: member_id.into(),
+            attached: true,
+            session_key: None,
+            session_id: None,
+            cwd: None,
+            branch: None,
+            worktree: None,
+        }
+    }
+
+    #[test]
+    fn cached_boards_stay_consistent_across_handles_external_writes_and_torn_tail() {
+        let dir = temp_dir("coherent");
+        let a = Board::open(&dir).unwrap();
+        let b = Board::open(&dir).unwrap();
+        a.join_member(&join("m1")).unwrap();
+        b.join_member(&join("m2")).unwrap();
+        assert!(a.is_member("m2").unwrap());
+        assert_eq!(a.read_state().unwrap(), Board::open(&dir).unwrap().read_state().unwrap());
+
+        let last_seq = a.read_state().unwrap().last_seq;
+        let env = serde_json::json!({"seq": last_seq + 1, "ts": "2026-12-31T00:00:00Z", "actor": "m2", "kind": "message/read", "data": {"member_id":"m2","last_seq":0}});
+        use std::io::Write as _;
+        let mut f = OpenOptions::new().append(true).open(dir.join(BOARD_LOG)).unwrap();
+        writeln!(f, "{}", serde_json::to_string(&env).unwrap()).unwrap();
+        f.write_all(b"{\"seq\":999").unwrap();
+        drop(f);
+        a.join_member(&join("m3")).unwrap();
+        assert!(a.is_member("m3").unwrap());
+        assert_eq!(a.read_state().unwrap(), Board::open(&dir).unwrap().read_state().unwrap());
+        assert!(a.read_state().unwrap().last_seq < 100);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

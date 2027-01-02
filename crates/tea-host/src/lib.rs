@@ -4,5 +4,6 @@
 
 pub mod fsops;
 pub mod office_view;
+mod provider_store;
 pub mod providers;
 pub mod sidecar;

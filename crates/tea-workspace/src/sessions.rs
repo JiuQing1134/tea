@@ -19,9 +19,9 @@
 //! lowercased on Windows) workspace path, e.g. `tea-a1b2c3d4`.
 //!
 //! Older sessions stored in `<workspace>/.tea/sessions/<id>/events.jsonl`
-//! remain visible and resumable. They are migrated best-effort (copy, then
-//! remove the legacy directory) into the home root on first list/resolve; if
-//! migration fails (e.g. read-only workspace or home) the legacy copy is used.
+//! remain visible and resumable. Listing is read-only. Resolution tries to
+//! move an idle, legacy-only directory into the home root. If the move is
+//! unavailable (e.g. across volumes), the legacy location remains usable.
 //!
 //! Format version 1 keeps the canonical `events.jsonl` name; newer generations
 //! live in `session.v<N>.jsonl` next to it (see [`tea_session::format`]) and
@@ -383,68 +383,38 @@ pub fn list_session_dirs_including_deleted(workspace: &Path) -> Vec<SessionDir> 
     list_session_dirs_including_deleted_in(&sessions_root(workspace), &legacy_sessions_root(workspace))
 }
 
-fn copy_dir_all(src: &Path, dst: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(dst)?;
-    for entry in std::fs::read_dir(src)? {
-        let entry = entry?;
-        let ft = entry.file_type()?;
-        let to = dst.join(entry.file_name());
-        if ft.is_dir() {
-            copy_dir_all(&entry.path(), &to)?;
-        } else if ft.is_file() {
-            std::fs::copy(entry.path(), &to)?;
-        }
-    }
-    Ok(())
-}
-
-/// Best-effort migration of a single legacy session directory
-/// `<legacy_root>/<session>` into `<new_root>/<session>`.
-///
-/// The directory is copied into a temporary sibling first, then renamed into
-/// place, so a failed copy never shadows the legacy session. After a complete
-/// copy exists in the new root, the legacy directory is removed (silently
-/// ignored if that fails, e.g. read-only workspace). Returns `true` when the
-/// session now exists under `new_root` with an `events.jsonl`.
+/// Only a successful directory rename transfers ownership of the history and
+/// its attachments. A matching session id at the destination proves nothing
+/// about the completeness of either copy. Preserve both on every collision.
 pub fn migrate_session_in(workspace: &Path, new_root: &Path, legacy_root: &Path, session: &str) -> bool {
-    if validate_session_id(session).is_err() {
+    if validate_session_id(session).is_err() || registry::is_tombstoned(new_root, session) {
         return false;
     }
-    if registry::is_tombstoned(new_root, session) {
-        return false;
-    }
-    let src = legacy_root.join(session);
-    if !src.is_dir() {
-        return false;
-    }
+    let Ok(Some((src, _))) = checked_session_dir(legacy_root, session) else { return false };
     let dst = new_root.join(session);
-    if src == dst {
-        return session_log_file_in_dir(&dst).is_some();
+    let Some(log) = session_log_file_in_dir(&src) else { return false };
+    if !matches!(dst.try_exists(), Ok(false)) || src.join(DELETING_MARKER).exists() {
+        return false;
     }
-    if session_log_file_in_dir(&dst).is_none() {
-        if std::fs::create_dir_all(new_root).is_err() {
-            return false;
-        }
-        write_project_metadata(workspace, new_root);
-        let nanos = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-        let tmp = new_root.join(format!(".{session}.migrating-{}-{nanos}", std::process::id()));
-        let ok = copy_dir_all(&src, &tmp).is_ok() && std::fs::rename(&tmp, &dst).is_ok();
-        if !ok {
-            let _ = std::fs::remove_dir_all(&tmp);
-        }
+
+    // Reserve the main lease path even when this log predates execution
+    // leases, so a concurrent resume cannot acquire the first lease mid-move.
+    let mut lease = log.into_os_string();
+    lease.push(SESSION_EXEC_LOCK_SUFFIX);
+    if OpenOptions::new().write(true).create(true).truncate(false).open(lease).is_err() {
+        return false;
     }
-    if session_log_file_in_dir(&dst).is_some() {
-        // A complete copy exists in the home root; drop the legacy duplicate.
-        let _ = std::fs::remove_dir_all(&src);
-        true
-    } else {
-        false
+    let Ok(_locks) = acquire_session_locks(&src, 0) else { return false };
+    if src.join(DELETING_MARKER).exists() || registry::is_tombstoned(new_root, session) || std::fs::create_dir_all(new_root).is_err() {
+        return false;
     }
+    write_project_metadata(workspace, new_root);
+    matches!(dst.try_exists(), Ok(false)) && std::fs::rename(src, dst).is_ok()
 }
 
 /// Best-effort migration of every legacy session under `legacy_root` into
-/// `new_root`. Returns the ids that are now available (and cleaned) in the new
-/// root. Existing new-root sessions win and invalid entries are skipped.
+/// `new_root`. Returns only the ids actually moved. Existing new-root sessions
+/// win lookup precedence while their legacy counterparts remain intact.
 pub fn migrate_legacy_sessions_in(workspace: &Path, new_root: &Path, legacy_root: &Path) -> Vec<String> {
     let Ok(entries) = std::fs::read_dir(legacy_root) else { return Vec::new() };
     let mut ids: Vec<String> = entries
@@ -739,10 +709,53 @@ fn is_lock_contended(error: &std::io::Error, contended_code: Option<i32>) -> boo
     error.kind() == std::io::ErrorKind::WouldBlock || (contended_code.is_some() && error.raw_os_error() == contended_code)
 }
 
-/// Wait up to `timeout_ms` for any live [`tea_protocol::EventLog`] writer to
-/// release `<dir>/.writer.lock`, polling every 50 ms. On success returns the
-/// held lock [`std::fs::File`] (dropping it releases the lock).
-fn acquire_session_writer_lock(dir: &Path, timeout_ms: u64) -> Result<std::fs::File, DeleteError> {
+const SESSION_EXEC_LOCK_SUFFIX: &str = ".session.lock";
+
+/// Nonblocking attempt on every currently present `<log>.session.lock` file in
+/// `dir`. `None` means at least one is still held (all acquired guards in this
+/// attempt are dropped by the caller before sleeping).
+fn try_acquire_session_exec_locks(dir: &Path, contended_code: Option<i32>) -> Result<Option<Vec<std::fs::File>>, DeleteError> {
+    let mut lock_paths: Vec<PathBuf> = Vec::new();
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(DeleteError::Io(format!("read session dir {} for session locks: {e}", dir.display()))),
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !name.to_string_lossy().ends_with(SESSION_EXEC_LOCK_SUFFIX) {
+            continue;
+        }
+        if !entry.file_type().map(|ft| ft.is_file()).unwrap_or(false) {
+            continue;
+        }
+        lock_paths.push(entry.path());
+    }
+    lock_paths.sort();
+    let mut files = Vec::with_capacity(lock_paths.len());
+    for path in lock_paths {
+        // Never create new lock files during deletion: only lock ones already
+        // created by live/recent Runner leases.
+        let file = match OpenOptions::new().read(true).write(true).create(false).open(&path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(DeleteError::Io(format!("open session exec lock {}: {e}", path.display()))),
+        };
+        match fs2::FileExt::try_lock_exclusive(&file) {
+            Ok(()) => files.push(file),
+            Err(error) if is_lock_contended(&error, contended_code) => return Ok(None),
+            Err(e) => return Err(DeleteError::Io(format!("lock session exec lock {}: {e}", path.display()))),
+        }
+    }
+    Ok(Some(files))
+}
+
+/// Wait up to `timeout_ms` for both `<dir>/.writer.lock` and every existing
+/// `<log>.session.lock` execution lease. The caller has already written
+/// `.deleting.json`, which stops `EventLog` from granting NEW leases (checked
+/// before and after lock acquisition), so no new lease can appear behind our
+/// back. Returns all held lock files to keep alive through directory removal.
+fn acquire_session_locks(dir: &Path, timeout_ms: u64) -> Result<Vec<std::fs::File>, DeleteError> {
     let lock_path = dir.join(SESSION_WRITER_LOCK);
     let started = Instant::now();
     let deadline = started + Duration::from_millis(timeout_ms);
@@ -756,16 +769,22 @@ fn acquire_session_writer_lock(dir: &Path, timeout_ms: u64) -> Result<std::fs::F
             .open(&lock_path)
             .map_err(|e| DeleteError::Io(format!("open writer lock {}: {e}", lock_path.display())))?;
         match fs2::FileExt::try_lock_exclusive(&file) {
-            Ok(()) => return Ok(file),
-            Err(error) if is_lock_contended(&error, contended) => {
-                let now = Instant::now();
-                if now >= deadline {
-                    return Err(DeleteError::Busy { waited_ms: started.elapsed().as_millis() as u64 });
+            Ok(()) => {
+                if let Some(mut exec_locks) = try_acquire_session_exec_locks(dir, contended)? {
+                    let mut all = Vec::with_capacity(1 + exec_locks.len());
+                    all.push(file);
+                    all.append(&mut exec_locks);
+                    return Ok(all);
                 }
-                std::thread::sleep(WRITER_LOCK_POLL.min(deadline - now));
             }
+            Err(error) if is_lock_contended(&error, contended) => {}
             Err(error) => return Err(DeleteError::Io(format!("lock writer lock {}: {error}", lock_path.display()))),
         }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(DeleteError::Busy { waited_ms: started.elapsed().as_millis() as u64 });
+        }
+        std::thread::sleep(WRITER_LOCK_POLL.min(deadline - now));
     }
 }
 
@@ -814,9 +833,10 @@ fn dir_size_best_effort(dir: &Path) -> u64 {
 /// 4. Append `SessionDeleting` to `<new_root>/registry.jsonl` (unless the
 ///    session is already tombstoned).
 /// 5. For each root containing the session directory: write `.deleting.json`,
-///    wait up to `opts.cleanup_timeout_ms` for the `.writer.lock` held by a
-///    live writer, measure the directory size, delete the directory and
-///    release the lock. On timeout return [`DeleteError::Busy`] and leave the
+///    wait up to `opts.cleanup_timeout_ms` for `.writer.lock` and all existing
+///    `<log>.session.lock` execution leases (`.deleting.json` blocks new
+///    leases), measure the directory size, delete the directory and release
+///    the locks. On timeout return [`DeleteError::Busy`] and leave the
 ///    tombstone + marker for [`gc_tombstones`].
 /// 6. Call `evict_index(session)`.
 /// 7. Append `SessionDeleted` with the reclaimed byte count.
@@ -866,14 +886,14 @@ pub fn delete_session_ex(
     for (target, target_canon) in targets {
         write_deleting_marker(&target, actor)?;
         let lock_started = Instant::now();
-        let lock_file = acquire_session_writer_lock(&target, opts.cleanup_timeout_ms)?;
+        let lock_files = acquire_session_locks(&target, opts.cleanup_timeout_ms)?;
         waited_ms = waited_ms.saturating_add(lock_started.elapsed().as_millis() as u64);
         let bytes = dir_size_best_effort(&target);
         if let Err(error) = std::fs::remove_dir_all(&target_canon) {
-            drop(lock_file);
+            drop(lock_files);
             return Err(DeleteError::Io(format!("delete session `{session}` at {}: {error}", target.display())));
         }
-        drop(lock_file);
+        drop(lock_files);
         reclaimed_bytes = reclaimed_bytes.saturating_add(bytes);
     }
 
@@ -1146,7 +1166,7 @@ mod tests {
     }
 
     #[test]
-    fn migrate_legacy_sessions_moves_valid_sessions_and_keeps_new_winners() {
+    fn migrate_legacy_sessions_moves_only_uncontested_sessions() {
         let (root, ws, _cfg, new_root, legacy_root) = fixture("bulk_migrate");
         write_session(&ws, "ses_a", &[r#"{"seq":1,"type":"message/user","data":{"content":"legacy a"}}"#]);
         write_session(&ws, "ses_b", &[r#"{"seq":1,"type":"message/user","data":{"content":"legacy b"}}"#]);
@@ -1156,9 +1176,9 @@ mod tests {
         std::fs::write(legacy_root.join("not_a_dir"), "x").unwrap();
 
         let moved = migrate_legacy_sessions_in(&ws, &new_root, &legacy_root);
-        assert_eq!(moved, vec!["ses_a".to_string(), "ses_b".to_string()]);
+        assert_eq!(moved, vec!["ses_a".to_string()]);
         assert!(!legacy_root.join("ses_a").exists());
-        assert!(!legacy_root.join("ses_b").exists());
+        assert!(std::fs::read_to_string(legacy_root.join("ses_b/events.jsonl")).unwrap().contains("legacy b"));
         assert!(legacy_root.join(".hidden").exists(), "invalid ids are not migrated");
         assert!(legacy_root.join("ses_no_events").exists(), "dirs without events.jsonl are skipped");
         let a = std::fs::read_to_string(new_root.join("ses_a/events.jsonl")).unwrap();
@@ -1166,6 +1186,42 @@ mod tests {
         let b = std::fs::read_to_string(new_root.join("ses_b/events.jsonl")).unwrap();
         assert!(b.contains("new b"), "existing new-root session must win: {b}");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn migration_keeps_legacy_history_and_attachments_on_any_destination_collision() {
+        let (root, ws, _cfg, new_root, legacy_root) = fixture("collision");
+        let old = legacy_root.join("ses_one");
+        let new = new_root.join("ses_one");
+        write_events(&old, &[r#"{"seq":1}"#, r#"{"seq":2}"#]);
+        std::fs::write(old.join("attachment"), "original").unwrap();
+        std::fs::create_dir_all(&new).unwrap();
+        let history = std::fs::read(old.join("events.jsonl")).unwrap();
+        for target in [&b""[..], b"{\"seq\":1}\n", history.as_slice()] {
+            std::fs::write(new.join("events.jsonl"), target).unwrap();
+            assert!(!migrate_session_in(&ws, &new_root, &legacy_root, "ses_one"));
+            assert_eq!(std::fs::read(old.join("events.jsonl")).unwrap(), history);
+            assert_eq!(std::fs::read_to_string(old.join("attachment")).unwrap(), "original");
+            assert_eq!(std::fs::read(new.join("events.jsonl")).unwrap(), target);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn migration_skips_live_writers_and_execution_leases() {
+        let (root, ws, _cfg, new_root, legacy_root) = fixture("migration_active");
+        let old = legacy_root.join("ses_one");
+        write_events(&old, &[r#"{"seq":1}"#]);
+        for name in [SESSION_WRITER_LOCK, "events.jsonl.session.lock"] {
+            let lock = std::fs::File::create(old.join(name)).unwrap();
+            fs2::FileExt::lock_exclusive(&lock).unwrap();
+            assert!(!migrate_session_in(&ws, &new_root, &legacy_root, "ses_one"));
+            assert!(old.join("events.jsonl").exists());
+            assert!(!new_root.join("ses_one").exists());
+        }
+        assert!(migrate_session_in(&ws, &new_root, &legacy_root, "ses_one"));
+        assert!(new_root.join("ses_one/events.jsonl").exists());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1377,6 +1433,46 @@ mod tests {
                 None => std::env::remove_var("TEA_CONFIG_DIR"),
             }
         }
+    }
+
+    #[test]
+    fn delete_session_ex_waits_for_session_execution_lease_without_writer_lock() {
+        use tea_protocol::EventLog;
+        let (_root, ws, cfg, new_root, _legacy_root) = fixture("delete_exec_lease");
+        let _lock = CONFIG_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = ConfigDirGuard::set(&cfg);
+        let sid = "ses_exec_lease";
+        let events = new_session_events_path_in(&cfg, &ws, sid);
+        {
+            let mut log = EventLog::with_file(sid, &events).unwrap();
+            log.emit("session/created", serde_json::json!({"cwd": "/w"}));
+        }
+        // Simulate a second EventLog's live Runner lease holding <log>.session.lock
+        // while no EventLog holds directory `.writer.lock`.
+        let mut lock_name = events.file_name().unwrap().to_os_string();
+        lock_name.push(".session.lock");
+        let exec_lock_path = events.with_file_name(lock_name);
+        let exec_lock = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&exec_lock_path).unwrap();
+        fs2::FileExt::lock_exclusive(&exec_lock).unwrap();
+        let dir = new_root.join(sid);
+        assert!(dir.is_dir());
+
+        let mut no_cascade = |_: &str| {};
+        let mut no_evict = |_: &str| {};
+        let busy = delete_session_ex(&ws, sid, "tester", DeleteOptions { cleanup_timeout_ms: 80, cascade: false }, &mut no_cascade, &mut no_evict).unwrap_err();
+        assert!(matches!(busy, DeleteError::Busy { .. }), "active exec lease must block delete even without .writer.lock: {busy:?}");
+        assert!(dir.is_dir(), "session directory must survive while execution lease is held");
+
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            let _ = fs2::FileExt::unlock(&exec_lock);
+            drop(exec_lock);
+        });
+        let report = delete_session_ex(&ws, sid, "tester", DeleteOptions { cleanup_timeout_ms: 2000, cascade: false }, &mut no_cascade, &mut no_evict)
+            .expect("delete succeeds once execution lease is released");
+        release.join().unwrap();
+        assert_eq!(report.session_id, sid);
+        assert!(!dir.exists(), "session directory removed after lease release");
     }
 
     #[test]

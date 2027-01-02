@@ -7,6 +7,8 @@ license-file.workspace = true
 [dependencies]
 tea-protocol = { path = "../tea-protocol" }
 tea-config = { path = "../tea-config" }
+chardetng = "1"
+encoding_rs = "0.8"
 serde.workspace = true
 serde_json.workspace = true
 

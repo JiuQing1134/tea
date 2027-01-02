@@ -799,11 +799,11 @@ fn draw_ai_changes(app: &mut NativeApp, ui: &mut Ui) {
         ui.label(RichText::new(t("No pending AI changes")).size(11.5).color(pal.muted));
         return;
     }
-    let status_label = t("Pending");
     let status_font = FontId::proportional(10.5);
-    let status_w = ui.painter().layout_no_wrap(status_label.clone(), status_font.clone(), pal.muted).size().x;
     let chip_font = FontId::proportional(9.5);
     for change in changes {
+        let status_label = if change.command_only { t("Cannot undo") } else { t("Pending") };
+        let status_w = ui.painter().layout_no_wrap(status_label.clone(), status_font.clone(), pal.muted).size().x;
         let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::click());
         let fill = row_fill(pal, &resp, false);
         if fill != Color32::TRANSPARENT {
@@ -829,7 +829,8 @@ fn draw_ai_changes(app: &mut NativeApp, ui: &mut Ui) {
         let path_show = crate::ui::truncate_width(ui.painter(), &change.path, FontId::proportional(11.5), path_max);
         ui.painter().text(pos2(path_left, rect.center().y), Align2::LEFT_CENTER, &path_show, FontId::proportional(11.5), pal.text);
         app.ai_change_rects.push((change.path.clone(), rect));
-        let resp = resp.on_hover_text(change.path.clone());
+        let hint = if change.command_only { format!("{}\n{}", change.path, t("Changed by command, cannot be undone")) } else { change.path.clone() };
+        let resp = resp.on_hover_text(hint);
         if resp.clicked() {
             app.open_diff_change(&change.path);
         }
@@ -1511,7 +1512,9 @@ fn draw_task_row(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context, task: &V
                         if crate::ui::text_button(ui, pal, &t("Apply"), crate::ui::Btn::Primary, true).clicked() {
                             *action = Some(("apply".into(), id.clone()));
                         }
-                        if crate::ui::text_button(ui, pal, &t("Clean up"), crate::ui::Btn::DangerGhost, true).clicked() {
+                        let refused = app.task_cleanup_refused.as_deref() == Some(id.as_str());
+                        let (label, kind) = if refused { ("Discard changes", crate::ui::Btn::Danger) } else { ("Clean up", crate::ui::Btn::DangerGhost) };
+                        if crate::ui::text_button(ui, pal, &t(label), kind, true).clicked() {
                             *action = Some(("cleanup".into(), id.clone()));
                         }
                     }

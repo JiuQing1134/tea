@@ -4,9 +4,10 @@
 
 use proptest::prelude::*;
 use serde_json::{json, Value};
+use tea_llm::anthropic::build_request as anth_build;
 use tea_llm::anthropic::AnthropicProvider;
-use tea_llm::anthropic::{build_request as anth_build, default_max_tokens_for_effort};
 use tea_llm::caps::{anthropic_caps, context_window_for_model, deepseek_caps, generic_openai_caps, mock_caps, openai_compat_caps};
+use tea_llm::claude::default_max_tokens;
 use tea_llm::openai_compat::OpenAiCompatProvider;
 use tea_llm::openai_compat::{build_request as oa_build, build_request_with_caps};
 use tea_llm::provider::{
@@ -19,6 +20,10 @@ use tokio_util::sync::CancellationToken;
 fn prop_cfg() -> ProptestConfig {
     ProptestConfig { cases: 64, max_shrink_iters: 4_096, max_shrink_time: 2_000, failure_persistence: None, ..ProptestConfig::default() }
 }
+
+/// A model of another provider on the Messages API. The rules for Claude are
+/// tested in `claude.rs`.
+const MODEL: &str = "glm-5.3";
 
 fn call_id() -> impl Strategy<Value = String> {
     prop::sample::select(vec!["c0", "c1", "c2"]).prop_map(String::from)
@@ -110,6 +115,7 @@ fn spec_emits_wire_user(spec: &MsgSpec) -> bool {
 /// Number of wire messages a spec produces (system/user/assistant).
 fn spec_wire_len(spec: &MsgSpec) -> usize {
     match spec {
+        MsgSpec::Assistant { text, calls, .. } if text.is_empty() && calls.is_empty() => 0,
         MsgSpec::System | MsgSpec::UserText(_) | MsgSpec::Assistant { .. } => 1,
         MsgSpec::UserToolResultsOnly(ids) => ids.len(),
         MsgSpec::UserToolResultsWithText(ids, _) => ids.len() + 1,
@@ -143,7 +149,7 @@ proptest! {
         prop_assert_eq!(wire.len(), total);
         let replay_from = specs.iter().enumerate().rev().find(|(_, s)| spec_emits_wire_user(s)).map(|(i, _)| i + 1).unwrap_or(0);
         let mut wire_idx = 0usize;
-        for (idx, spec) in specs.iter().enumerate() {
+        for (idx, spec) in specs.iter().enumerate().filter(|(_, spec)| spec_wire_len(spec) > 0) {
             if let MsgSpec::Assistant { reasoning, text, calls } = spec {
                 let msg = &wire[wire_idx];
                 prop_assert_eq!(msg["role"].as_str(), Some("assistant"));
@@ -184,7 +190,8 @@ proptest! {
         let model = format!("{prefix}{suffix}");
         let caps = openai_compat_caps(&model);
         prop_assert_eq!(caps.reasoning_replay, model.starts_with("deepseek"), "model={}", model);
-        let blocks: Vec<Block> = reasoning.iter().map(|r| Block::Reasoning { text: r.clone(), signature: None }).collect();
+        let mut blocks: Vec<Block> = reasoning.iter().map(|r| Block::Reasoning { text: r.clone(), signature: None }).collect();
+        blocks.push(Block::text("answer"));
         let req = ModelRequest {
             model: model.clone(),
             messages: vec![Message::user("hi"), Message::assistant(blocks)],
@@ -227,7 +234,7 @@ proptest! {
         let restored: Block = serde_json::from_str(&persisted).unwrap();
         prop_assert_eq!(&restored, &saved);
         let req = ModelRequest {
-            model: "claude-test".into(),
+            model: MODEL.into(),
             messages: vec![Message::user("hi"), Message::assistant(vec![restored, Block::text("answer")])],
             tools: vec![],
             max_output_tokens: Some(8192),
@@ -246,7 +253,7 @@ proptest! {
         let persisted_unsigned = serde_json::to_value(&unsigned).unwrap();
         prop_assert!(persisted_unsigned.get("signature").is_none(), "None signature must be omitted");
         let req_off = ModelRequest {
-            model: "claude-test".into(),
+            model: MODEL.into(),
             messages: vec![Message::user("hi"), Message::assistant(vec![unsigned, Block::text("answer")])],
             tools: vec![],
             max_output_tokens: Some(8192),
@@ -317,7 +324,7 @@ fn max_out_strategy() -> impl Strategy<Value = Option<u32>> {
 }
 
 fn anth_req(messages: Vec<Message>, effort: Option<String>, max_out: Option<u32>) -> ModelRequest {
-    ModelRequest { model: "claude-test".into(), messages, tools: vec![], max_output_tokens: max_out, temperature: Some(0.0), reasoning_effort: effort }
+    ModelRequest { model: MODEL.into(), messages, tools: vec![], max_output_tokens: max_out, temperature: Some(0.0), reasoning_effort: effort }
 }
 
 fn tier_of(effort: Option<&str>) -> u8 {
@@ -463,7 +470,7 @@ proptest! {
         let off = matches!(e.as_deref(), Some("off") | Some("none"));
         let tier = tier_of(effort.as_deref());
         let expected_default = default_max_for_tier(tier);
-        prop_assert_eq!(default_max_tokens_for_effort(effort.as_deref()), expected_default, "effort={:?}", effort);
+        prop_assert_eq!(default_max_tokens(MODEL, effort.as_deref()), expected_default, "effort={:?}", effort);
         let max_tokens = max_out.unwrap_or(expected_default);
         prop_assert_eq!(body["max_tokens"].as_u64(), Some(max_tokens as u64));
         // Tiers 1-2 have fixed budgets (1024 / 4096); tiers 3+ cap the budget at
@@ -667,7 +674,22 @@ proptest! {
 fn status_body() -> impl Strategy<Value = String> {
     prop_oneof![
         prop::collection::vec(
-            prop::sample::select(vec!["context", "length", "overflow", "maximum", "token", "limit", "other", "error", "bad", "CONTEXT", "Length"]),
+            prop::sample::select(vec![
+                "context",
+                "length",
+                "overflow",
+                "maximum",
+                "token",
+                "limit",
+                "other",
+                "error",
+                "bad",
+                "CONTEXT",
+                "Length",
+                "window",
+                "size",
+                "prompt is too long",
+            ]),
             0..6,
         )
         .prop_map(|toks| toks.join(" ")),
@@ -684,13 +706,14 @@ proptest! {
     fn prop_bug_100_http_status_classification(status in any::<u16>(), body in status_body()) {
         let err = classify_http_status(status, &body);
         let lower = body.to_lowercase();
-        let expects_overflow = lower.contains("context")
-            && ["length", "overflow", "maximum", "token", "limit"].iter().any(|w| lower.contains(w));
+        let expects_overflow = lower.contains("prompt is too long")
+            || lower.contains("context") && ["length", "overflow", "maximum", "token", "limit", "window", "size"].iter().any(|w| lower.contains(w));
         let (want_class, want_retry) = match status {
             429 => ("rate_limit", true),
             401 | 403 => ("auth", false),
             400 => (if expects_overflow { "context_overflow" } else { "bad_request" }, false),
             408 => ("timeout", true),
+            413 => ("context_overflow", false),
             500..=599 => ("server", true),
             _ => ("unknown", false),
         };
@@ -700,11 +723,11 @@ proptest! {
         match err {
             LlmError::RateLimit(_) => prop_assert_eq!(status, 429),
             LlmError::Auth(_) => prop_assert!(status == 401 || status == 403),
-            LlmError::ContextOverflow(_) => prop_assert!(status == 400 && expects_overflow),
+            LlmError::ContextOverflow(_) => prop_assert!(status == 413 || status == 400 && expects_overflow),
             LlmError::BadRequest(_) => prop_assert!(status == 400 && !expects_overflow),
             LlmError::Timeout(_) => prop_assert_eq!(status, 408),
             LlmError::Server(_) => prop_assert!((500..=599).contains(&status)),
-            LlmError::Unknown(_) => prop_assert!(!matches!(status, 400 | 401 | 403 | 408 | 429) && !(500..=599).contains(&status)),
+            LlmError::Unknown(_) => prop_assert!(!matches!(status, 400 | 401 | 403 | 408 | 413 | 429) && !(500..=599).contains(&status)),
             LlmError::Transport(_) | LlmError::Refusal(_) => prop_assert!(false, "not produced by status classification"),
         }
     }

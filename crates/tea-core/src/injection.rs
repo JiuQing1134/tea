@@ -158,12 +158,13 @@ pub fn detect_prompt_injection(text: &str) -> Option<String> {
     }
 
     // 2. Unicode smuggling.
-    let chars: Vec<char> = text.chars().collect();
+    let mut chars = text.char_indices().peekable();
     let mut has_bidi = false;
     let mut has_tag = false;
     let mut zw_between_alnum = 0usize;
-    let mut cleaned = String::with_capacity(text.len());
-    for (idx, &ch) in chars.iter().enumerate() {
+    let mut cleaned: Option<String> = None;
+    let mut prev_alnum = false;
+    while let Some((byte_idx, ch)) = chars.next() {
         let cp = ch as u32;
         let bidi = is_bidi_control(cp);
         let tag = is_tag_char(cp);
@@ -178,15 +179,19 @@ pub fn detect_prompt_injection(text: &str) -> Option<String> {
             // Soft hyphen (U+00AD) is legitimate typography; it still gets
             // stripped for the phrase re-scan but does not count toward the
             // adjacency heuristic.
-            let prev_alnum = idx > 0 && chars[idx - 1].is_ascii_alphanumeric();
-            let next_alnum = idx + 1 < chars.len() && chars[idx + 1].is_ascii_alphanumeric();
+            let next_alnum = chars.peek().is_some_and(|(_, next)| next.is_ascii_alphanumeric());
             if cp != 0x00AD && prev_alnum && next_alnum {
                 zw_between_alnum += 1;
             }
         }
-        if !(bidi || tag || zw) {
-            cleaned.push(ch);
+        if bidi || tag || zw {
+            if cleaned.is_none() {
+                cleaned = Some(text[..byte_idx].to_string());
+            }
+        } else if let Some(buf) = cleaned.as_mut() {
+            buf.push(ch);
         }
+        prev_alnum = ch.is_ascii_alphanumeric();
     }
     if has_bidi {
         return Some("unicode_bidi_control".to_string());
@@ -194,7 +199,9 @@ pub fn detect_prompt_injection(text: &str) -> Option<String> {
     if has_tag {
         return Some("unicode_tag_characters".to_string());
     }
-    if scan_phrases(&cleaned).is_some() {
+    // When `cleaned` is None, no characters were stripped, so `cleaned == text`
+    // and step 1 already scanned the exact same string.
+    if cleaned.as_deref().is_some_and(|cleaned| scan_phrases(cleaned).is_some()) {
         return Some("zero_width_obfuscated_phrase".to_string());
     }
     if zw_between_alnum >= 2 {

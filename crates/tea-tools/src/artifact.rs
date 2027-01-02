@@ -10,6 +10,23 @@ pub struct ArtifactStore {
     pub dir: PathBuf,
 }
 
+/// The handle that `content` gets as an artifact. Equal content, equal handle.
+pub fn handle_of(content: &[u8]) -> String {
+    let digest = Sha256::digest(content);
+    let hex: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
+    format!("art_{hex}")
+}
+
+/// The handle that the content of a file would get, to tell later whether the
+/// file is still the same. `None` if there is no such file.
+pub fn handle_of_file(path: &std::path::Path) -> std::io::Result<Option<String>> {
+    match std::fs::read(path) {
+        Ok(content) => Ok(Some(handle_of(&content))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 impl ArtifactStore {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
         Self { dir: dir.into() }
@@ -23,23 +40,37 @@ impl ArtifactStore {
     }
 
     pub fn save(&self, content: &str) -> Result<String, String> {
+        self.save_bytes(content.as_bytes())
+    }
+
+    /// Save content that may not be text.
+    pub fn save_bytes(&self, content: &[u8]) -> Result<String, String> {
+        self.save_as(&handle_of(content), content)
+    }
+
+    /// Save under a handle of the caller's choice, replacing what it holds.
+    pub fn save_as(&self, handle: &str, content: impl AsRef<[u8]>) -> Result<String, String> {
+        let path = self.path_for(handle)?;
         std::fs::create_dir_all(&self.dir).map_err(|e| format!("create artifact dir: {e}"))?;
-        let mut hasher = Sha256::new();
-        hasher.update(content.as_bytes());
-        let digest = hasher.finalize();
-        let mut hex = String::with_capacity(16);
-        for b in &digest[..8] {
-            hex.push_str(&format!("{b:02x}"));
-        }
-        let handle = format!("art_{hex}");
-        let path = self.dir.join(&handle);
         std::fs::write(&path, content).map_err(|e| format!("write artifact: {e}"))?;
-        Ok(handle)
+        Ok(handle.to_string())
     }
 
     pub fn load(&self, handle: &str) -> Result<String, String> {
+        Self::decode_artifact(self.load_bytes(handle)?, handle)
+    }
+
+    /// What was saved as text comes back unchanged. The rest are originals of
+    /// files, which may be in another encoding.
+    fn decode_artifact(bytes: Vec<u8>, handle: &str) -> Result<String, String> {
+        String::from_utf8(bytes)
+            .or_else(|e| crate::text_file::decode(e.as_bytes(), None).map(|(text, _)| text.into_owned()))
+            .map_err(|e| format!("load artifact {handle}: {e}"))
+    }
+
+    pub fn load_bytes(&self, handle: &str) -> Result<Vec<u8>, String> {
         let path = self.path_for(handle)?;
-        std::fs::read_to_string(&path).map_err(|e| format!("load artifact {handle}: {e}"))
+        std::fs::read(&path).map_err(|e| format!("load artifact {handle}: {e}"))
     }
 
     fn sidecar_for(&self, handle: &str) -> Result<PathBuf, String> {
@@ -57,8 +88,8 @@ impl ArtifactStore {
 
     /// Save a pre-image snapshot and bind its handle to `path`, so `revert`
     /// can only restore the snapshot onto the file it was taken from (INV-B-23).
-    pub fn save_for_path(&self, content: &str, path: &std::path::Path) -> Result<String, String> {
-        let handle = self.save(content)?;
+    pub fn save_for_path(&self, content: impl AsRef<[u8]>, path: &std::path::Path) -> Result<String, String> {
+        let handle = self.save_bytes(content.as_ref())?;
         self.bind_path(&handle, path)?;
         Ok(handle)
     }
@@ -88,11 +119,15 @@ impl ArtifactStore {
 
     /// Load a pre-image handle only if it is bound to `path` (INV-B-23).
     pub fn load_for_path(&self, handle: &str, path: &std::path::Path) -> Result<String, String> {
-        let content = self.load(handle)?;
-        let normalized = Self::canonical_path_string(path);
-        let bound = Self::read_bound(&self.sidecar_for(handle)?);
-        let matches = bound.iter().any(|p| *p == normalized || (cfg!(windows) && p.eq_ignore_ascii_case(&normalized)));
-        if !matches {
+        Self::decode_artifact(self.load_bytes_for_path(handle, path)?, handle)
+    }
+
+    pub fn load_bytes_for_path(&self, handle: &str, path: &std::path::Path) -> Result<Vec<u8>, String> {
+        let content = self.load_bytes(handle)?;
+        // A file that is gone has no canonical path any more, but its folder has.
+        let key = |path: &std::path::Path| crate::lock::normalize_lock_target("".as_ref(), path);
+        let wanted = key(path);
+        if !self.bound_paths(handle)?.iter().any(|bound| key(bound) == wanted) {
             return Err(format!("artifact {handle} is not bound to {}", path.display()));
         }
         Ok(content)

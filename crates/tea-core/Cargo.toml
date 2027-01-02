@@ -8,6 +8,7 @@ license-file.workspace = true
 tea-protocol = { path = "../tea-protocol" }
 tea-llm = { path = "../tea-llm" }
 tea-tools = { path = "../tea-tools" }
+tea-runner = { path = "../tea-runner" }
 tea-team = { path = "../tea-team" }
 tea-bus = { path = "../tea-bus" }
 tea-context = { path = "../tea-context" }
@@ -24,4 +25,5 @@ serde_json.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 tea-session = { path = "../tea-session" }

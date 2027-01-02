@@ -20,7 +20,8 @@ Tea 的桌面端，**全部用 Rust 编写**：`eframe / egui` + `glow`（OpenGL
 | `src/platform.rs` | 初始窗口放置（Windows 工作区 `SPI_GETWORKAREA` + DPI；其它平台回退）、Windows 11 圆角偏好（DWM corner preference）、Windows 系统 UI 语言 |
 | `src/rpc.rs` | sidecar 进程管理（stdin / stdout / stderr 线程 + `UiMsg` 通道）、后台 CLI 调用 |
 | `src/diff.rs` | 统一 diff → 结构化 JSON（Changes 视图）；`side_by_side(before, after)` 行级双边对齐（LCS + 大输入线性回退）与 `side_stats` |
-| `src/ui/changes.rs` | AI 改动双边对比标签页：Before / After 两栏（行号、+N/-M、增删着色、4000 行上限）、确认修改（`change_accept`）/ 撤销修改（`change_revert`）按钮、Accepted / Reverted 状态 |
+| `src/ui/changes.rs` | AI 改动双边对比标签页：Before / After 两栏（行号、+N/-M、增删着色、4000 行上限）、确认修改（`change_accept`）/ 撤销修改（`change_revert`）按钮、Accepted / Reverted 状态；同一文件的多次编辑显示为一项，撤销回到 AI 第一次改它之前；命令改过的文件也列出，只能确认，不能撤销 |
+| `src/ui/revert_confirm.rs` | 撤销会连带撤掉别的改动时（非 AI 改动、编辑器未保存文字）先弹出确认 |
 | `src/debug.rs` | 进程内 DAP 引擎：独立工作线程（tokio + `tea-dap`）持有 `DebugRegistry`（多会话、条件断点、实时断点同步、监视表达式），UI 读 JSON 快照；含 `tea-fake-dap` 端到端测试 |
 | `src/pricing.rs` | 模型参考价（CNY / 1M tokens）、上下文窗口、token / 耗时 / 费用格式化；单元测试 |
 | `src/reasoning.rs` | 推理强度挡位：只读发现本机 Codex 模型目录（`model_catalog_json` / `commandcode-models.json` / `models_cache.json` / `models.json`，mtime+size 失效缓存）读取每模型 `supported_reasoning_levels`；未知模型回退 `minimal/low/medium/high/xhigh/max/ultra/ultrahigh`；`effort_choices` / `effort_label`；单元测试 |
@@ -162,8 +163,8 @@ cargo xtask release-check                   # 全量门禁（含本 crate 测试
 
 ## 第五十轮（2026-12-30）：改动双边对比 + 互通总线 + 订阅 UI + 可停靠聊天 + 命令面板 / 用量环 / 审批 Diff
 
-- `src/ui/changes.rs`（新）+ `src/diff.rs::side_by_side`：Source Control 默认作用域「AI 改动」列出本会话 `file/changed`（未 accepted/reverted）的 AI 改动（工具标签 / 路径 / Pending），点击打开全宽 Diff 标签页（Before | After 两栏、行号、`+N/-M`、增删着色、4000 行上限）；「Confirm change」发 RPC `change_accept`，「Revert change」发 `change_revert`（撤销后重读 after 文本、重载打开的 FileBuf 并刷新 git 改动）；pre-image 经 `artifact_read` 取回并缓存；`Pending::{ChangeAccept, ChangeRevert, ArtifactRead}`。
-- 审批卡（`ui/overlays.rs` + `state.rs`）：`ApprovalRequest` 新增 `risk` / `diff`（解析 `approval_request` 记录的字段），显示风险药丸（low/medium/high/critical）与可着色滚动 Diff 预览；模态体可滚动以适配 1000×640。
+- `src/ui/changes.rs`（新）+ `src/diff.rs::side_by_side`：Source Control 默认作用域「AI 改动」列出本会话 `file/changed`（未 accepted/reverted）的 AI 改动（工具标签 / 路径 / Pending），点击打开全宽 Diff 标签页（Before | After 两栏、行号、`+N/-M`、增删着色、4000 行上限）；「Confirm change」发 RPC `change_accept`，「Revert change」发 `change_revert`（撤销后重读 after 文本、重载打开的 FileBuf 并刷新 git 改动；撤销回到 AI 第一次改该文件之前，含非 AI 改动时 RPC 返回 `other_changes`，确认后带 `force: true` 重发）；pre-image 经 `artifact_read` 取回并缓存；`Pending::{ChangeAccept, ChangeRevert, ArtifactRead}`。
+- 审批卡（`ui/overlays.rs` + `state.rs`）：`ApprovalRequest` 新增 `risk` / `diff`（解析 `approval_request` 记录的字段），显示风险药丸（low/medium/high/critical）与可着色滚动 Diff 预览；`rememberable=false` 或 `persistable=false` 时禁用对应的「本会话允许 / 总是允许」并说明原因；模态体可滚动以适配 1000×640。
 - 聊天面板可拖动停靠（`app.rs` / `settings.rs` / `ui/mod.rs` / `ui/chat.rs`）：`ChatDock{Main, Sidebar, Float}`、`chat_dock` / `chat_float` / `chat_sidebar_ratio` 持久化；顶栏左侧 20px 把手拖动 → 3 个投放区（侧边栏 / 主区域 / 底部浮动条）高亮；侧边栏上下分区（6px 分隔缝，双击复位 0.5）；浮动窗口 `Order::Middle` 可移动 / 可缩放；右键盘「Dock chat to sidebar / main area / Float chat」。
 - CLI 订阅（`tea_agents::subscription::detect_all` 后台线程 → `UiMsg::CliSubs`）：设置 → 模型与 API 新增「Local CLI subscriptions」卡片（Claude Code / Codex 版本与登录状态 + 「New session with …」→ Agents 新建表单预选 provider）；Agents 新建表单显示订阅提示。
 - 命令面板（新 `src/ui/palette.rs`）：`Ctrl+Shift+P` 居中浮层（输入框 + 最多 10 行、↑↓ Enter Esc、点击外部关闭），27 条命令（9 视图、4 设置页、新建对话 / 对话框、切换侧边栏、循环主题、调试窗口、外部终端、压缩、聊天停靠）。

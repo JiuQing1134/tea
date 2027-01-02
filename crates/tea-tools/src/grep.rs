@@ -1,10 +1,14 @@
 use crate::glob::{display_root, relative_display, walk_files};
+use crate::text_file::{decode, is_binary, Encoding};
 use crate::tool::*;
 use async_trait::async_trait;
 use serde_json::json;
+use std::io::Read;
 use tea_protocol::{ToolCall, ToolResult, ToolSpec};
 
 const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
+/// How much of a file is looked at to tell whether it is binary.
+const BINARY_CHECK_BYTES: u64 = 8192;
 const MAX_LINE_CHARS: usize = 500;
 const MAX_WALK_FILES: usize = 20_000;
 
@@ -270,6 +274,62 @@ fn scan_lines<F: FnMut(usize, &str) -> bool>(content: &str, matcher: &Matcher, m
     }
 }
 
+/// What a search found in one file.
+#[derive(Default)]
+struct Scanned {
+    /// As `path:line: text`.
+    matches: Vec<String>,
+    /// The file has more matches than asked for.
+    capped: bool,
+    not_searched: Option<NotSearched>,
+}
+
+/// Why a file that seems to hold text was not searched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NotSearched {
+    UnknownEncoding,
+    TooLarge,
+}
+
+/// The text of a file, or why it is not searched. `None` if it is binary or
+/// cannot be opened, which needs no mention.
+fn searchable_text(path: &std::path::Path, named: Option<Encoding>) -> Option<Result<String, NotSearched>> {
+    let too_large = std::fs::metadata(path).ok()?.len() > MAX_FILE_BYTES;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path).ok()?.take(if too_large { BINARY_CHECK_BYTES } else { MAX_FILE_BYTES }).read_to_end(&mut bytes).ok()?;
+    if !too_large {
+        if let Ok((text, _)) = decode(&bytes, named) {
+            return Some(Ok(text.into_owned()));
+        }
+    }
+    bytes.truncate(BINARY_CHECK_BYTES as usize);
+    (!is_binary(&bytes)).then_some(Err(if too_large { NotSearched::TooLarge } else { NotSearched::UnknownEncoding }))
+}
+
+/// Search one file for at most `max_matches` lines.
+fn scan_file_bounded(f: &std::path::Path, named: Option<Encoding>, display_root: &std::path::Path, matcher: &Matcher, max_matches: usize) -> Scanned {
+    let mut found = Scanned::default();
+    let content = match searchable_text(f, named) {
+        Some(Ok(content)) => content,
+        Some(Err(why)) => {
+            found.not_searched = Some(why);
+            return found;
+        }
+        None => return found,
+    };
+    let rel = relative_display(display_root, f);
+    scan_lines(&content, matcher, |i, line| {
+        if found.matches.len() >= max_matches {
+            found.capped = true;
+            return false;
+        }
+        let snippet: String = line.chars().take(MAX_LINE_CHARS).collect();
+        found.matches.push(format!("{rel}:{}: {snippet}", i + 1));
+        true
+    });
+    found
+}
+
 impl GrepTool {
     /// Implementation of the tool with an injectable walk cap (the public
     /// `execute` uses [`MAX_WALK_FILES`]; tests use a small cap).
@@ -308,32 +368,35 @@ impl GrepTool {
         }
         let display_root = display_root(&cwd_canon, &base_canon);
 
-        let (files, walk_truncated): (Vec<std::path::PathBuf>, bool) =
+        let (mut scan_files, walk_truncated): (Vec<std::path::PathBuf>, bool) =
             if base_canon.is_file() { (vec![base_canon.clone()], false) } else { walk_files(&base_canon, max_walk_files) };
+        let withheld = if ctx.workspace_contained { withhold_credentials(&mut scan_files, &cwd_canon, &base_canon) } else { Vec::new() };
+        let named = ctx.ledger.lock().map(|ledger| ledger.named_encodings().clone()).unwrap_or_default();
+        let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).clamp(1, 8);
+        let chunk_size = if scan_files.is_empty() { 1 } else { scan_files.len().div_ceil(workers) };
+        let scanned: Vec<(&std::path::PathBuf, Scanned)> = std::thread::scope(|scope| {
+            let handles: Vec<_> = scan_files
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    let (matcher, named) = (&matcher, &named);
+                    scope.spawn(move || {
+                        chunk.iter().map(|f| (f, scan_file_bounded(f, named.get(f).copied(), display_root, matcher, max_matches))).collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+        });
+        let not_searched =
+            |why: NotSearched| scanned.iter().filter(|(_, found)| found.not_searched == Some(why)).map(|(f, _)| f.to_path_buf()).collect::<Vec<_>>();
+        let (unknown, too_large) = (not_searched(NotSearched::UnknownEncoding), not_searched(NotSearched::TooLarge));
         let mut matches: Vec<String> = Vec::new();
         let mut hit_cap = false;
-        'files: for f in files {
-            let Ok(meta) = std::fs::metadata(&f) else {
-                continue;
-            };
-            if meta.len() > MAX_FILE_BYTES {
-                continue;
-            }
-            let Ok(content) = std::fs::read_to_string(&f) else {
-                continue; // binary or non-UTF8
-            };
-            let rel = relative_display(display_root, &f);
-            let stopped = scan_lines(&content, &matcher, |i, line| {
-                if matches.len() >= max_matches {
-                    hit_cap = true;
-                    return false;
-                }
-                let snippet: String = line.chars().take(MAX_LINE_CHARS).collect();
-                matches.push(format!("{rel}:{}: {snippet}", i + 1));
-                true
-            });
-            if stopped {
-                break 'files;
+        for (_, found) in scanned {
+            let room = max_matches.saturating_sub(matches.len());
+            hit_cap = found.capped || found.matches.len() > room;
+            matches.extend(found.matches.into_iter().take(room));
+            if hit_cap {
+                break;
             }
         }
         let mut out = if matches.is_empty() { format!("no matches for `{query}` under {base}") } else { matches.join("\n") };
@@ -343,10 +406,34 @@ impl GrepTool {
         if walk_truncated {
             out.push_str(&format!("\n[walk truncated at {max_walk_files} files; results may be incomplete — narrow path]"));
         }
+        for (files, why, advice) in [
+            (withheld, "may hold credentials", "pass one as `path` to ask for access"),
+            (unknown, "encoding not recognised", "they may still hold text"),
+            (too_large, "larger than 4 MB", "use a shell command for them"),
+        ] {
+            if !files.is_empty() {
+                let names = files.iter().take(5).map(|f| relative_display(display_root, f)).collect::<Vec<_>>().join(", ");
+                out.push_str(&format!("\n[not searched, {why}: {} file(s) such as {names}; {advice}]", files.len()));
+            }
+        }
         let mut r = ToolResult::ok(&call.id, out);
         r.truncated = hit_cap || walk_truncated;
         r
     }
+}
+
+/// Take files such as `.env` or `*.pem` out of a folder search. Opening them
+/// needs an approval, which the user gave only if `base` itself is such a path.
+fn withhold_credentials(files: &mut Vec<std::path::PathBuf>, workspace: &std::path::Path, base: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let secret = |path: &std::path::Path, root: &std::path::Path| {
+        path.strip_prefix(root).is_ok_and(|rel| rel.components().any(|c| tea_policy::holds_credentials(&c.as_os_str().to_string_lossy())))
+    };
+    if secret(base, workspace) {
+        return Vec::new();
+    }
+    let (withheld, searched) = std::mem::take(files).into_iter().partition(|file| secret(file, base));
+    *files = searched;
+    withheld
 }
 
 #[async_trait]
@@ -372,7 +459,13 @@ impl Tool for GrepTool {
     }
 
     async fn execute(&self, call: &ToolCall, ctx: &ToolCtx) -> ToolResult {
-        self.run(call, ctx, MAX_WALK_FILES)
+        let call = call.clone();
+        let ctx = ctx.clone();
+        let call_id = call.id.clone();
+        match tokio::task::spawn_blocking(move || GrepTool.run(&call, &ctx, MAX_WALK_FILES)).await {
+            Ok(result) => result,
+            Err(error) => ToolResult::error(&call_id, format!("grep task failed: {error}")),
+        }
     }
 }
 
@@ -411,6 +504,29 @@ mod tests {
         assert_eq!(r.status, tea_protocol::ToolStatus::Ok, "{}", r.preview);
         assert!(r.preview.contains("notes.txt:1: needle here"), "{}", r.preview);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn folder_searches_leave_out_files_with_credentials() {
+        let dir = std::env::temp_dir().join(format!("tea_grep_secrets_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("keys")).unwrap();
+        for file in [".env", ".env.example", "keys/server.pem", "notes.txt"] {
+            std::fs::write(dir.join(file), format!("TOKEN in {file}\n")).unwrap();
+        }
+        let grep = |path: &str| ToolCall { id: "g".into(), name: "grep".into(), arguments: json!({"query": "TOKEN", "path": path}) };
+        let ctx = ToolCtx::new(&dir, dir.join("artifacts"));
+        let r = GrepTool.execute(&grep("."), &ctx).await;
+        assert!(r.preview.contains("notes.txt:1") && r.preview.contains(".env.example:1"), "{}", r.preview);
+        assert!(!r.preview.contains(".env:1") && !r.preview.contains("server.pem:1"), "{}", r.preview);
+        assert!(r.preview.contains("2 file(s) such as .env, keys/server.pem"), "{}", r.preview);
+        // Named directly, the policy has already asked; full access never does.
+        let r = GrepTool.execute(&grep(".env"), &ctx).await;
+        assert!(r.preview.contains(".env:1: TOKEN"), "{}", r.preview);
+        let free = ToolCtx { workspace_contained: false, ..ctx };
+        let r = GrepTool.execute(&grep("."), &free).await;
+        assert!(r.preview.contains("keys/server.pem:1: TOKEN"), "{}", r.preview);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

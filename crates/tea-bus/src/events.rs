@@ -118,7 +118,7 @@ pub(crate) fn replay(bytes: &[u8]) -> Result<Projection, BusError> {
     Ok(proj)
 }
 
-fn apply(proj: &mut Projection, env: Envelope, line_no: usize) -> Result<(), BusError> {
+pub(crate) fn apply(proj: &mut Projection, env: Envelope, line_no: usize) -> Result<(), BusError> {
     let expected = proj.last_seq + 1;
     if env.seq != expected {
         return Err(BusError::Json(format!("bus.jsonl line {line_no}: expected seq {expected}, found {}", env.seq)));

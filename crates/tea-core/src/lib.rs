@@ -1,5 +1,6 @@
 pub mod approval;
 pub mod attempt;
+mod aux_model;
 pub mod budget;
 pub mod dispatch;
 pub mod env_triage;
@@ -7,9 +8,15 @@ pub mod hooks;
 pub mod injection;
 pub mod kernel;
 pub mod planner;
+mod repeat_guard;
 pub mod subagent;
+pub mod taint;
+mod tool_policy;
 pub mod trace;
+pub mod usage;
+mod verification;
 pub mod verifier;
+mod workspace_watch;
 
 pub use approval::{ApprovalDecision, ApprovalHandler, ApprovalRequest, AutoApprover, GrantSink};
 pub use attempt::AttemptLedger;
@@ -19,5 +26,7 @@ pub use hooks::{CommandHookRunner, HookEvent, HookOutcome, HookRunner, HookSpec}
 pub use kernel::{DeltaHook, RoleModels, RunConfig, RunOutcome, Runner, SYSTEM_PROMPT};
 pub use planner::{parse_plan, render_plan_message, Plan, Planner, PLANNER_SYSTEM_PROMPT};
 pub use subagent::{SubagentConfig, SubagentTool};
+pub use tea_context::compact::current_request;
 pub use tea_protocol::{count_diagnostics, DiagnosticCounts, DiagnosticsProvider, DiagnosticsReport, FileDiagnostic};
+pub use usage::{MeteredProvider, UsageCallback};
 pub use verifier::{parse_verdict, ProviderVerifier, Verifier, VerifyVerdict, VERIFIER_SYSTEM_PROMPT};

@@ -90,6 +90,32 @@ fn inv_b42_resolve_under_rejects_escapes_and_accepts_nested_relative_paths() {
     }
 }
 
+/// The editor shows the text and keeps the encoding when it saves.
+#[test]
+fn files_in_other_encodings_can_be_edited() {
+    let base = TempDir::new("encodings");
+    let root = base.path();
+    for (old, new) in
+        [(&b"// \xD6\xD0\xCE\xC4\r\n"[..], &b"// \xD6\xD0\xCE\xC4!\r\n"[..]), ("\u{feff}// 中文\r\n".as_bytes(), "\u{feff}// 中文!\r\n".as_bytes())]
+    {
+        fs::write(root.join("old.c"), old).unwrap();
+        assert_eq!(read_text(root, "old.c").unwrap().content, "// 中文\r\n");
+        assert_eq!(write_text(root, "old.c", "// 中文!\r\n").unwrap().bytes, new.len());
+        assert_eq!(fs::read(root.join("old.c")).unwrap(), new);
+    }
+    // UTF-16 without a mark: with zeros in between, this is valid UTF-8 too.
+    fs::write(root.join("old.h"), b"a\0 \x001\0\n\0").unwrap();
+    assert_eq!(read_text(root, "old.h").unwrap().content, "a 1\n");
+    write_text(root, "old.h", "a 2\n").unwrap();
+    assert_eq!(fs::read(root.join("old.h")).unwrap(), b"a\0 \x002\0\n\0");
+
+    let error = write_text(root, "old.c", "x")
+        .and_then(|_| fs::write(root.join("old.c"), b"\xD6\xD0").map_err(|e| e.to_string()))
+        .and_then(|()| write_text(root, "old.c", "😀"));
+    assert!(error.unwrap_err().contains("`😀` does not exist in GBK"));
+    assert_eq!(fs::read(root.join("old.c")).unwrap(), b"\xD6\xD0");
+}
+
 #[test]
 fn inv_b42_read_text_limits_truncation_and_errors() {
     let base = TempDir::new("b42-read");
@@ -100,11 +126,11 @@ fn inv_b42_read_text_limits_truncation_and_errors() {
     assert!(!r.truncated);
     assert_eq!(r.size, "hello 中文 😀\n".len() as u64);
 
-    // Non-UTF-8 file that is not truncated errors; a truncated one drops only
-    // the split sequence (never lossy-replaces).
-    let bad: Vec<u8> = vec![b'a', 0xFF, 0xFE, b'b'];
+    // A file that is no text errors; a truncated one drops only the split
+    // sequence (never lossy-replaces).
+    let bad: Vec<u8> = vec![b'a', 0xFF, 0, b'b'];
     fs::write(root.join("bad.bin"), &bad).unwrap();
-    assert!(read_text(root, "bad.bin").is_err(), "untruncated non-UTF-8 must error");
+    assert!(read_text(root, "bad.bin").is_err(), "binary files must error");
     let mut huge = vec![b'a'; MAX_READ_BYTES];
     huge.extend_from_slice(&[0xC3, 0xA9]); // é split by the limit: first byte at the end
     fs::write(root.join("huge.bin"), &huge).unwrap();
@@ -113,6 +139,11 @@ fn inv_b42_read_text_limits_truncation_and_errors() {
     assert_eq!(r.content.len(), MAX_READ_BYTES);
     assert_eq!(r.size, (MAX_READ_BYTES + 2) as u64);
     assert!(r.content.bytes().all(|b| b == b'a'), "split UTF-8 continuation byte must be dropped, not replaced");
+
+    // A large file in another encoding is cut between two characters, too.
+    fs::write(root.join("old.txt"), b"\xD6\xD0\xCE\xC4,".repeat(MAX_READ_BYTES / 4)).unwrap();
+    let r = read_text(root, "old.txt").unwrap();
+    assert!(r.truncated && r.content.starts_with("中文,中文,") && r.content.len() > MAX_READ_BYTES - 3, "{}", r.content.len());
 
     // write_text round-trip and size cap.
     let w = write_text(root, "nested/dir/out.txt", "content 中").unwrap();

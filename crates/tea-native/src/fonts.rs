@@ -122,9 +122,18 @@ struct LoadedFont {
     metrics: Option<VerticalMetrics>,
 }
 
+/// Windows may be installed on another drive than `C:`.
+fn on_system_drive(path: &str, system_root: Option<&str>) -> String {
+    match (path.strip_prefix("C:/Windows/"), system_root) {
+        (Some(font), Some(root)) => format!("{root}/{font}"),
+        _ => path.to_owned(),
+    }
+}
+
 fn load_font(fonts: &mut FontDefinitions, name: &str, candidates: &[(&str, u32)]) -> Option<LoadedFont> {
+    let system_root = std::env::var("SystemRoot").ok();
     for (path, index) in candidates {
-        if let Ok(bytes) = std::fs::read(path) {
+        if let Ok(bytes) = std::fs::read(on_system_drive(path, system_root.as_deref())) {
             let metrics = parse_vertical_metrics(&bytes, *index);
             // Leak the bytes once so a tweaked fallback copy can share them without
             // duplicating a large CJK font in memory (fonts live for the process anyway).
@@ -204,12 +213,16 @@ pub fn brand_family() -> FontFamily {
 }
 
 pub fn install(ctx: &egui::Context) {
+    ctx.set_fonts(definitions([MONO_CANDIDATES, CJK_CANDIDATES, HANGUL_CANDIDATES, BRAND_CANDIDATES]));
+}
+
+fn definitions([mono, ui, hangul, brand]: [&[(&str, u32)]; 4]) -> FontDefinitions {
     let mut fonts = FontDefinitions::default();
     // Primary mono first: the monospace CJK fallbacks below are aligned against its metrics.
-    let mono = load_font(&mut fonts, "tea-mono", MONO_CANDIDATES);
-    let ui = load_font(&mut fonts, "tea-ui", CJK_CANDIDATES);
+    let mono = load_font(&mut fonts, "tea-mono", mono);
+    let ui = load_font(&mut fonts, "tea-ui", ui);
     // Korean (Hangul) fallback: Microsoft YaHei / PingFang (SC) do not cover Hangul.
-    let hangul = load_font(&mut fonts, "tea-hangul", HANGUL_CANDIDATES);
+    let hangul = load_font(&mut fonts, "tea-hangul", hangul);
 
     if mono.is_some() {
         fonts.families.entry(FontFamily::Monospace).or_default().insert(0, "tea-mono".into());
@@ -235,17 +248,13 @@ pub fn install(ctx: &egui::Context) {
     }
 
     // Script-style wordmark family ("Tea"); falls back to the UI font when missing.
-    let mut brand_chain: Vec<String> = Vec::new();
-    if load_font(&mut fonts, "tea-brand", BRAND_CANDIDATES).is_some() {
-        brand_chain.push("tea-brand".into());
+    // It always exists, because egui panics on text in a family that it does not know.
+    let mut brand_chain = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
+    if load_font(&mut fonts, "tea-brand", brand).is_some() {
+        brand_chain.insert(0, "tea-brand".into());
     }
-    if ui.is_some() {
-        brand_chain.push("tea-ui".into());
-    }
-    if !brand_chain.is_empty() {
-        fonts.families.insert(brand_family(), brand_chain);
-    }
-    ctx.set_fonts(fonts);
+    fonts.families.insert(brand_family(), brand_chain);
+    fonts
 }
 
 #[cfg(test)]

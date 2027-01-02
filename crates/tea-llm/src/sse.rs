@@ -4,6 +4,9 @@ use serde_json::Value;
 /// Feed text chunks; returns `(event_name, data)` pairs when a blank line ends a frame.
 pub struct SseReader {
     buf: String,
+    /// Byte offset of the first unprocessed byte in `buf`. Consumed prefix is
+    /// drained ONCE per `feed` call instead of once per line (O(n²) -> O(n)).
+    pos: usize,
     event_name: String,
     data_lines: Vec<String>,
 }
@@ -16,15 +19,16 @@ impl Default for SseReader {
 
 impl SseReader {
     pub fn new() -> Self {
-        Self { buf: String::new(), event_name: String::new(), data_lines: Vec::new() }
+        Self { buf: String::new(), pos: 0, event_name: String::new(), data_lines: Vec::new() }
     }
 
     pub fn feed(&mut self, chunk: &str) -> Vec<(String, String)> {
         self.buf.push_str(chunk);
         let mut out = Vec::new();
-        while let Some(pos) = self.buf.find('\n') {
-            let line = self.buf[..pos].trim_end_matches('\r').to_string();
-            self.buf.drain(..pos + 1);
+        while let Some(rel) = self.buf[self.pos..].find('\n') {
+            let pos = self.pos + rel;
+            let line = self.buf[self.pos..pos].trim_end_matches('\r');
+            self.pos = pos + 1;
             if line.is_empty() {
                 if !self.event_name.is_empty() || !self.data_lines.is_empty() {
                     out.push((std::mem::take(&mut self.event_name), self.data_lines.join("\n")));
@@ -39,11 +43,26 @@ impl SseReader {
             }
             // comments (":") and id:/retry: are ignored
         }
+        if self.pos > 0 {
+            self.buf.drain(..self.pos);
+            self.pos = 0;
+        }
         out
     }
 
     /// Flush a trailing frame that was not terminated by a blank line.
     pub fn flush(&mut self) -> Option<(String, String)> {
+        // Include an unterminated final `data:`/`event:` line still in `buf`.
+        if self.pos < self.buf.len() {
+            let tail = self.buf[self.pos..].trim_end_matches('\r');
+            if let Some(rest) = tail.strip_prefix("event:") {
+                self.event_name = rest.trim().to_string();
+            } else if let Some(rest) = tail.strip_prefix("data:") {
+                self.data_lines.push(rest.strip_prefix(' ').unwrap_or(rest).to_string());
+            }
+            self.buf.clear();
+            self.pos = 0;
+        }
         if self.event_name.is_empty() && self.data_lines.is_empty() {
             return None;
         }
@@ -99,6 +118,23 @@ mod tests {
         let frames = r.feed(":2}\n\n");
         assert_eq!(frames.len(), 1);
         assert_eq!(frames[0].1, "{\"x\":2}");
+    }
+
+    #[test]
+    fn large_coalesced_chunk_and_unterminated_tail_are_exact() {
+        let mut input = String::new();
+        for i in 0..2_000 {
+            input.push_str(&format!("data: {{\"i\":{i}}}\n\n"));
+        }
+        let mut r = SseReader::new();
+        let frames = r.feed(&input);
+        assert_eq!(frames.len(), 2_000);
+        assert_eq!(frames[1999].1, "{\"i\":1999}");
+
+        let mut tail_reader = SseReader::new();
+        assert!(tail_reader.feed("data: {\"tail\":1}").is_empty());
+        assert_eq!(tail_reader.flush(), Some((String::new(), "{\"tail\":1}".to_string())));
+        assert!(tail_reader.flush().is_none(), "flush is idempotent after draining state");
     }
 
     #[test]

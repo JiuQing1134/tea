@@ -361,7 +361,7 @@ async fn execute_debug(call: &ToolCall, ctx: &ToolCtx) -> Result<String, String>
             if let Some(old) = ctx.debug.remove(&name) {
                 old.client.disconnect(true).await;
             }
-            let client = Arc::new(DapClient::spawn(&adapter_prog, &adapter_args)?);
+            let client = Arc::new(DapClient::spawn_restricted(&adapter_prog, &adapter_args)?);
             let adapter = adapter_id_for(&adapter_prog, &adapter_args);
             let bps = parse_breakpoints(args, ctx, Some(&program))?;
             let session = Arc::new(DebugSession::new(client.clone(), program_str.clone(), adapter.clone(), workdir.clone(), bps.clone()));
@@ -726,6 +726,26 @@ mod tests {
         let r = tool.execute(&call(json!({"action": "stack"})), &ctx).await;
         assert!(r.status.is_error());
         assert!(r.preview.contains("no debug session named `default`"), "{}", r.preview);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The debugged program inherits the environment of the adapter.
+    #[tokio::test]
+    async fn a_debugged_program_does_not_see_api_keys() {
+        let dir = std::env::temp_dir().join(format!("tea_debug_tool_env_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("prog.py"), "print('hi')\n").unwrap();
+        std::env::set_var("TEA_DEBUG_TEST_API_KEY", "not-a-real-key");
+        let ctx = ctx(&dir);
+        let launch = json!({"action": "launch", "program": "prog.py", "adapter": fake_adapter(), "breakpoints": [{"path": "prog.py", "line": 12}]});
+        let r = DebugTool.execute(&call(launch), &ctx).await;
+        assert_eq!(r.status, tea_protocol::ToolStatus::Ok, "{}", r.preview);
+        let r = DebugTool.execute(&call(json!({"action": "eval", "expression": "env:TEA_DEBUG_TEST_API_KEY"})), &ctx).await;
+        assert!(r.preview.ends_with("= unset"), "{}", r.preview);
+        let r = DebugTool.execute(&call(json!({"action": "eval", "expression": "env:PATH"})), &ctx).await;
+        assert!(!r.preview.ends_with("= unset"), "{}", r.preview);
+        DebugTool.execute(&call(json!({"action": "terminate"})), &ctx).await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -9,6 +9,7 @@
 //!
 //! Everything is deterministic: no random ids, no timestamps in L0–L2.
 
+use crate::text_file::read_text;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -167,7 +168,7 @@ pub fn discover_rules(cwd: &Path) -> Vec<(String, String)> {
 
     let mut out = Vec::new();
     for (label, path) in files {
-        if let Ok(content) = std::fs::read_to_string(&path) {
+        if let Ok(content) = read_text(&path) {
             let content = content.trim().to_string();
             if !content.is_empty() {
                 out.push((label, content));
@@ -183,7 +184,7 @@ pub fn discover_memory(cwd: &Path) -> Vec<(String, String)> {
     let mut out = Vec::new();
     if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
         let global = PathBuf::from(&home).join(".tea").join("MEMORY.md");
-        if let Ok(content) = std::fs::read_to_string(&global) {
+        if let Ok(content) = read_text(&global) {
             let content = content.trim().to_string();
             if !content.is_empty() {
                 out.push(("~/.tea/MEMORY.md".to_string(), content));
@@ -191,7 +192,7 @@ pub fn discover_memory(cwd: &Path) -> Vec<(String, String)> {
         }
     }
     let project = cwd.join(".tea").join("MEMORY.md");
-    if let Ok(content) = std::fs::read_to_string(&project) {
+    if let Ok(content) = read_text(&project) {
         let content = content.trim().to_string();
         if !content.is_empty() {
             out.push((project.display().to_string(), content));
@@ -385,7 +386,7 @@ fn cache_store_external(cwd: &Path, home: &Path, config_dir: &Path, trace: Trace
 }
 
 fn read_skill_in_dir(dir: &Path) -> Option<(String, String)> {
-    let content = std::fs::read_to_string(dir.join("SKILL.md")).ok()?;
+    let content = read_text(&dir.join("SKILL.md")).ok()?;
     let fallback = dir.file_name().and_then(|s| s.to_str()).unwrap_or("skill");
     Some(parse_skill_md(&content, fallback))
 }
@@ -1235,6 +1236,36 @@ mod tests {
         std::fs::write(mem_dir.join("MEMORY.md"), "project fact\n").unwrap();
         let mem = discover_memory(&root);
         assert!(mem.iter().any(|(label, content)| label.contains("MEMORY.md") && content == "project fact"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// On Chinese Windows, `echo … > AGENTS.md` writes UTF-16 in PowerShell and
+    /// GBK in a command prompt. Such files used to be ignored without a word.
+    #[test]
+    fn rules_memory_and_skills_are_read_in_any_encoding() {
+        let root = tmp("encodings");
+        let skill_dir = root.join(".tea/skills/make-tables");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        let gbk = |text: &str| encoding_rs::GBK.encode(text).0.into_owned();
+        let utf16: Vec<u8> = "\u{feff}提交前运行测试\r\n".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        // `echo … >> CLAUDE.md` has added a line in GBK to a file in UTF-8.
+        let mixed = ["用中文回答，注释用英文。\n".as_bytes(), &gbk("好\n")].concat();
+        for (name, bytes) in [
+            ("AGENTS.md", utf16),
+            ("CLAUDE.md", mixed),
+            (".tea/MEMORY.md", gbk("- 数据库在 5433 端口\n")),
+            (".tea/skills/make-tables/SKILL.md", gbk("---\nname: make-tables\ndescription: 把数据整理成表格\n---\n")),
+        ] {
+            std::fs::write(root.join(name), bytes).unwrap();
+        }
+        let rules = discover_rules(&root);
+        let rule = |name: &str| rules.iter().find(|(label, _)| *label == root.join(name).display().to_string()).map(|(_, text)| text.as_str());
+        assert_eq!(rule("AGENTS.md"), Some("提交前运行测试"));
+        assert!(rule("CLAUDE.md").is_some_and(|text| text.starts_with("用中文回答，注释用英文。\n")), "{rules:?}");
+        let memory = discover_memory(&root);
+        assert!(memory.iter().any(|(_, text)| text == "- 数据库在 5433 端口"), "{memory:?}");
+        let skills = discover_skills_in(&root, &root.join("cfg"));
+        assert!(skills.iter().any(|(_, description)| description == "把数据整理成表格"), "{skills:?}");
         let _ = std::fs::remove_dir_all(&root);
     }
 

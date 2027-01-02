@@ -7,15 +7,14 @@
 //! outer job that forbids nesting), `active()` is `false` and the shell tool
 //! falls back to `taskkill /T /F`.
 //!
-//! Unix: placeholder for the bwrap / Landlock / Seatbelt backends planned for
-//! Phase 5 follow-up; currently inactive (the shell tool kills the direct child
-//! and the process group leader on timeout). Interface contract for a future
-//! Unix backend: `attach(child)` must confine the spawned process before it
-//! runs user code (bwrap with `--ro-bind /usr`, bind workspace rw, `--unshare-net`
-//! when network is denied; Landlock ruleset on the child after fork; Seatbelt
-//! profile on macOS), report `active() == true` only when enforcement succeeded,
-//! and `terminate()` must kill every confined descendant.
+//! Unix: [`command`] starts a program under bubblewrap, Landlock or Seatbelt,
+//! which limit where it may write (see [`writable`]). What it has started is
+//! stopped by its process group.
 
+#[cfg(unix)]
+mod writable;
+
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Which OS sandbox backend this build uses for shell children.
@@ -29,15 +28,15 @@ pub enum SandboxBackend {
     /// not restricted. The process tree is still bounded by a Job Object.
     WindowsLowbox,
     /// Linux: command is wrapped in `bwrap` (read-only `/`, rw bind of the
-    /// workspace, private pid namespace, die-with-parent).
+    /// writable folders, private pid namespace, die-with-parent).
     LinuxBwrap,
     /// Linux: filesystem confinement via Landlock (unprivileged LSM, no
     /// user namespaces needed): read+execute everywhere, write only inside
-    /// the workspace, `/tmp`/`/var/tmp` and a few `/dev` nodes.
+    /// the writable folders, the temp dirs and a few `/dev` nodes.
     LinuxLandlock,
     /// macOS: command is wrapped in `/usr/bin/sandbox-exec` with a Seatbelt
-    /// profile (read-only outside the workspace, write only the workspace,
-    /// temp dirs and `/dev/null`).
+    /// profile (read-only outside the writable folders, temp dirs and
+    /// `/dev/null`).
     MacOsSeatbelt,
     /// No OS-enforced sandbox on this platform (honest fallback).
     None,
@@ -64,25 +63,38 @@ impl SandboxBackend {
                 "low-integrity restricted token: writes only inside the Low-labeled workspace + sandbox temp dir (harness .tea kept Medium), reads and network unrestricted, Job Object process-tree kill; env allowlist; opt-in via TEA_SANDBOX=lowbox"
             }
             SandboxBackend::LinuxBwrap => {
-                "bubblewrap: read-only rootfs, read-write workspace bind, private pid namespace, die-with-parent; network shared; env allowlist"
+                "bubblewrap: writes only inside the workspace, the data of its git repository, TMPDIR and CARGO_TARGET_DIR; private /tmp and pid namespace, die-with-parent; network shared; env allowlist"
             }
             SandboxBackend::LinuxLandlock => {
-                "Landlock LSM: read+execute everywhere, read-write only workspace + /tmp + /var/tmp + /dev/null-like nodes; no privilege needed; filesystem only (not a pid/network sandbox); env allowlist"
+                "Landlock LSM: writes only inside the workspace, the data of its git repository, TMPDIR, CARGO_TARGET_DIR, /tmp, /var/tmp, /dev/shm and /dev/null-like nodes; no privilege needed; filesystem only (not a pid/network sandbox); env allowlist"
             }
             SandboxBackend::MacOsSeatbelt => {
-                "Seatbelt (sandbox-exec): read-only outside the workspace, read-write workspace + temp dirs + /dev/null; network/process allowed; env allowlist"
+                "Seatbelt (sandbox-exec): writes only inside the workspace, the data of its git repository, temp dirs, CARGO_TARGET_DIR and /dev/null; network/process allowed; env allowlist"
             }
-            SandboxBackend::None => {
-                "no OS sandbox on this platform: env allowlist + best-effort process-group kill only (bwrap/Landlock/Seatbelt not implemented yet)"
-            }
+            SandboxBackend::None => "commands can write everywhere that you can; env allowlist + process-group kill only",
         }
     }
 }
 
+/// Why commands run without a sandbox on a Linux host, and what can be done
+/// about it. `None` if they are confined, or if the user has chosen this.
+pub fn advice() -> Option<String> {
+    if !cfg!(target_os = "linux") || sandbox_mode_from_env() != SandboxMode::Auto || backend() != SandboxBackend::None {
+        return None;
+    }
+    let landlock = if landlock_supported() {
+        "before Linux 5.19, Landlock also stops `cargo` and others from moving files between folders (TEA_SANDBOX=landlock uses it nevertheless)"
+    } else {
+        "this system has no Landlock"
+    };
+    let bwrap = if find_bwrap().is_some() { "`bwrap` is installed, but this system does not let it run" } else { "install `bubblewrap` to limit them" };
+    Some(format!("commands can write everywhere that you can: {landlock}; {bwrap}"))
+}
+
 /// Preferred sandbox mode for shell commands. `TEA_SANDBOX` overrides the
 /// automatic choice: `bwrap`, `landlock`, `seatbelt`, `lowbox` (Windows write
-/// jail), `none`/`off`, or unset = `auto` (bwrap on Linux when installed, else
-/// Landlock; Seatbelt on macOS; Job Object only on Windows).
+/// jail), `none`/`off`, or unset = `auto` (bwrap on Linux where it works, else
+/// Landlock from Linux 5.19; Seatbelt on macOS; Job Object only on Windows).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SandboxMode {
     Auto,
@@ -133,9 +145,9 @@ pub fn backend_for_mode(mode: SandboxMode) -> SandboxBackend {
             }
             SandboxMode::Seatbelt | SandboxMode::Lowbox => SandboxBackend::None,
             SandboxMode::Auto => {
-                if find_bwrap().is_some() {
+                if bwrap_works() {
                     SandboxBackend::LinuxBwrap
-                } else if landlock_supported() {
+                } else if landlock_allows_moves() {
                     SandboxBackend::LinuxLandlock
                 } else {
                     SandboxBackend::None
@@ -179,63 +191,92 @@ pub fn mode_supported(mode: SandboxMode) -> bool {
 }
 
 /// Locate `bwrap` on PATH (Linux bubblewrap backend).
-pub fn find_bwrap() -> Option<std::path::PathBuf> {
+pub fn find_bwrap() -> Option<PathBuf> {
     tea_runner::find_on_path("bwrap")
 }
 
-/// Launch plan for a shell command: run the platform shell directly, or wrap
-/// it in bubblewrap.
+/// Whether the installed `bwrap` can confine a command. Many containers and
+/// Ubuntu 24.04 do not let it create the namespaces that it needs, and then
+/// every command would fail. Tried once for each `bwrap` that is found.
+fn bwrap_works() -> bool {
+    static TRIED: std::sync::Mutex<Option<(PathBuf, bool)>> = std::sync::Mutex::new(None);
+    let Some(bwrap) = find_bwrap() else { return false };
+    let mut tried = TRIED.lock().unwrap_or_else(|broken| broken.into_inner());
+    if let Some((_, works)) = tried.as_ref().filter(|(known, _)| *known == bwrap) {
+        return *works;
+    }
+    let LaunchPlan::Wrapped { args, .. } = bwrap_launch("true", &[], Path::new("/"), &[]) else { return false };
+    let quiet = std::process::Stdio::null;
+    let works = std::process::Command::new(&bwrap).args(args).stdin(quiet()).stdout(quiet()).stderr(quiet()).status().is_ok_and(|status| status.success());
+    *tried = Some((bwrap, works));
+    works
+}
+
+/// How to start a program: directly, or wrapped in the program of a sandbox.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LaunchPlan {
     Direct,
     Wrapped { program: String, args: Vec<String> },
 }
 
-/// Build the bubblewrap launch plan for `command` running in `workspace`:
-/// read-only bind of `/`, writable bind of the workspace at the same path,
-/// fresh `/dev`, `/proc`, tmpfs `/tmp`, private pid namespace and
-/// `--die-with-parent`. Pure function (unit-testable on any host); the shell
-/// tool uses it on Linux when `bwrap` is on PATH.
-pub fn bwrap_launch(command: &str, workspace: &std::path::Path) -> LaunchPlan {
-    bwrap_launch_argv("sh", &["-c".to_string(), command.to_string()], workspace)
+/// `program` with `args`, running in `cwd` under the sandbox that `mode`
+/// selects on this host, or without one.
+#[cfg(unix)]
+pub(crate) fn command(program: &str, args: &[String], cwd: &Path, workspace: &Path, mode: SandboxMode) -> tokio::process::Command {
+    let backend = backend_for_mode(mode);
+    let plan = match backend {
+        SandboxBackend::LinuxBwrap => bwrap_launch(program, args, cwd, &writable::folders(workspace, cwd)),
+        SandboxBackend::MacOsSeatbelt => seatbelt_launch(program, args, &writable::folders(workspace, cwd)),
+        _ => LaunchPlan::Direct,
+    };
+    let (program, args) = match plan {
+        LaunchPlan::Direct => (program.to_string(), args.to_vec()),
+        LaunchPlan::Wrapped { program, args } => (program, args),
+    };
+    let mut command = tokio::process::Command::new(program);
+    command.args(args);
+    if backend == SandboxBackend::LinuxLandlock {
+        let writable = writable::folders(workspace, cwd);
+        // SAFETY: the closure runs in the forked child before exec and only
+        // creates a Landlock ruleset that restricts this child.
+        unsafe {
+            command.pre_exec(move || landlock_restrict_fs(&writable));
+        }
+    }
+    command
 }
 
-/// Build a bubblewrap launch plan for an already-tokenized program and args.
-/// `verify` uses this path so its commands never need an extra shell round-trip.
-pub fn bwrap_launch_argv(program: &str, program_args: &[String], workspace: &std::path::Path) -> LaunchPlan {
-    let ws = workspace.to_string_lossy().to_string();
-    let mut args = vec![
-        "--die-with-parent".to_string(),
-        "--new-session".to_string(),
-        "--unshare-pid".to_string(),
-        "--ro-bind".to_string(),
-        "/".to_string(),
-        "/".to_string(),
-        "--dev".to_string(),
-        "/dev".to_string(),
-        "--proc".to_string(),
-        "/proc".to_string(),
-        "--tmpfs".to_string(),
-        "/tmp".to_string(),
-        "--bind".to_string(),
-        ws.clone(),
-        ws.clone(),
-        "--chdir".to_string(),
-        ws,
-        "--".to_string(),
-        program.to_string(),
-    ];
+/// `program` under bubblewrap: everything is read-only except the `writable`
+/// folders, with fresh `/dev`, `/proc` and `/tmp`, in a pid namespace of its
+/// own, and it ends when Tea does.
+pub fn bwrap_launch(program: &str, program_args: &[String], cwd: &Path, writable: &[PathBuf]) -> LaunchPlan {
+    let mut args: Vec<String> = ["--die-with-parent", "--new-session", "--unshare-pid", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"]
+        .into_iter()
+        .chain(["--tmpfs", "/tmp"])
+        .map(str::to_string)
+        .collect();
+    for folder in writable {
+        let folder = folder.to_string_lossy().into_owned();
+        args.extend(["--bind".to_string(), folder.clone(), folder]);
+    }
+    args.extend(["--chdir".to_string(), cwd.to_string_lossy().into_owned(), "--".to_string(), program.to_string()]);
     args.extend(program_args.iter().cloned());
     LaunchPlan::Wrapped { program: "bwrap".to_string(), args }
 }
 
-/// Whether the running Linux kernel enforces Landlock. Probed by creating an
-/// empty ABI-v1 read-only ruleset in strict mode (no restriction is applied to
-/// this process; the ruleset file descriptor is simply dropped).
+/// Whether this kernel enforces a Landlock ruleset with these rights. Creating
+/// the ruleset does not restrict this process.
+#[cfg(target_os = "linux")]
+fn landlock_handles(access: landlock::BitFlags<landlock::AccessFs>) -> bool {
+    use landlock::{CompatLevel, Compatible, Ruleset, RulesetAttr};
+    Ruleset::default().set_compatibility(CompatLevel::HardRequirement).handle_access(access).and_then(|r| r.create()).is_ok()
+}
+
+/// Whether the running Linux kernel enforces Landlock.
 #[cfg(target_os = "linux")]
 pub fn landlock_supported() -> bool {
-    use landlock::{AccessFs, CompatLevel, Compatible, Ruleset, RulesetAttr, ABI};
-    Ruleset::default().set_compatibility(CompatLevel::HardRequirement).handle_access(AccessFs::from_read(ABI::V1)).and_then(|r| r.create()).is_ok()
+    use landlock::{AccessFs, ABI};
+    landlock_handles(AccessFs::from_read(ABI::V1))
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -243,31 +284,40 @@ pub fn landlock_supported() -> bool {
     false
 }
 
-/// Restrict the calling thread (and every child it spawns) with a Landlock
-/// filesystem ruleset: read+execute everywhere, read-write only the workspace,
-/// the temp dirs and a few `/dev` character devices. Irreversible; intended to
-/// be called in a child's `pre_exec` hook or in a dedicated helper process.
-/// Uses only ABI v3 access rights (Landlock ABI 3 = Linux 6.2+; older kernels
-/// get a best-effort subset of the requested rights).
+/// Whether confined programs can move and link files from one folder to
+/// another, which `rustc` does for every crate. The first version of Landlock
+/// (Linux 5.13 to 5.18) refuses that, whatever the rules say.
 #[cfg(target_os = "linux")]
-pub fn landlock_restrict_fs(workspace: &std::path::Path) -> std::io::Result<()> {
+fn landlock_allows_moves() -> bool {
+    landlock_handles(landlock::AccessFs::Refer.into())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn landlock_allows_moves() -> bool {
+    false
+}
+
+/// Restrict the calling thread (and every child it spawns) with a Landlock
+/// filesystem ruleset: read+execute everywhere, read-write only the `writable`
+/// folders, the temp dirs and a few `/dev` character devices. Irreversible;
+/// intended to be called in a child's `pre_exec` hook or in a dedicated helper
+/// process. Uses only ABI v3 access rights (Landlock ABI 3 = Linux 6.2+; older
+/// kernels get a best-effort subset of the requested rights).
+#[cfg(target_os = "linux")]
+pub fn landlock_restrict_fs(writable: &[PathBuf]) -> std::io::Result<()> {
     use landlock::{path_beneath_rules, Access, AccessFs, Ruleset, RulesetAttr, RulesetCreatedAttr, ABI};
     fn io_err(e: impl std::fmt::Display) -> std::io::Error {
         std::io::Error::other(e.to_string())
     }
-    let ws = std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
     let abi = ABI::V3;
     let read = AccessFs::from_read(abi);
     let all = AccessFs::from_all(abi);
     let file_rw = AccessFs::ReadFile | AccessFs::WriteFile | AccessFs::Truncate;
 
-    let mut rw_paths: Vec<std::path::PathBuf> = vec![ws];
-    for p in ["/tmp", "/var/tmp"] {
-        let pb = std::path::PathBuf::from(p);
-        if pb.exists() {
-            rw_paths.push(pb);
-        }
-    }
+    // `/dev/shm` holds the shared memory and semaphores of programs that
+    // consist of several processes.
+    let temporary = ["/tmp", "/var/tmp", "/dev/shm"].map(Path::new).into_iter().filter(|dir| dir.exists());
+    let rw_paths: Vec<&Path> = writable.iter().map(PathBuf::as_path).chain(temporary).collect();
     let dev_paths: Vec<&str> = vec!["/dev/null", "/dev/zero", "/dev/full", "/dev/urandom", "/dev/random", "/dev/tty"];
 
     let ruleset = Ruleset::default()
@@ -278,7 +328,7 @@ pub fn landlock_restrict_fs(workspace: &std::path::Path) -> std::io::Result<()> 
         // Read + execute everywhere (read-only root, like the bwrap bind).
         .add_rules(path_beneath_rules(std::iter::once("/"), read))
         .map_err(io_err)?
-        // Full filesystem access inside the workspace and temp dirs.
+        // Full filesystem access inside the writable folders and temp dirs.
         .add_rules(path_beneath_rules(rw_paths.iter(), all))
         .map_err(io_err)?
         // Writing to the standard character devices (null/zero/urandom/...).
@@ -291,7 +341,7 @@ pub fn landlock_restrict_fs(workspace: &std::path::Path) -> std::io::Result<()> 
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn landlock_restrict_fs(_workspace: &std::path::Path) -> std::io::Result<()> {
+pub fn landlock_restrict_fs(_writable: &[PathBuf]) -> std::io::Result<()> {
     Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "Landlock is only available on Linux"))
 }
 
@@ -300,12 +350,12 @@ fn sbpl_escape(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
-/// Build a macOS Seatbelt (SBPL) profile for `workspace`: deny by default,
-/// allow process execution, reads everywhere, writes only inside the
-/// workspace, the per-user / system temp dirs and `/dev/null`-like devices;
-/// network is shared (same policy as the Linux bwrap wrapper).
-pub fn seatbelt_profile(workspace: &std::path::Path) -> String {
-    let ws = sbpl_escape(&workspace.to_string_lossy());
+/// Build a macOS Seatbelt (SBPL) profile: deny by default, allow process
+/// execution, reads everywhere, writes only inside the `writable` folders, the
+/// per-user / system temp dirs and `/dev/null`-like devices; network is shared
+/// (same policy as the Linux bwrap wrapper).
+pub fn seatbelt_profile(writable: &[PathBuf]) -> String {
+    let writable: String = writable.iter().map(|folder| format!(" (subpath \"{}\")", sbpl_escape(&folder.to_string_lossy()))).collect();
     format!(
         "(version 1)\n\
 (deny default)\n\
@@ -314,14 +364,14 @@ pub fn seatbelt_profile(workspace: &std::path::Path) -> String {
 (allow mach-lookup)\n\
 (allow file-read*)\n\
 (allow network*)\n\
-(allow file-write* (subpath \"/private/tmp\") (subpath \"/private/var/folders\") (subpath \"/private/dev\") (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/tty\") (subpath \"{ws}\"))\n"
+(allow file-write* (subpath \"/private/tmp\") (subpath \"/private/var/folders\") (subpath \"/private/dev\") (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/tty\"){writable})\n"
     )
 }
 
 /// Launch plan for running `program args...` under Seatbelt on macOS:
 /// `/usr/bin/sandbox-exec -p <profile> <program> <args...>`.
-pub fn seatbelt_launch(program: &str, args: &[String], workspace: &std::path::Path) -> LaunchPlan {
-    let profile = seatbelt_profile(workspace);
+pub fn seatbelt_launch(program: &str, args: &[String], writable: &[PathBuf]) -> LaunchPlan {
+    let profile = seatbelt_profile(writable);
     let mut full = vec!["-p".to_string(), profile, program.to_string()];
     full.extend(args.iter().cloned());
     LaunchPlan::Wrapped { program: "/usr/bin/sandbox-exec".to_string(), args: full }
@@ -689,22 +739,21 @@ mod tests {
 
     #[test]
     fn bwrap_launch_binds_workspace_readwrite_over_readonly_root() {
-        let ws = std::path::Path::new("/home/user/project");
-        match bwrap_launch("echo hi && ls", ws) {
+        let writable = ["/home/user/.git", "/home/user/project"].map(PathBuf::from);
+        match bwrap_launch("sh", &["-c".to_string(), "echo hi && ls".to_string()], Path::new("/home/user/project/src"), &writable) {
             LaunchPlan::Wrapped { program, args } => {
                 assert_eq!(program, "bwrap");
                 let joined = args.join(" ");
                 assert!(joined.contains("--ro-bind / /"), "{joined}");
-                assert!(joined.contains("--bind /home/user/project /home/user/project"), "{joined}");
-                assert!(joined.contains("--chdir /home/user/project"), "{joined}");
+                assert!(joined.contains("--bind /home/user/.git /home/user/.git --bind /home/user/project /home/user/project"), "{joined}");
+                assert!(joined.contains("--chdir /home/user/project/src"), "{joined}");
                 assert!(joined.contains("--die-with-parent"), "{joined}");
                 assert!(joined.contains("--unshare-pid"), "{joined}");
                 assert!(joined.contains("--proc /proc"), "{joined}");
                 assert!(joined.ends_with("-- sh -c echo hi && ls"), "{joined}");
-                // workspace bind must come after the read-only root bind
-                let ro = args.iter().position(|a| a == "--ro-bind").unwrap();
-                let rw = args.iter().rposition(|a| a == "--bind").unwrap();
-                assert!(rw > ro);
+                // The writable folders come after what would hide them.
+                let first = args.iter().position(|a| a == "--bind").unwrap();
+                assert!(["--ro-bind", "--tmpfs"].iter().all(|other| args.iter().rposition(|a| a == other).unwrap() < first), "{joined}");
             }
             other => panic!("expected wrapped plan, got {other:?}"),
         }
@@ -724,14 +773,13 @@ mod tests {
 
     #[test]
     fn seatbelt_profile_confines_writes_and_escapes_the_workspace() {
-        let ws = std::path::Path::new("/Users/me/My \"Proj\"\\work");
-        let profile = seatbelt_profile(ws);
+        let profile = seatbelt_profile(&["/Users/me/My \"Proj\"\\work", "/Users/me/.git"].map(PathBuf::from));
         assert!(profile.starts_with("(version 1)"), "{profile}");
         assert!(profile.contains("(deny default)"), "{profile}");
         assert!(profile.contains("(allow file-read*)"), "{profile}");
         assert!(profile.contains("(allow process*)"), "{profile}");
         // Quotes and backslashes are escaped inside the SBPL literal.
-        assert!(profile.contains(r#"(subpath "/Users/me/My \"Proj\"\\work")"#), "{profile}");
+        assert!(profile.contains(r#"(subpath "/Users/me/My \"Proj\"\\work") (subpath "/Users/me/.git"))"#), "{profile}");
         // Writes are limited to the workspace + temp dirs + the standard devices.
         let write_line = profile.lines().find(|l| l.starts_with("(allow file-write*")).unwrap();
         assert!(write_line.contains(r#"(subpath "/private/tmp")"#), "{write_line}");
@@ -741,8 +789,7 @@ mod tests {
 
     #[test]
     fn seatbelt_launch_wraps_program_with_sandbox_exec() {
-        let ws = std::path::Path::new("/Users/me/project");
-        match seatbelt_launch("sh", &["-c".to_string(), "echo hi".to_string()], ws) {
+        match seatbelt_launch("sh", &["-c".to_string(), "echo hi".to_string()], &["/Users/me/project".into()]) {
             LaunchPlan::Wrapped { program, args } => {
                 assert_eq!(program, "/usr/bin/sandbox-exec");
                 assert_eq!(args[0], "-p");
@@ -763,7 +810,7 @@ mod tests {
         // backend(); on non-Linux hosts landlock is never reported.
         if !cfg!(target_os = "linux") {
             assert!(!landlock_supported());
-            assert!(landlock_restrict_fs(std::path::Path::new(".")).is_err());
+            assert!(landlock_restrict_fs(&[".".into()]).is_err());
         }
     }
 }

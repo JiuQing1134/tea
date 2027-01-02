@@ -15,10 +15,10 @@ use crate::model::{TraceRecord, TraceSource};
 use crate::time::now_ms;
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 /// Name of the per-session trace file inside the session directory.
 pub const TRACE_FILE_NAME: &str = "trace.jsonl";
@@ -74,6 +74,15 @@ pub fn append_record(dir: &Path, record: &TraceRecord) -> io::Result<TraceRecord
 pub fn append_record_in_place(dir: &Path, record: &mut TraceRecord) -> io::Result<()> {
     let path = trace_path(dir);
     let mut cache = APPEND_CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let now = Instant::now();
+    if cache.len() >= 64 {
+        cache.retain(|_, entry| now.duration_since(entry.last_used) < Duration::from_secs(60));
+    }
+    if cache.len() >= 256 && !cache.contains_key(&path) {
+        if let Some(oldest) = cache.iter().min_by_key(|(_, entry)| entry.last_used).map(|(key, _)| key.clone()) {
+            cache.remove(&oldest);
+        }
+    }
     // Fast path: the previous append through this API recorded the file's
     // length/mtime, the next sequence number and an open append handle, so this
     // append is O(record) instead of re-reading and re-parsing the whole
@@ -91,14 +100,14 @@ pub fn append_record_in_place(dir: &Path, record: &mut TraceRecord) -> io::Resul
             entry.modified = fs::metadata(&path).ok().and_then(|m| m.modified().ok());
             entry.next_seq = seq.saturating_add(1);
             entry.needs_newline = false;
+            entry.last_used = now;
             return Ok(());
         }
         cache.remove(&path);
     }
     // Cold path (first append in this process, or the file changed under us):
-    // read the existing records once to continue `seq` after the highest one.
-    let (existing, needs_newline) = read_trace_file(dir)?;
-    let seq = next_seq_for(&existing);
+    // stream existing lines to continue `seq` without retaining all TraceRecords.
+    let (seq, needs_newline) = scan_trace_meta(&path)?;
     record.seq = seq;
     let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
     let written = write_line_to(&mut file, record, needs_newline)?;
@@ -111,6 +120,7 @@ pub fn append_record_in_place(dir: &Path, record: &mut TraceRecord) -> io::Resul
             modified: meta.and_then(|m| m.modified().ok()),
             next_seq: seq.saturating_add(1),
             needs_newline: false,
+            last_used: now,
         },
     );
     Ok(())
@@ -125,6 +135,7 @@ struct AppendState {
     modified: Option<SystemTime>,
     next_seq: u64,
     needs_newline: bool,
+    last_used: Instant,
 }
 
 static APPEND_CACHE: LazyLock<Mutex<HashMap<PathBuf, AppendState>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -166,8 +177,8 @@ impl TraceLog {
     /// after the highest existing record.
     pub fn open(dir: impl Into<PathBuf>, session_id: impl Into<String>, source: TraceSource) -> io::Result<Self> {
         let dir = dir.into();
-        let (existing, needs_newline) = read_trace_file(&dir)?;
-        Ok(Self { dir, session_id: session_id.into(), source, next_seq: next_seq_for(&existing), needs_newline })
+        let (next_seq, needs_newline) = scan_trace_meta(&trace_path(&dir))?;
+        Ok(Self { dir, session_id: session_id.into(), source, next_seq, needs_newline })
     }
 
     /// Session directory this log writes to.
@@ -245,9 +256,47 @@ pub fn load_tea_session_trace(session_dir: &Path) -> io::Result<Vec<TraceRecord>
     Ok(Vec::new())
 }
 
-fn next_seq_for(existing: &[TraceRecord]) -> u64 {
-    let highest = existing.iter().map(|r| r.seq).max().unwrap_or(0);
-    highest.max(existing.len() as u64).saturating_add(1)
+/// Stream existing lines to compute `(next_seq, needs_newline)` with the exact
+/// same acceptance rule as `parse_records_bytes`, but retaining only one line
+/// at a time instead of the entire unbounded trace in memory.
+fn scan_trace_meta(path: &Path) -> io::Result<(u64, bool)> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok((1, false)),
+        Err(error) => return Err(error),
+    };
+    let mut reader = BufReader::new(file);
+    let mut line = Vec::new();
+    let mut highest = 0u64;
+    let mut count = 0u64;
+    let mut saw_any = false;
+    let mut last_byte = 0u8;
+    loop {
+        line.clear();
+        let n = reader.read_until(b'\n', &mut line)?;
+        if n == 0 {
+            break;
+        }
+        saw_any = true;
+        last_byte = line[line.len() - 1];
+        let mut start = 0usize;
+        let mut end = line.len();
+        while start < end && line[start].is_ascii_whitespace() {
+            start += 1;
+        }
+        while end > start && line[end - 1].is_ascii_whitespace() {
+            end -= 1;
+        }
+        if start == end {
+            continue;
+        }
+        if let Ok(record) = serde_json::from_slice::<TraceRecord>(&line[start..end]) {
+            highest = highest.max(record.seq);
+            count += 1;
+        }
+    }
+    let needs_newline = saw_any && last_byte != b'\n';
+    Ok((highest.max(count).saturating_add(1), needs_newline))
 }
 
 /// Read the trace file, also reporting whether it ends in a torn line that

@@ -1,6 +1,6 @@
 //! Property tests for private shell helpers:
 //! - BUG-009 `decode_console_output` (UTF-8 pass-through, GBK decode, no PUA)
-//! - BUG-057 `ENV_ALLOWLIST` / `env_is_allowed` / `filtered_env`
+//! - BUG-057 the shared environment allowlist (`tea_runner::env`)
 //! - BUG-127 `build_shell_command_with` verbatim command passing (no MSVC escaping)
 //!
 //! Declared from `shell.rs` as `#[cfg(test)] #[path = "shell_props.rs"] mod props;`.
@@ -293,11 +293,9 @@ proptest! {
         let args: Vec<String> = std_cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
         if cfg!(windows) {
             prop_assert!(program == "cmd" || program == "cmd.exe", "program={program:?}");
-            // raw_arg("/C") + raw_arg(command): the args vector exposes the raw
-            // values verbatim, with no escaping added to the command.
-            prop_assert_eq!(args.len(), 2, "args={:?}", args);
-            prop_assert_eq!(&args[0], "/C");
-            prop_assert_eq!(&args[1], &command, "command must be passed verbatim as one raw arg");
+            // One raw argument: with `/S`, cmd.exe removes the outer quotes and
+            // nothing else, and nothing in the command is escaped.
+            prop_assert_eq!(args, vec![format!("/S /C \"{command}\"")]);
         } else {
             prop_assert_eq!(program, "sh");
             prop_assert_eq!(args, vec!["-c".to_string(), command.clone()]);

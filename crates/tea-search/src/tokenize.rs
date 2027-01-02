@@ -240,9 +240,10 @@ pub fn query_tokens(query: &str) -> Vec<String> {
 /// Posting keys to look up for one query token (already lowercase, as
 /// returned by [`query_tokens`]).
 ///
-/// - 1 char: `[w:<token>]` — callers must treat single-char tokens as scan
-///   fallback because substring matches inside longer lexemes are not indexed
-///   by `w:` terms.
+/// - 1 char: `[w:<token>]` — the exact one-char whole word only. Occurrences
+///   inside longer lexemes are covered by the `b:` bigrams containing the
+///   character; the session index plans single-char tokens as `w:` plus every
+///   containing bigram itself (callers without that plan must scan).
 /// - 2 chars: `[w:<token>, b:<token>]` — union (whole word or char bigram).
 /// - 3+ chars: the deduplicated list of `t:<c1><c2><c3>` trigram keys, which
 ///   must all be present (intersection).

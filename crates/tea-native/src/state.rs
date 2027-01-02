@@ -90,6 +90,8 @@ pub struct ApprovalRequest {
     pub reason: String,
     pub preview: String,
     pub rememberable: bool,
+    /// False when "always" would last for this session only.
+    pub persistable: bool,
     pub task_id: Option<String>,
     /// Optional risk level of the requested action: `"low"` | `"medium"` | `"high"` | `"critical"`.
     pub risk: Option<String>,
@@ -850,6 +852,7 @@ impl ChatState {
                     reason: obj.get("reason").and_then(|v| v.as_str()).unwrap_or("").to_string(),
                     preview: obj.get("preview").and_then(|v| v.as_str()).unwrap_or("").to_string(),
                     rememberable: obj.get("rememberable").and_then(|v| v.as_bool()).unwrap_or(true),
+                    persistable: obj.get("persistable").and_then(|v| v.as_bool()).unwrap_or(true),
                     task_id: obj.get("task_id").and_then(|v| v.as_str()).map(str::to_string),
                     risk: obj.get("risk").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_string),
                     diff: obj.get("diff").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_string),
@@ -927,6 +930,10 @@ impl ChatState {
                         }
                         _ => {}
                     }
+                    return;
+                }
+                // `NativeApp` tells about these, or asks.
+                if matches!(cmd, "change_revert" | "compact") {
                     return;
                 }
                 let msg = obj.get("error").and_then(|v| v.as_str()).unwrap_or("");
@@ -1020,19 +1027,16 @@ impl ChatState {
             }
             "message/assistant" => {
                 let blocks = d.get("blocks").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-                let mut text = String::new();
-                let mut reasoning = String::new();
-                for b in &blocks {
-                    match b.get("type").and_then(|v| v.as_str()) {
-                        Some("text") => text.push_str(&jstr(b.get("text").unwrap_or(&Value::Null))),
-                        Some("reasoning") => reasoning.push_str(&jstr(b.get("text").unwrap_or(&Value::Null))),
-                        Some("tool_call") => {
-                            if let Some(id) = b.get("id").and_then(|v| v.as_str()) {
-                                let name = b.get("name").and_then(|v| v.as_str()).unwrap_or("tool").to_string();
-                                self.tool_names.insert(id.to_string(), name);
-                            }
-                        }
-                        _ => {}
+                // A reply may think and speak several times.
+                let paragraphs = |kind: &str| {
+                    let parts = blocks.iter().filter(|b| b["type"] == kind).filter_map(|b| b["text"].as_str());
+                    parts.filter(|text| !text.is_empty()).collect::<Vec<_>>().join("\n\n")
+                };
+                let (text, reasoning) = (paragraphs("text"), paragraphs("reasoning"));
+                for b in blocks.iter().filter(|b| b["type"] == "tool_call") {
+                    if let Some(id) = b.get("id").and_then(|v| v.as_str()) {
+                        let name = b.get("name").and_then(|v| v.as_str()).unwrap_or("tool").to_string();
+                        self.tool_names.insert(id.to_string(), name);
                     }
                 }
                 if !text.trim().is_empty() || !reasoning.trim().is_empty() {
@@ -1525,6 +1529,7 @@ mod tests {
         s.apply_record(&json!({"type": "approval_request", "id": "req1", "tool": "shell", "action": "run", "resource": "rm -rf x", "rememberable": false}));
         assert_eq!(s.pending_approvals.len(), 1);
         assert!(!s.pending_approvals[0].rememberable);
+        assert!(s.pending_approvals[0].persistable, "a host that does not send the field allows both grants");
         s.answer_approval("req1", "deny", None);
         assert!(s.pending_approvals.is_empty());
         assert_eq!(s.approval_history.len(), 1);

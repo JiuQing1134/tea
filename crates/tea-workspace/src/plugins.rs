@@ -10,6 +10,7 @@
 
 use crate::is_valid_name;
 use crate::skills::{bundled_skill_content, plugin_skill_dirs};
+use crate::text_file::read_text;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -21,6 +22,9 @@ const MAX_PLUGIN_BYTES: u64 = 5 * 1024 * 1024;
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct PluginHook {
     pub event: String,
+    /// Imported Claude Code commands expect Claude's stdin event format.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub claude_code: bool,
     pub command: String,
     #[serde(default)]
     pub matcher: Option<String>,
@@ -136,9 +140,15 @@ fn load_state(config_dir: &Path) -> BTreeMap<String, bool> {
     std::fs::read_to_string(plugins_root(config_dir).join("state.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
 }
 
-fn save_state(config_dir: &Path, state: &BTreeMap<String, bool>) -> Result<(), String> {
-    let json = serde_json::to_string_pretty(state).map_err(|e| format!("serialize state: {e}"))?;
-    crate::write_atomic(&plugins_root(config_dir).join("state.json"), json.as_bytes())
+/// Change which plugins are enabled while other processes wait. Enabled
+/// plugins run hooks, so a lost update could switch one back on.
+pub(crate) fn update_state(config_dir: &Path, change: impl FnOnce(&mut BTreeMap<String, bool>)) -> Result<BTreeMap<String, bool>, String> {
+    let _lock = tea_config::ConfigLock::acquire(config_dir).map_err(|e| e.to_string())?;
+    let mut state = load_state(config_dir);
+    change(&mut state);
+    let json = serde_json::to_string_pretty(&state).map_err(|e| format!("serialize state: {e}"))?;
+    crate::write_atomic(&plugins_root(config_dir).join("state.json"), json.as_bytes())?;
+    Ok(state)
 }
 
 fn normalize_manifest(mut m: PluginManifest) -> Result<PluginManifest, String> {
@@ -180,7 +190,7 @@ fn skill_summaries(plugin_dir: &Path, manifest: &PluginManifest) -> Vec<(String,
     plugin_skill_dirs(plugin_dir, &manifest.skills)
         .into_iter()
         .filter_map(|dir| {
-            let content = std::fs::read_to_string(dir.join("SKILL.md")).ok()?;
+            let content = read_text(&dir.join("SKILL.md")).ok()?;
             let fallback = dir.file_name().and_then(|s| s.to_str()).unwrap_or("skill");
             Some(tea_context::prompt::parse_skill_md(&content, fallback))
         })
@@ -561,12 +571,12 @@ fn finalize_install(config_dir: &Path, staging: &Path, manifest: &PluginManifest
         let _ = std::fs::remove_dir_all(staging);
         return Err(format!("install to {}: {e}", dest.display()));
     }
-    let mut state = load_state(config_dir);
     // Third-party plugins can contribute executable hooks and MCP commands.
     // Installing files must not also activate code execution: the user
     // explicitly enables the plugin after reviewing its detail page.
-    state.insert(manifest.name.clone(), false);
-    save_state(config_dir, &state)?;
+    let state = update_state(config_dir, |state| {
+        state.insert(manifest.name.clone(), false);
+    })?;
     // An explicit install clears any previous "removed from Tea" mark so the
     // freshly installed copy (and its skills) is visible again.
     let _ = tea_context::prompt::clear_hidden_plugin(config_dir, &manifest.name);
@@ -741,10 +751,9 @@ pub fn remove_with_home(_cwd: &Path, config_dir: &Path, name: &str, home: Option
     let dest = plugins_root(config_dir).join(name);
     if dest.is_dir() {
         std::fs::remove_dir_all(&dest).map_err(|e| format!("remove {}: {e}", dest.display()))?;
-        let mut state = load_state(config_dir);
-        if state.remove(name).is_some() {
-            let _ = save_state(config_dir, &state);
-        }
+        let _ = update_state(config_dir, |state| {
+            state.remove(name);
+        });
         let _ = tea_context::prompt::clear_hidden_plugin(config_dir, name);
         return Ok(true);
     }
@@ -786,9 +795,9 @@ pub fn set_enabled(config_dir: &Path, name: &str, enabled: bool) -> Result<Plugi
         return Err(format!("plugin `{name}` is not installed"));
     }
     let manifest = read_manifest(&dest)?;
-    let mut state = load_state(config_dir);
-    state.insert(manifest.name.clone(), enabled);
-    save_state(config_dir, &state)?;
+    let state = update_state(config_dir, |state| {
+        state.insert(manifest.name.clone(), enabled);
+    })?;
     info_from_dir(&dest, config_dir, &state).ok_or_else(|| "plugin is unreadable".to_string())
 }
 
@@ -1034,13 +1043,7 @@ pub fn audit_plugin_active(config_dir: &Path) -> bool {
 pub fn call_audit_plugin(config_dir: &Path, request: &serde_json::Value) -> Result<serde_json::Value, String> {
     let bin =
         audit_plugin_bin(config_dir).ok_or_else(|| "tea-audit plugin engine is not installed (install the audit plugin in Settings → Plugins)".to_string())?;
-    let mut cmd = if cfg!(windows) && matches!(bin.extension().and_then(|e| e.to_str()), Some("cmd") | Some("bat")) {
-        let mut c = quiet_command(std::ffi::OsStr::new("cmd"));
-        c.arg("/C").arg(&bin);
-        c
-    } else {
-        quiet_command(bin.as_os_str())
-    };
+    let mut cmd = quiet_command(bin.as_os_str());
     cmd.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
     let mut child = cmd.spawn().map_err(|e| format!("failed to start audit plugin `{}`: {e}", bin.display()))?;
     if let Some(mut stdin) = child.stdin.take() {

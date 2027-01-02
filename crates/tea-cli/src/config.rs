@@ -14,7 +14,7 @@ pub struct AppConfig {
 impl AppConfig {
     pub fn resolve(provider: String, model: Option<String>, base_url: Option<String>, temperature: Option<f32>, max_output_tokens: Option<u32>) -> Self {
         let model = model.or_else(|| std::env::var("TEA_MODEL").ok()).unwrap_or_else(|| match provider.as_str() {
-            "anthropic" | "claude" => "claude-sonnet-4-5".to_string(),
+            "anthropic" | "claude" => "claude-sonnet-5-6".to_string(),
             "mock" => "mock".to_string(),
             // Current DeepSeek API model ids (GET /models): deepseek-flash
             // (fast default) and deepseek-v4-pro (stronger/reasoning role).

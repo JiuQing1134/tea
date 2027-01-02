@@ -1,10 +1,13 @@
 pub mod anthropic;
 pub mod balance;
 pub mod caps;
+pub mod claude;
 pub mod mock;
 pub mod models;
 pub mod openai_compat;
 pub mod provider;
+mod refused;
+pub mod reply;
 pub mod sse;
 pub mod utf8;
 
@@ -13,6 +16,7 @@ pub use mock::MockProvider;
 pub use models::{list_models, ModelInfo};
 pub use openai_compat::OpenAiCompatProvider;
 pub use provider::*;
+pub use reply::Reply;
 pub use utf8::Utf8Stream;
 
 /// Canonical error returned by providers when the caller's cancel token fires
@@ -126,5 +130,77 @@ mod cancel_tests {
         let e = next.expect("stream must yield an error item").expect_err("cancelled");
         assert!(is_cancelled_error(&e), "{e:?}");
         server.abort();
+    }
+
+    async fn stalled_after_first_chunk(chunk: &str) -> (String, tokio::task::JoinHandle<bool>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let chunk = chunk.to_string();
+        let h = tokio::spawn(async move {
+            let Ok((mut sock, _)) = listener.accept().await else { return false };
+            let mut head = Vec::new();
+            let mut buf = [0u8; 2048];
+            loop {
+                let Ok(Ok(n)) = tokio::time::timeout(Duration::from_secs(3), sock.read(&mut buf)).await else { return false };
+                if n == 0 {
+                    return false;
+                }
+                head.extend_from_slice(&buf[..n]);
+                if head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let http_head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n";
+            if sock.write_all(format!("{http_head}{chunk}").as_bytes()).await.is_err() || sock.flush().await.is_err() {
+                return false;
+            }
+            // Keep upstream open forever unless the client closes/drops the body.
+            let mut scratch = [0u8; 256];
+            tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    match sock.read(&mut scratch).await {
+                        Ok(0) | Err(_) => return true,
+                        Ok(_) => continue,
+                    }
+                }
+            })
+            .await
+            .unwrap_or(false)
+        });
+        (format!("http://{addr}"), h)
+    }
+
+    #[tokio::test]
+    async fn dropping_openai_stream_receiver_closes_stalled_upstream_socket() {
+        let (base, server) = stalled_after_first_chunk("data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n").await;
+        let p = OpenAiCompatProvider::new(base, "k");
+        let mut s = p.stream(req(), CancellationToken::new()).await.expect("stream established");
+        let first = tokio::time::timeout(Duration::from_secs(3), s.next()).await.expect("first delta").expect("stream item").expect("ok item");
+        assert_eq!(first, StreamEvent::text("hi"));
+        drop(s);
+        let closed = tokio::time::timeout(Duration::from_secs(4), server).await.expect("server observed close promptly").expect("server task");
+        assert!(closed, "OpenAI upstream socket stayed open after receiver drop");
+    }
+
+    #[tokio::test]
+    async fn dropping_anthropic_stream_receiver_closes_stalled_upstream_socket() {
+        let chunk = "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n";
+        let (base, server) = stalled_after_first_chunk(chunk).await;
+        let p = AnthropicProvider::new(base, "k");
+        let mut s = p.stream(req(), CancellationToken::new()).await.expect("stream established");
+        let saw_text = tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(item) = s.next().await {
+                if matches!(item, Ok(StreamEvent::TextDelta { .. })) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .expect("anthropic text delta arrived");
+        assert!(saw_text);
+        drop(s);
+        let closed = tokio::time::timeout(Duration::from_secs(4), server).await.expect("server observed close promptly").expect("server task");
+        assert!(closed, "Anthropic upstream socket stayed open after receiver drop");
     }
 }

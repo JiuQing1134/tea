@@ -25,6 +25,127 @@ pub struct SearchHit {
     pub snippet: String,
 }
 
+/// A pre-normalized trace query that can be reused across records without
+/// recomputing lowercase needles or allocating snippets per field.
+pub struct TraceSearchQuery {
+    needle: String,
+}
+
+impl TraceSearchQuery {
+    pub fn new(query: &str) -> Self {
+        Self { needle: query.chars().flat_map(|c| c.to_lowercase()).collect() }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.needle.trim().is_empty()
+    }
+
+    /// Short-circuit boolean match for UI filtering: stops at the first field
+    /// hit and never constructs field labels or snippets for non-selected hits.
+    pub fn matches_record(&self, record: &TraceRecord) -> bool {
+        if self.is_empty() {
+            return false;
+        }
+        if let Some(input) = &record.user_input {
+            if text_matches(input, &self.needle) {
+                return true;
+            }
+        }
+        if let Some(request) = &record.request {
+            if text_matches(&request.system, &self.needle) {
+                return true;
+            }
+            for message in &request.messages {
+                if text_matches(&message.to_string(), &self.needle) {
+                    return true;
+                }
+            }
+            for tool in &request.tools {
+                if text_matches(&tool.to_string(), &self.needle) {
+                    return true;
+                }
+            }
+            if !request.params.is_null() && text_matches(&request.params.to_string(), &self.needle) {
+                return true;
+            }
+        }
+        if let Some(response) = &record.response {
+            if text_matches(&response.text, &self.needle) {
+                return true;
+            }
+            if let Some(reasoning) = &response.reasoning {
+                if text_matches(reasoning, &self.needle) {
+                    return true;
+                }
+            }
+            for call in &response.tool_calls {
+                if call.arguments.is_null() {
+                    if text_matches(&call.name, &self.needle) {
+                        return true;
+                    }
+                } else {
+                    let arguments = call.arguments.to_string();
+                    let combined = format!("{}\n{}", call.name, arguments);
+                    if text_matches(&combined, &self.needle) {
+                        return true;
+                    }
+                }
+            }
+        }
+        for result in &record.tool_results {
+            if text_matches(&result.output, &self.needle) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Full snippet search preserving `search` field order and hit semantics.
+    pub fn search(&self, records: &[TraceRecord]) -> Vec<SearchHit> {
+        if self.is_empty() {
+            return Vec::new();
+        }
+        let mut hits = Vec::new();
+        for (record_idx, record) in records.iter().enumerate() {
+            let mut push = |field: String, text: &str| {
+                if let Some(snippet) = snippet_for(text, &self.needle) {
+                    hits.push(SearchHit { record: record_idx, field, snippet });
+                }
+            };
+            if let Some(input) = &record.user_input {
+                push("user_input".to_string(), input);
+            }
+            if let Some(request) = &record.request {
+                push("system".to_string(), &request.system);
+                for (i, message) in request.messages.iter().enumerate() {
+                    push(format!("message[{i}]"), &message.to_string());
+                }
+                for (i, tool) in request.tools.iter().enumerate() {
+                    push(format!("tools[{i}]"), &tool.to_string());
+                }
+                if !request.params.is_null() {
+                    push("params".to_string(), &request.params.to_string());
+                }
+            }
+            if let Some(response) = &record.response {
+                push("text".to_string(), &response.text);
+                if let Some(reasoning) = &response.reasoning {
+                    push("reasoning".to_string(), reasoning);
+                }
+                for call in &response.tool_calls {
+                    let arguments = call.arguments.to_string();
+                    let text = if call.arguments.is_null() { call.name.clone() } else { format!("{}\n{}", call.name, arguments) };
+                    push(format!("tool_call:{}", call.name), &text);
+                }
+            }
+            for result in &record.tool_results {
+                push("tool_result".to_string(), &result.output);
+            }
+        }
+        hits
+    }
+}
+
 /// Search `records` for `query`, case-insensitively.
 ///
 /// At most one hit is returned per `(record, field)` pair (the first match in
@@ -34,48 +155,49 @@ pub struct SearchHit {
 ///
 /// An empty (or whitespace-only) query returns no hits.
 pub fn search(records: &[TraceRecord], query: &str) -> Vec<SearchHit> {
-    let needle: String = query.chars().flat_map(|c| c.to_lowercase()).collect();
-    if needle.trim().is_empty() {
-        return Vec::new();
+    TraceSearchQuery::new(query).search(records)
+}
+
+fn byte_rarity(b: u8) -> u8 {
+    match b.to_ascii_lowercase() {
+        b' ' | b'e' | b't' | b'a' | b'o' | b'i' | b'n' | b's' | b'r' => 12,
+        b if b.is_ascii_alphanumeric() => 5,
+        _ => 0,
     }
-    let mut hits = Vec::new();
-    for (record_idx, record) in records.iter().enumerate() {
-        let mut push = |field: String, text: &str| {
-            if let Some(snippet) = snippet_for(text, &needle) {
-                hits.push(SearchHit { record: record_idx, field, snippet });
-            }
-        };
-        if let Some(input) = &record.user_input {
-            push("user_input".to_string(), input);
-        }
-        if let Some(request) = &record.request {
-            push("system".to_string(), &request.system);
-            for (i, message) in request.messages.iter().enumerate() {
-                push(format!("message[{i}]"), &message.to_string());
-            }
-            for (i, tool) in request.tools.iter().enumerate() {
-                push(format!("tools[{i}]"), &tool.to_string());
-            }
-            if !request.params.is_null() {
-                push("params".to_string(), &request.params.to_string());
-            }
-        }
-        if let Some(response) = &record.response {
-            push("text".to_string(), &response.text);
-            if let Some(reasoning) = &response.reasoning {
-                push("reasoning".to_string(), reasoning);
-            }
-            for call in &response.tool_calls {
-                let arguments = call.arguments.to_string();
-                let text = if call.arguments.is_null() { call.name.clone() } else { format!("{}\n{}", call.name, arguments) };
-                push(format!("tool_call:{}", call.name), &text);
-            }
-        }
-        for result in &record.tool_results {
-            push("tool_result".to_string(), &result.output);
-        }
+}
+
+/// Allocation-free ASCII case-insensitive substring search anchored on the
+/// rarest needle byte via SIMD-backed `memchr2`.
+fn find_ascii_ci(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
     }
-    hits
+    let (anchor, &ab) = needle.iter().enumerate().min_by_key(|(_, b)| byte_rarity(**b))?;
+    let lower = ab.to_ascii_lowercase();
+    let upper = ab.to_ascii_uppercase();
+    let last_anchor_pos = haystack.len() - needle.len() + anchor;
+    let mut pos = anchor;
+    while pos <= last_anchor_pos {
+        let rel = memchr::memchr2(lower, upper, &haystack[pos..=last_anchor_pos])?;
+        let found = pos + rel;
+        let start = found - anchor;
+        if haystack[start..start + needle.len()].eq_ignore_ascii_case(needle) {
+            return Some(start);
+        }
+        pos = found + 1;
+    }
+    None
+}
+
+fn text_matches(text: &str, needle_lower: &str) -> bool {
+    if text.is_empty() || needle_lower.is_empty() {
+        return false;
+    }
+    if text.is_ascii() && needle_lower.is_ascii() {
+        return find_ascii_ci(text.as_bytes(), needle_lower.as_bytes()).is_some();
+    }
+    let lowered: String = text.chars().flat_map(|c| c.to_lowercase()).collect();
+    lowered.contains(needle_lower)
 }
 
 /// Find `needle` (already lowercased) in `text` case-insensitively and return
@@ -83,6 +205,20 @@ pub fn search(records: &[TraceRecord], query: &str) -> Vec<SearchHit> {
 fn snippet_for(text: &str, needle_lower: &str) -> Option<String> {
     if text.is_empty() || needle_lower.is_empty() {
         return None;
+    }
+    if text.is_ascii() && needle_lower.is_ascii() {
+        let byte_pos = find_ascii_ci(text.as_bytes(), needle_lower.as_bytes())?;
+        let from = byte_pos.saturating_sub(SNIPPET_CONTEXT_CHARS);
+        let to = (byte_pos + needle_lower.len() + SNIPPET_CONTEXT_CHARS).min(text.len());
+        let mut snippet = String::with_capacity((to - from) + 6);
+        if from > 0 {
+            snippet.push_str("...");
+        }
+        snippet.push_str(&text[from..to]);
+        if to < text.len() {
+            snippet.push_str("...");
+        }
+        return Some(snippet);
     }
     // Lowercase char-by-char so the lowercased position can be mapped back to
     // original character indices (case folding can expand one char into many).
@@ -255,5 +391,40 @@ mod tests {
         let hits = search(&records, "stanbul");
         assert_eq!(hits.len(), 1);
         assert!(hits[0].snippet.contains("İstanbul"), "{}", hits[0].snippet);
+    }
+
+    #[test]
+    fn prepared_matcher_and_short_circuit_agree_with_full_search() {
+        let records = vec![
+            record(0, |r| {
+                r.user_input = Some("prefix needle here".into());
+                r.response = Some(ModelResponse {
+                    text: "İstanbul city".into(),
+                    reasoning: Some("thinking needle".into()),
+                    tool_calls: vec![ToolCallView { id: "c1".into(), name: "Bash".into(), arguments: json!({"command": "cargo test"}) }],
+                    ..Default::default()
+                });
+            }),
+            record(1, |r| {
+                r.response = Some(ModelResponse { text: "unrelated body".into(), ..Default::default() });
+            }),
+        ];
+        for q in ["", "   ", "NEEDLE", "cargo test", "cargo", "bash", "istanbul", "量子", "unrelated", "missing-needle"] {
+            let matcher = TraceSearchQuery::new(q);
+            let full = search(&records, q);
+            assert_eq!(matcher.is_empty(), q.trim().is_empty(), "query {q:?}");
+            for r in &records {
+                let full_record = search(std::slice::from_ref(r), q);
+                assert_eq!(matcher.matches_record(r), !full_record.is_empty(), "matcher mismatch for query {q:?}");
+            }
+            assert_eq!(full, matcher.search(&records));
+        }
+        // Short-circuit matcher must not report later fields when first field matched.
+        let only_first = TraceSearchQuery::new("prefix");
+        assert_eq!(only_first.search(&records).len(), 1);
+        assert!(only_first.matches_record(&records[0]));
+        let repeated_anchor = TraceSearchQuery::new("aaaaab");
+        let repeated_haystack = "a".repeat(5000) + "aaaaab";
+        assert!(text_matches(&repeated_haystack, &repeated_anchor.needle));
     }
 }

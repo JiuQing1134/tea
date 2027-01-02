@@ -192,7 +192,6 @@ proptest! {
     ) {
         let dir = TempDir::new("globtool");
         let visible = materialize_tree(&dir.path, &rels);
-        let dir_canon = std::fs::canonicalize(&dir.path).unwrap();
         let ctx = ToolCtx::new(&dir.path, dir.path.join("artifacts"));
         let call = ToolCall {
             id: "g".into(),
@@ -202,14 +201,20 @@ proptest! {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let r = rt.block_on(GlobTool.run(&call, &ctx, cap));
 
-        let (walked, walk_truncated) = walk_files(&dir_canon, cap);
-        let mut matches: Vec<String> = walked
+        // New contract: nonmatching paths never consume the walk cap. For this
+        // small tree (well below the 500k scan safety cap), the walker collects
+        // all pattern matches, sorts them, then takes at most `cap` matches.
+        let mut all_matches: Vec<String> = visible
             .iter()
-            .map(|p| relative_display(&dir_canon, p))
             .filter(|rel| glob_match(&pattern, rel))
+            .cloned()
             .collect();
+        // Paths are compared folder by folder: `a/x` comes before `a.txt`.
+        all_matches.sort_by(|a, b| Path::new(a).cmp(Path::new(b)));
+        all_matches.dedup();
+        let walk_truncated = all_matches.len() > cap;
+        let mut matches: Vec<String> = all_matches.into_iter().take(cap).collect();
         matches.sort();
-        matches.dedup();
         let total = matches.len();
         let match_truncated = total > max_results;
         matches.truncate(max_results);

@@ -30,6 +30,7 @@
 
 mod fake;
 mod keys;
+mod picture;
 mod png;
 mod unsupported;
 #[cfg(windows)]
@@ -37,6 +38,7 @@ mod windows;
 
 pub use fake::FakeBackend;
 pub use keys::{canonical_key, NAMED_KEYS};
+pub use picture::{client_position, picture_size};
 pub use png::encode_rgba_png;
 pub use unsupported::UnsupportedBackend;
 #[cfg(windows)]
@@ -169,17 +171,17 @@ pub struct WindowInfo {
 /// A PNG screenshot of a window.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Screenshot {
-    /// Raw PNG bytes covering the whole window rectangle (`window_rect`).
+    /// PNG of the client area, possibly downscaled for the model.
     ///
     /// Serialise metadata (or base64-encode `png`) for tool results; the byte array is large.
     pub png: Vec<u8>,
-    /// Image width in pixels (`window_rect[2] - window_rect[0]`).
+    /// Encoded image width in pixels.
     pub width: u32,
-    /// Image height in pixels (`window_rect[3] - window_rect[1]`).
+    /// Encoded image height in pixels.
     pub height: u32,
     /// Window this screenshot belongs to.
     pub window_id: String,
-    /// Window rectangle in screen pixels: `[left, top, right, bottom]`.
+    /// Original client rectangle in screen pixels: `[left, top, right, bottom]`.
     pub window_rect: [i32; 4],
 }
 
@@ -378,8 +380,11 @@ pub trait CuaBackend: Send + Sync {
     /// Returns [`CuaError::AppNotFound`] when no listed top-level window belongs to the app.
     fn app_windows(&self, app_id: &str) -> Result<Vec<WindowInfo>, CuaError>;
 
-    /// Capture the whole window rectangle as PNG (including the frame and DWM-composited content
-    /// where the OS allows it).
+    /// Size of the client area in pixels: `[width, height]`.
+    fn client_size(&self, window_id: &str) -> Result<[u32; 2], CuaError>;
+
+    /// Capture the client area as a PNG with the same origin as pointer actions.
+    /// See [`client_position`] for the position in the window that belongs to one in the picture.
     fn screenshot(&self, window_id: &str) -> Result<Screenshot, CuaError>;
 
     /// Read the window's accessibility tree, populating the backend's element cache for `invoke`,

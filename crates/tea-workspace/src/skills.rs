@@ -9,6 +9,7 @@
 //!   (or explicit dirs listed in the plugin manifest; disabled plugins skipped)
 
 use crate::is_valid_name;
+use crate::text_file::read_text;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -199,8 +200,9 @@ additionally needs `allow_system_input: true`.
 4. Verify again with `read_tree` or `screenshot`, then continue from fresh ids.
 
 ## Conventions
-- `x`/`y` (and `to_x`/`to_y`) are window-relative client pixels, origin at
-  the top-left of the window client area.
+- `x`/`y` (and `to_x`/`to_y`) are pixels in the latest `screenshot` of the
+  window, counted from its top-left corner. It shows the content without the
+  title bar; a large window is scaled down.
 - `button`: `left` | `right` | `middle` (default `left`); `count`: `1` or `2`
   (default `1`); `delta_y`: scroll notches, positive scrolls down, range
   `-100..=100`.
@@ -234,7 +236,7 @@ pub(crate) fn bundled_skill_content(name: &str) -> Option<&'static str> {
 }
 
 fn read_skill_file(path: &Path, fallback_name: &str) -> Option<(String, String)> {
-    let content = std::fs::read_to_string(path).ok()?;
+    let content = read_text(path).ok()?;
     Some(tea_context::prompt::parse_skill_md(&content, fallback_name))
 }
 
@@ -473,7 +475,7 @@ pub fn search_all(cwd: &Path, config_dir: &Path, query: &str, home: Option<&Path
         }
         seen.push(s.name.clone());
         let score = score_skill(&tokens, &s.name, &s.description, "");
-        let content = s.path.as_ref().and_then(|p| std::fs::read_to_string(p).ok()).map(|c| c.chars().take(32_000).collect());
+        let content = s.path.as_ref().and_then(|p| read_text(Path::new(p)).ok()).map(|c| c.chars().take(32_000).collect());
         entries.push((
             score,
             CatalogEntry {
@@ -502,7 +504,7 @@ pub fn search_all(cwd: &Path, config_dir: &Path, query: &str, home: Option<&Path
             }
             seen.push(ext.name.clone());
             let score = score_skill(&tokens, &ext.name, &ext.description, ext.ecosystem);
-            let content = std::fs::read_to_string(&ext.path).ok().map(|c| c.chars().take(32_000).collect());
+            let content = read_text(&ext.path).ok().map(|c| c.chars().take(32_000).collect());
             entries.push((
                 score,
                 CatalogEntry {
@@ -534,7 +536,7 @@ pub fn search_all(cwd: &Path, config_dir: &Path, query: &str, home: Option<&Path
         }
         seen.push(sk.name.clone());
         let score = score_skill(&tokens, &sk.name, &sk.description, &sk.ecosystem);
-        let content = std::fs::read_to_string(Path::new(&sk.dir).join("SKILL.md")).ok().map(|c| c.chars().take(32_000).collect());
+        let content = read_text(&Path::new(&sk.dir).join("SKILL.md")).ok().map(|c| c.chars().take(32_000).collect());
         let tags: Vec<String> = sk.plugin.clone().into_iter().collect();
         entries.push((
             score,
@@ -641,7 +643,7 @@ pub fn install(_cwd: &Path, config_dir: &Path, name: Option<&str>, path: Option<
         if !file.is_file() {
             return Err(format!("no SKILL.md found at {}", file.display()));
         }
-        let content = std::fs::read_to_string(&file).map_err(|e| format!("read {}: {e}", file.display()))?;
+        let content = read_text(&file).map_err(|e| format!("read {}: {e}", file.display()))?;
         let fallback = file
             .parent()
             .and_then(|d| d.file_name())
@@ -694,7 +696,7 @@ pub fn install(_cwd: &Path, config_dir: &Path, name: Option<&str>, path: Option<
     let result = (|| -> Result<SkillInfo, String> {
         clone_res?;
         let (skill_file, dir_fallback) = find_skill_md(&tmp).ok_or_else(|| "repository does not contain a SKILL.md (root or one level deep)".to_string())?;
-        let content = std::fs::read_to_string(&skill_file).map_err(|e| format!("read SKILL.md: {e}"))?;
+        let content = read_text(&skill_file).map_err(|e| format!("read SKILL.md: {e}"))?;
         let (skill_name, description) = tea_context::prompt::parse_skill_md(&content, &dir_fallback);
         if !is_valid_name(&skill_name) {
             return Err(format!("invalid skill name `{skill_name}` in repository SKILL.md"));

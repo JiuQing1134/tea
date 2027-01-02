@@ -9,7 +9,7 @@
 use anyhow::Context;
 use clap::{Args, Subcommand};
 use std::path::PathBuf;
-use tea_cua::{default_backend, AxNode, AxTree, KeyPress, MouseButton, TreeOpts};
+use tea_cua::{client_position, default_backend, picture_size, AxNode, AxTree, CuaBackend, KeyPress, MouseButton, TreeOpts};
 
 #[derive(Args)]
 pub struct CuaCli {
@@ -30,7 +30,7 @@ pub enum CuaCmd {
         #[arg(long)]
         app: Option<String>,
     },
-    /// Save a PNG screenshot of a window
+    /// Save a PNG screenshot of the content of a window; that of a large window is scaled down
     Screenshot {
         /// Window id from `te cua windows`
         window: String,
@@ -48,7 +48,7 @@ pub enum CuaCmd {
         #[arg(long, default_value_t = 12)]
         max_depth: usize,
     },
-    /// Click at a window-relative client coordinate
+    /// Click at a position in the screenshot of a window
     Click {
         window: String,
         x: i32,
@@ -80,7 +80,7 @@ pub enum CuaCmd {
         #[arg(long)]
         system: bool,
     },
-    /// Scroll at a window-relative client coordinate
+    /// Scroll at a position in the screenshot of a window
     Scroll {
         window: String,
         x: i32,
@@ -92,7 +92,7 @@ pub enum CuaCmd {
         #[arg(long)]
         system: bool,
     },
-    /// Drag from one window-relative point to another
+    /// Drag from one position in the screenshot of a window to another
     Drag {
         window: String,
         from_x: i32,
@@ -106,7 +106,7 @@ pub enum CuaCmd {
         #[arg(long)]
         system: bool,
     },
-    /// Move the mouse to a window-relative point
+    /// Move the mouse to a position in the screenshot of a window
     Move {
         window: String,
         x: i32,
@@ -161,8 +161,17 @@ fn print_tree_text(tree: &AxTree) {
     println!("({} element(s))", tree.node_count);
 }
 
+/// The position in the window that is at `position` in its screenshot, which may be smaller.
+fn in_window(backend: &dyn CuaBackend, window: &str, position: [i32; 2]) -> anyhow::Result<[i32; 2]> {
+    let size = backend.client_size(window).map_err(|e| anyhow::anyhow!("{}: {}", e.code(), e))?;
+    Ok(client_position(size, position))
+}
+
 pub fn run(a: CuaCli) -> anyhow::Result<i32> {
-    let backend = default_backend();
+    run_with(default_backend().as_ref(), a)
+}
+
+fn run_with(backend: &dyn CuaBackend, a: CuaCli) -> anyhow::Result<i32> {
     let json = a.json;
     match a.cmd {
         CuaCmd::Apps => {
@@ -178,10 +187,14 @@ pub fn run(a: CuaCli) -> anyhow::Result<i32> {
             Ok(0)
         }
         CuaCmd::Windows { app } => {
-            let windows = match &app {
+            let mut windows = match &app {
                 Some(id) => backend.app_windows(id).map_err(|e| anyhow::anyhow!("{}: {}", e.code(), e))?,
                 None => backend.list_windows().map_err(|e| anyhow::anyhow!("{}: {}", e.code(), e))?,
             };
+            // Sizes and positions are in the same pixels.
+            for window in &mut windows {
+                window.client_size = picture_size(window.client_size);
+            }
             if json {
                 println!("{}", serde_json::to_string_pretty(&windows)?);
             } else {
@@ -234,7 +247,8 @@ pub fn run(a: CuaCli) -> anyhow::Result<i32> {
         }
         CuaCmd::Click { window, x, y, button, count, system } => {
             let button = parse_button(&button)?;
-            backend.click(&window, Some(x), Some(y), None, button, count, system).map_err(|e| anyhow::anyhow!("{}: {}", e.code(), e))?;
+            let [left, top] = in_window(backend, &window, [x, y])?;
+            backend.click(&window, Some(left), Some(top), None, button, count, system).map_err(|e| anyhow::anyhow!("{}: {}", e.code(), e))?;
             if json {
                 println!("{}", serde_json::json!({"ok": true, "action": "click", "window": window, "x": x, "y": y, "system": system}));
             } else {
@@ -265,7 +279,8 @@ pub fn run(a: CuaCli) -> anyhow::Result<i32> {
             Ok(0)
         }
         CuaCmd::Scroll { window, x, y, delta_y, system } => {
-            backend.scroll(&window, x, y, delta_y, system).map_err(|e| anyhow::anyhow!("{}: {}", e.code(), e))?;
+            let [left, top] = in_window(backend, &window, [x, y])?;
+            backend.scroll(&window, left, top, delta_y, system).map_err(|e| anyhow::anyhow!("{}: {}", e.code(), e))?;
             if json {
                 println!("{}", serde_json::json!({"ok": true, "action": "scroll", "window": window, "delta_y": delta_y, "system": system}));
             } else {
@@ -275,7 +290,8 @@ pub fn run(a: CuaCli) -> anyhow::Result<i32> {
         }
         CuaCmd::Drag { window, from_x, from_y, to_x, to_y, button, system } => {
             let button = parse_button(&button)?;
-            backend.drag(&window, (from_x, from_y), (to_x, to_y), button, system).map_err(|e| anyhow::anyhow!("{}: {}", e.code(), e))?;
+            let (from, to) = (in_window(backend, &window, [from_x, from_y])?, in_window(backend, &window, [to_x, to_y])?);
+            backend.drag(&window, from.into(), to.into(), button, system).map_err(|e| anyhow::anyhow!("{}: {}", e.code(), e))?;
             if json {
                 println!(
                     "{}",
@@ -287,7 +303,8 @@ pub fn run(a: CuaCli) -> anyhow::Result<i32> {
             Ok(0)
         }
         CuaCmd::Move { window, x, y, system } => {
-            backend.mouse_move(&window, x, y, system).map_err(|e| anyhow::anyhow!("{}: {}", e.code(), e))?;
+            let [left, top] = in_window(backend, &window, [x, y])?;
+            backend.mouse_move(&window, left, top, system).map_err(|e| anyhow::anyhow!("{}: {}", e.code(), e))?;
             println!("ok: moved pointer to ({x},{y}) on {window}");
             Ok(0)
         }
@@ -317,6 +334,7 @@ pub fn run(a: CuaCli) -> anyhow::Result<i32> {
 mod tests {
     use super::*;
     use clap::Parser;
+    use tea_cua::{FakeBackend, WindowInfo};
 
     #[derive(Parser)]
     struct Wrap {
@@ -360,6 +378,37 @@ mod tests {
                 _ => panic!("expected screenshot"),
             },
         }
+    }
+
+    #[test]
+    fn positions_in_the_screenshot_of_a_large_window_reach_the_same_place_in_the_window() {
+        let window = WindowInfo {
+            window_id: "0x1".into(),
+            title: "Large".into(),
+            class: String::new(),
+            app_id: "app.exe".into(),
+            pid: None,
+            rect: [0, 0, 1936, 1119],
+            client_size: [1920, 1080],
+            minimized: false,
+            visible: true,
+        };
+        let backend = FakeBackend::new().with_windows(vec![window]);
+        // The screenshot of this window has 1456x819 pixels.
+        for line in ["click 0x1 728 409", "scroll 0x1 0 818 --delta-y 1", "drag 0x1 0 0 1455 818", "move 0x1 1455 0"] {
+            let Top::Cua(cli) = Wrap::try_parse_from(["te", "cua"].into_iter().chain(line.split(' '))).unwrap().cmd;
+            assert_eq!(run_with(&backend, cli).unwrap(), 0);
+        }
+        let done: Vec<String> = backend.recorded_calls().into_iter().filter(|call| !call.starts_with("client_size")).collect();
+        assert_eq!(
+            done,
+            [
+                "click(window=0x1, x=960, y=540, element=-, button=left, count=1, system=false)",
+                "scroll(window=0x1, x=0, y=1079, delta_y=1, system=false)",
+                "drag(window=0x1, from=(0,0), to=(1919,1079), button=left, system=false)",
+                "mouse_move(window=0x1, x=1919, y=0, system=false)",
+            ]
+        );
     }
 
     #[test]

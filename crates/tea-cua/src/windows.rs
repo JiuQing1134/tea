@@ -4,9 +4,10 @@
 //!   process image paths come from `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` +
 //!   `QueryFullProcessImageNameW`, so [`WindowInfo::app_id`] and [`AppInfo::id`] are the
 //!   lowercase executable path.
-//! * **Screenshots** — `PrintWindow(PW_RENDERFULLCONTENT)` into a compatible bitmap, read back
-//!   as a 32bpp top-down DIB, with a `BitBlt` fallback from the window DC; BGRA pixels are
-//!   converted to opaque RGBA and encoded as PNG through the `image` crate.
+//! * **Screenshots** — the client area, through `PrintWindow(PW_CLIENTONLY | PW_RENDERFULLCONTENT)` into a
+//!   compatible bitmap, read back as a 32bpp top-down DIB, with a `BitBlt` fallback from the
+//!   client DC; BGRA pixels are converted to opaque RGBA and encoded as PNG through the `image`
+//!   crate.
 //! * **Input** — background mode posts `WM_*` messages to the target window; system-input mode
 //!   uses `SetCursorPos` / `SendInput` (real cursor, real key events).
 //! * **Accessibility (UI Automation)** — a dedicated MTA worker thread owns the `IUIAutomation`
@@ -23,10 +24,10 @@
 //! (enumeration, element cache, key mapping, PNG encoding) is testable without side effects.
 
 use crate::keys::normalize_modifiers;
-use crate::png::bgra_to_rgba;
+use crate::png::{bgra_to_rgba, encode_client_png};
 use crate::{
-    canonical_key, encode_rgba_png, exe_stem, normalize_app_id, normalize_click_count, unknown_element_error, validate_scroll_delta, AppInfo, AxNode, AxTree,
-    CuaBackend, CuaError, KeyModifier, KeyPress, MouseButton, Screenshot, TreeOpts, WindowInfo,
+    canonical_key, exe_stem, normalize_app_id, normalize_click_count, unknown_element_error, validate_scroll_delta, AppInfo, AxNode, AxTree, CuaBackend,
+    CuaError, KeyModifier, KeyPress, MouseButton, Screenshot, TreeOpts, WindowInfo,
 };
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -42,10 +43,10 @@ use windows::core::{BOOL, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT, STILL_ACTIVE, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Gdi::{
-    BitBlt, ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetWindowDC, ReleaseDC, ScreenToClient,
-    SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, SRCCOPY,
+    BitBlt, ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits, ReleaseDC, ScreenToClient, SelectObject,
+    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, SRCCOPY,
 };
-use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
+use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS, PW_CLIENTONLY};
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
 use windows::Win32::System::Threading::{
     AttachThreadInput, CreateProcessW, GetCurrentThreadId, GetExitCodeProcess, OpenProcess, QueryFullProcessImageNameW, CREATE_NEW_PROCESS_GROUP,
@@ -193,27 +194,29 @@ impl CuaBackend for WindowsBackend {
         Ok(windows)
     }
 
+    fn client_size(&self, window_id: &str) -> Result<[u32; 2], CuaError> {
+        let hwnd = resolve_window(window_id)?;
+        let mut client = RECT::default();
+        unsafe { GetClientRect(hwnd, &mut client) }.map_err(|e| CuaError::OperationFailed(format!("GetClientRect failed: {e}")))?;
+        Ok([client.right.max(0) as u32, client.bottom.max(0) as u32])
+    }
+
     fn screenshot(&self, window_id: &str) -> Result<Screenshot, CuaError> {
         let hwnd = resolve_window(window_id)?;
         if unsafe { IsIconic(hwnd) }.as_bool() {
             return Err(CuaError::ScreenshotFailed(format!("window {window_id} is minimized; call show or activate before taking a screenshot")));
         }
-        let mut rect = RECT::default();
-        unsafe { GetWindowRect(hwnd, &mut rect) }.map_err(|e| CuaError::ScreenshotFailed(format!("GetWindowRect failed: {e}")))?;
-        let width = rect.right - rect.left;
-        let height = rect.bottom - rect.top;
+        let mut client = RECT::default();
+        unsafe { GetClientRect(hwnd, &mut client) }.map_err(|e| CuaError::ScreenshotFailed(format!("GetClientRect failed: {e}")))?;
+        let (width, height) = (client.right, client.bottom);
         if width <= 0 || height <= 0 {
-            return Err(CuaError::ScreenshotFailed(format!("window {window_id} has an empty rectangle ({}x{})", width.max(0), height.max(0))));
+            return Err(CuaError::ScreenshotFailed(format!("window {window_id} has an empty client area ({width}x{height})")));
         }
-        let rgba = capture_window_rgba(hwnd, width, height).map_err(CuaError::ScreenshotFailed)?;
-        let png = encode_rgba_png(&rgba, width as u32, height as u32)?;
-        Ok(Screenshot {
-            png,
-            width: width as u32,
-            height: height as u32,
-            window_id: window_id.to_string(),
-            window_rect: [rect.left, rect.top, rect.right, rect.bottom],
-        })
+        let (left, top) = client_to_screen(hwnd, 0, 0)?;
+        let window_rect = [left, top, left + width, top + height];
+        let rgba = capture_client_rgba(hwnd, width, height).map_err(CuaError::ScreenshotFailed)?;
+        let (png, width, height) = encode_client_png(rgba, width as u32, height as u32)?;
+        Ok(Screenshot { png, width, height, window_id: window_id.to_string(), window_rect })
     }
 
     fn read_tree(&self, window_id: &str, opts: &TreeOpts) -> Result<AxTree, CuaError> {
@@ -1086,7 +1089,7 @@ fn process_image_path(pid: u32) -> Option<String> {
 /// paths). The bitmap is deselected from the memory DC before it is deleted.
 struct GdiGuard {
     hwnd: HWND,
-    window_dc: HDC,
+    client_dc: HDC,
     mem_dc: HDC,
     bitmap: HBITMAP,
     old_bitmap: HGDIOBJ,
@@ -1110,44 +1113,44 @@ impl Drop for GdiGuard {
             }
             let _ = DeleteObject(HGDIOBJ(self.bitmap.0));
             let _ = DeleteDC(self.mem_dc);
-            let _ = ReleaseDC(Some(self.hwnd), self.window_dc);
+            let _ = ReleaseDC(Some(self.hwnd), self.client_dc);
         }
     }
 }
 
-/// Capture the whole window rectangle as opaque RGBA pixels (top row first).
+/// Capture the client area as opaque RGBA pixels (top row first).
 ///
-/// Uses `PrintWindow(PW_RENDERFULLCONTENT)` so DWM-composited and occluded windows render
-/// correctly; when `PrintWindow` fails, falls back to `BitBlt` from the window DC.
-fn capture_window_rgba(hwnd: HWND, width: i32, height: i32) -> Result<Vec<u8>, String> {
+/// Uses `PrintWindow(PW_CLIENTONLY | PW_RENDERFULLCONTENT)` so DWM-composited and occluded windows render
+/// correctly; when `PrintWindow` fails, falls back to `BitBlt` from the client DC.
+fn capture_client_rgba(hwnd: HWND, width: i32, height: i32) -> Result<Vec<u8>, String> {
     let pixel_count = (width as usize).checked_mul(height as usize).ok_or_else(|| "window dimensions overflow".to_string())?;
     if pixel_count > MAX_CAPTURE_PIXELS {
         return Err(format!("window is too large to capture ({width}x{height})"));
     }
     unsafe {
-        let window_dc = GetWindowDC(Some(hwnd));
-        if window_dc.0.is_null() {
-            return Err(format!("GetWindowDC failed: {}", windows::core::Error::from_win32()));
+        let client_dc = GetDC(Some(hwnd));
+        if client_dc.0.is_null() {
+            return Err(format!("GetDC failed: {}", windows::core::Error::from_win32()));
         }
-        let mem_dc = CreateCompatibleDC(Some(window_dc));
+        let mem_dc = CreateCompatibleDC(Some(client_dc));
         if mem_dc.0.is_null() {
             let error = windows::core::Error::from_win32();
-            ReleaseDC(Some(hwnd), window_dc);
+            ReleaseDC(Some(hwnd), client_dc);
             return Err(format!("CreateCompatibleDC failed: {error}"));
         }
-        let bitmap = CreateCompatibleBitmap(window_dc, width, height);
+        let bitmap = CreateCompatibleBitmap(client_dc, width, height);
         if bitmap.0.is_null() {
             let error = windows::core::Error::from_win32();
             let _ = DeleteDC(mem_dc);
-            ReleaseDC(Some(hwnd), window_dc);
+            ReleaseDC(Some(hwnd), client_dc);
             return Err(format!("CreateCompatibleBitmap failed: {error}"));
         }
         let old_bitmap = SelectObject(mem_dc, HGDIOBJ(bitmap.0));
-        let mut guard = GdiGuard { hwnd, window_dc, mem_dc, bitmap, old_bitmap, bitmap_restored: false };
+        let mut guard = GdiGuard { hwnd, client_dc, mem_dc, bitmap, old_bitmap, bitmap_restored: false };
 
-        let printed = PrintWindow(hwnd, mem_dc, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT)).as_bool();
+        let printed = PrintWindow(hwnd, mem_dc, PRINT_WINDOW_FLAGS(PW_CLIENTONLY.0 | PW_RENDERFULLCONTENT)).as_bool();
         if !printed {
-            BitBlt(mem_dc, 0, 0, width, height, Some(window_dc), 0, 0, SRCCOPY).map_err(|e| format!("PrintWindow and BitBlt both failed: {e}"))?;
+            BitBlt(mem_dc, 0, 0, width, height, Some(client_dc), 0, 0, SRCCOPY).map_err(|e| format!("PrintWindow and BitBlt both failed: {e}"))?;
         }
 
         // GetDIBits requires the bitmap not to be selected into a device context.

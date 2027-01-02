@@ -58,9 +58,18 @@ fn display_path(p: &std::path::Path) -> String {
     s.strip_prefix(r"\\?\").map(str::to_string).unwrap_or(s)
 }
 
+/// The rules for new files in `cwd`. Says so if what the user has set has no effect.
+pub(crate) fn rules(cwd: &std::path::Path) -> tea_layout::LayoutRules {
+    let rules = tea_layout::resolve_for(cwd);
+    if let Some(problem) = &rules.problem {
+        eprintln!("config warning: {problem}");
+    }
+    rules
+}
+
 pub fn run(a: LayoutCli) -> anyhow::Result<i32> {
     let cwd = resolve_cwd(a.cwd)?;
-    let rules = tea_layout::resolve_for(&cwd);
+    let rules = rules(&cwd);
     match a.cmd {
         LayoutCmd::Show { json } => {
             if json {
@@ -71,7 +80,6 @@ pub fn run(a: LayoutCli) -> anyhow::Result<i32> {
                     "configured": rules.configured,
                     "lenient": rules.lenient(),
                     "scratch_dir": rules.scratch_dir,
-                    "src_fallback": rules.src_fallback,
                     "dirs": {
                         "src": rules.dirs.src,
                         "tests": rules.dirs.tests,
@@ -85,9 +93,9 @@ pub fn run(a: LayoutCli) -> anyhow::Result<i32> {
                         "data": rules.dirs.data,
                     },
                     "allow_root_files": rules.allow_root_files,
-                    "declared_root_dirs": rules.declared_root_dirs.iter().cloned().collect::<Vec<_>>(),
-                    "existing_root_dirs": rules.existing_root_dirs.iter().cloned().collect::<Vec<_>>(),
+                    "allow_root_dirs": rules.allow_root_dirs,
                     "ignore": rules.ignore,
+                    "problem": rules.problem,
                     "prompt": tea_layout::render_prompt(&rules, rules.mode),
                 });
                 println!("{}", serde_json::to_string_pretty(&value)?);

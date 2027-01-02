@@ -29,7 +29,7 @@ pub use claude::{parse_claude_transcript, ClaudeTranscript, EXTRA_NOTE};
 pub use codex::parse_codex_rollout;
 pub use discover::{claude_config_dir, claude_sessions, claude_sessions_in, codex_home, codex_sessions, codex_sessions_in};
 pub use model::{CallRole, ModelRequest, ModelResponse, SessionTrace, ToolCallView, ToolResultView, TraceFile, TraceRecord, TraceSource, TraceUsage};
-pub use search::{search, SearchHit, SNIPPET_CONTEXT_CHARS};
+pub use search::{search, SearchHit, TraceSearchQuery, SNIPPET_CONTEXT_CHARS};
 pub use store::{
     append_record, append_record_in_place, delete_trace, load_tea_session_trace, read_records, session_has_trace, trace_path, TraceLog, TraceSink,
     TRACE_FILE_NAME,

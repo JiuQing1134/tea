@@ -102,6 +102,31 @@ fn mock_run_stores_events_in_tea_home_and_sessions_list_show_delete_roundtrip() 
 }
 
 #[test]
+fn listing_is_read_only_even_with_an_empty_home_log() {
+    let root = temp_root("list_collision");
+    let ws = root.join("ws");
+    let legacy = ws.join(".tea/sessions/ses_a/events.jsonl");
+    let home = tea_workspace::sessions::sessions_root_in(&root.join("cfg"), &ws).join("ses_a/events.jsonl");
+    let mut log = tea_protocol::EventLog::new("ses_a");
+    log.emit("message/user", serde_json::json!({"content":"only saved request"}));
+    let original = log.to_ndjson() + "\n";
+    std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+    std::fs::write(&legacy, &original).unwrap();
+    let (code, stdout, stderr) = run(&root, &["sessions", "list", "--json"]);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(json_of(&stdout)[0]["first_prompt"], "only saved request");
+    assert!(!home.exists());
+    std::fs::create_dir_all(home.parent().unwrap()).unwrap();
+    std::fs::write(&home, "").unwrap();
+    let (code, stdout, stderr) = run(&root, &["sessions", "list", "--json"]);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(std::fs::read_to_string(&legacy).unwrap(), original);
+    assert_eq!(std::fs::metadata(&home).unwrap().len(), 0);
+    assert_eq!(Path::new(json_of(&stdout)[0]["legacy_copy"].as_str().unwrap()), legacy);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn legacy_workspace_sessions_are_shown_searched_listed_migrated_and_deleted() {
     let root = temp_root("legacy");
     let ws = root.join("ws");

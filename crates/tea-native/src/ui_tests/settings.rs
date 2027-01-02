@@ -549,13 +549,11 @@ fn cua_settings_save_load_roundtrip() {
     let mut toggled = cfg.clone();
     toggled.enabled = false;
     toggled.allow_system_input = false;
-    app.save_cua_config(&toggled).unwrap();
+    app.update_cua_config(|cfg| *cfg = toggled.clone()).unwrap();
     assert_eq!(app.load_cua_config(), toggled);
 
     // Revoke removes one grant (case-insensitively) and persists the rest.
-    let mut revoked = toggled.clone();
-    assert!(tea_config::cua::revoke_app(&mut revoked, "c:\\apps\\demo.exe"));
-    app.save_cua_config(&revoked).unwrap();
+    app.update_cua_config(|cfg| assert!(tea_config::cua::revoke_app(cfg, "c:\\apps\\demo.exe"))).unwrap();
     let loaded = app.load_cua_config();
     assert_eq!(loaded.app_grants.len(), 1);
     assert_eq!(loaded.app_grants["c:\\apps\\other.exe"].decision, "deny");
@@ -935,6 +933,158 @@ fn compact_catalog_rows_open_detail_tabs_and_gear_menu() {
     h.app.catalog_menu = None;
 }
 
+/// The gear menu is a compact dropdown anchored to its gear (12 px corners, 5 px inset,
+/// 28 px rows) — not the modal card whose 20 px padding + 18 px radius turned a lone
+/// "Uninstall" row into a giant pill — and Uninstall is a danger-coloured row with the
+/// trash glyph below a hairline separator. Esc dismisses the menu.
+#[test]
+fn catalog_gear_menu_is_a_compact_popup_with_a_destructive_uninstall_row() {
+    fn walk(shape: &egui::Shape, f: &mut dyn FnMut(&egui::Shape)) {
+        f(shape);
+        if let egui::Shape::Vec(parts) = shape {
+            for part in parts {
+                walk(part, f);
+            }
+        }
+    }
+
+    let mut h = Headless::new(1280.0, 800.0);
+    h.app.left_view = LeftView::Skills;
+    h.app.skills.loading = false;
+    h.app.skills.error = None;
+    h.app.skills.results = vec![serde_json::json!({
+        "name": "beta",
+        "description": "Beta repository introduction",
+        "installed": true,
+        "removable": true,
+        "managed": true,
+        "source": "installed",
+        "content": "# Beta\nbody"
+    })];
+    h.app.plugins.loading = false;
+    h.app.plugins.error = None;
+    h.app.plugins.results = vec![serde_json::json!({
+        "name": "plug",
+        "description": "Plugin repository introduction",
+        "installed": true,
+        "enabled": true,
+        "removable": true,
+        "source": "repo",
+        "content": "# plug\nbody"
+    })];
+    h.step(vec![]);
+    h.step(vec![]);
+
+    let row = |h: &Headless, key: &str| -> Rect {
+        h.app.catalog_row_rects.iter().find(|(k, _)| k == key).map(|(_, r)| *r).unwrap_or_else(|| panic!("missing row {key}: {:?}", h.app.catalog_row_rects))
+    };
+    let action = |h: &Headless, key: &str| -> Rect {
+        h.app
+            .catalog_action_rects
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, r)| *r)
+            .unwrap_or_else(|| panic!("missing menu row {key}: {:?}", h.app.catalog_action_rects))
+    };
+    let pal = h.app.theme.palette();
+    let uninstall_label = crate::i18n::t("Uninstall");
+
+    // Skills: a single Uninstall entry still renders as a small dropdown card under the gear.
+    let skill_row = row(&h, "skill:beta");
+    h.click(skill_row.right() - 18.0, skill_row.center().y);
+    // Let the popup's open animation settle so every painted shape is fully opaque.
+    for _ in 0..10 {
+        h.step(vec![]);
+    }
+    assert!(h.app.catalog_menu.is_some(), "gear opens the action menu");
+    let uninstall = action(&h, "skill_remove:beta");
+    assert!((uninstall.height() - 28.0).abs() < 0.5, "menu rows are 28 px tall: {uninstall:?}");
+    assert!(uninstall.width() <= 240.0, "menu width follows its label (<= 240 px): {uninstall:?}");
+    // Right-aligned under the gear (its 20 px box ends 8 px before the row's right edge; the
+    // panel adds a 5 px inset), so the dropdown stays over the list column.
+    assert!((uninstall.right() - (skill_row.right() - 13.0)).abs() <= 1.0, "menu right-aligns with the gear: row {skill_row:?} menu {uninstall:?}");
+    assert!(uninstall.top() >= skill_row.bottom(), "menu opens below its row: row {skill_row:?} menu {uninstall:?}");
+    assert!(uninstall.right() <= skill_row.right(), "menu stays over the list column instead of spilling across the main pane");
+
+    let mut texts: Vec<(String, egui::Color32, Rect)> = Vec::new();
+    let mut rects: Vec<egui::epaint::RectShape> = Vec::new();
+    let mut paths: Vec<Pos2> = Vec::new();
+    let mut danger_path = false;
+    for clipped in &h.shapes {
+        walk(&clipped.shape, &mut |shape| match shape {
+            egui::Shape::Text(ts) => {
+                let col = ts.galley.job.sections.first().map(|s| s.format.color).unwrap_or(ts.fallback_color);
+                texts.push((ts.galley.text().to_string(), col, Rect::from_min_size(ts.pos, ts.galley.size())));
+            }
+            egui::Shape::Rect(r) => rects.push(r.clone()),
+            egui::Shape::Path(p) => {
+                if matches!(&p.stroke.color, egui::epaint::ColorMode::Solid(c) if *c == pal.danger) {
+                    danger_path = true;
+                    paths.extend(p.points.iter().copied());
+                }
+            }
+            _ => {}
+        });
+    }
+    // The popup panel is exactly the row plus the 5 px inset and 1 px border (40 px tall),
+    // drawn with R_LG corners — the old overlay_frame made it 76 px tall / 216 px wide with
+    // 18 px corners.
+    let panel = rects
+        .iter()
+        .find(|r| r.rect.contains(uninstall.center()) && r.blur_width == 0.0 && r.stroke.width > 0.0)
+        .unwrap_or_else(|| panic!("no painted popup panel around the menu row {uninstall:?}"));
+    assert_eq!(panel.corner_radius, egui::CornerRadius::same(crate::ui::R_LG), "compact popup corners");
+    let want = uninstall.expand(6.0);
+    assert!(
+        (panel.rect.min - want.min).length() <= 1.0 && (panel.rect.max - want.max).length() <= 1.0,
+        "panel hugs the rows with a 5 px inset + 1 px border: panel {:?} row {:?}",
+        panel.rect,
+        uninstall
+    );
+    // Uninstall reads as destructive: danger-coloured label and trash glyph inside its row.
+    assert!(
+        texts.iter().any(|(txt, col, rect)| txt.contains(&uninstall_label) && *col == pal.danger && uninstall.contains(rect.center())),
+        "Uninstall label is danger-coloured inside its row: {texts:?}"
+    );
+    assert!(danger_path && paths.iter().any(|p| p.x < uninstall.left() + 29.0 && uninstall.contains(*p)), "trash glyph painted in the row's icon column");
+
+    // Hovering the destructive row fills it with the soft danger tint.
+    h.step(vec![Event::PointerMoved(uninstall.center())]);
+    h.step(vec![]);
+    let hovered = h.shapes.iter().any(|clipped| {
+        let mut hit = false;
+        walk(&clipped.shape, &mut |shape| {
+            if let egui::Shape::Rect(r) = shape {
+                if (r.rect.min - uninstall.min).length() <= 0.5 && (r.rect.max - uninstall.max).length() <= 0.5 && r.fill == pal.danger_soft {
+                    hit = true;
+                }
+            }
+        });
+        hit
+    });
+    assert!(hovered, "hovering Uninstall paints the danger-soft row fill");
+
+    // Esc dismisses the gear menu.
+    h.step(vec![Event::PointerMoved(pos2(700.0, 400.0))]);
+    h.step(vec![]);
+    h.key(Key::Escape, Modifiers::NONE);
+    assert!(h.app.catalog_menu.is_none(), "Esc closes the catalog gear menu");
+
+    // Plugins: regular actions first, then a hairline separator, then the destructive row.
+    h.app.left_view = LeftView::Plugins;
+    h.step(vec![]);
+    h.step(vec![]);
+    let prow = row(&h, "plugin:plug");
+    h.click(prow.right() - 18.0, prow.center().y);
+    h.step(vec![]);
+    let disable = action(&h, "plugin_disable:plug");
+    let remove = action(&h, "plugin_remove:plug");
+    assert!((disable.height() - 28.0).abs() < 0.5 && (remove.height() - 28.0).abs() < 0.5, "uniform 28 px rows: {disable:?} {remove:?}");
+    assert!((disable.left() - remove.left()).abs() < 0.5 && (disable.width() - remove.width()).abs() < 0.5, "menu rows share one column");
+    assert!(remove.top() > disable.bottom(), "Uninstall sits below the regular actions");
+    assert!((remove.top() - disable.bottom() - 9.0).abs() <= 0.5, "a hairline separator (4 + 1 + 4 px) divides the destructive row: {disable:?} {remove:?}");
+}
+
 #[test]
 fn plugins_tabs_separate_agent_plugins_and_ide_extensions() {
     let cfg = temp_dir("plugins-tabs-cfg");
@@ -1124,4 +1274,44 @@ fn plugins_tabs_separate_agent_plugins_and_ide_extensions() {
     let _ = std::fs::remove_dir_all(&cfg);
     let _ = std::fs::remove_dir_all(&src);
     let _ = std::fs::remove_dir_all(&cand);
+}
+
+/// In the desktop app nobody sees the warnings that `te` prints.
+#[test]
+fn the_trust_page_says_why_a_layout_file_is_not_in_use() {
+    let root = temp_dir("layout-warning");
+    std::fs::create_dir_all(root.join(".tea")).unwrap();
+    std::fs::write(root.join(".tea/layout.toml"), "mode = \"off\"\n").unwrap();
+    let view = crate::app::trust_view(&root);
+    assert!(view["warnings"].to_string().contains("`.tea/layout.toml` is not in use: this workspace is not trusted"), "{view}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_search_still_applies_after_installing_what_it_found() {
+    let root = temp_dir("catalog_search");
+    let mut h = Headless::new(1280.0, 800.0);
+    std::env::set_var("TEA_CONFIG_DIR", &root);
+    let names = |items: &[serde_json::Value]| items.iter().map(|item| item["name"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+
+    h.app.skills.query = "commit".into();
+    h.app.search_skills(&h.ctx);
+    assert!(h.wait_for(200, |a| !a.skills.loading));
+    let found = names(&h.app.skills.results);
+    assert!(found.contains(&"commit-message".to_owned()) && !found.contains(&"docx-report".to_owned()), "{found:?}");
+    h.app.skill_action(Some("commit-message"), None, None, false, &h.ctx);
+    assert!(h.wait_for(300, |a| !a.skills.loading && a.skills.installed.iter().any(|s| s["name"] == "commit-message")));
+    assert_eq!(names(&h.app.skills.results), found);
+
+    h.app.plugins.query = "debug".into();
+    h.app.search_plugins(&h.ctx);
+    assert!(h.wait_for(200, |a| !a.plugins.loading));
+    let found = names(&h.app.plugins.results);
+    assert!(found.contains(&"debug-kit".to_owned()), "{found:?}");
+    h.app.plugin_action("install", "debug-kit", &h.ctx);
+    assert!(h.wait_for(300, |a| !a.plugins.loading && a.plugins.installed.iter().any(|p| p["name"] == "debug-kit")));
+    assert_eq!(names(&h.app.plugins.results), found);
+
+    std::env::remove_var("TEA_CONFIG_DIR");
+    let _ = std::fs::remove_dir_all(&root);
 }

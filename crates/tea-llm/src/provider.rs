@@ -2,6 +2,7 @@ use async_trait::async_trait;
 use futures_util::Stream;
 use serde::{Deserialize, Serialize};
 use std::pin::Pin;
+use std::time::Duration;
 use tea_protocol::{FinishReason, Message, ToolSpec, Usage};
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
@@ -23,6 +24,14 @@ pub enum StreamEvent {
     ReasoningSignature {
         signature: String,
     },
+    /// Thinking that the provider keeps secret (Anthropic `redacted_thinking`);
+    /// replayed on the next request.
+    RedactedReasoning {
+        data: String,
+    },
+    /// The text or the thinking is complete. What follows is another block,
+    /// even of the same kind. Only for providers that mark the ends.
+    BlockEnd,
     ToolCallStart {
         id: String,
         name: String,
@@ -141,23 +150,80 @@ pub trait Provider: Send + Sync {
 
 /// Map an HTTP status + body to a classified LlmError (shared by wire adapters).
 pub fn classify_http_status(status: u16, body: &str) -> LlmError {
-    let lower = body.to_lowercase();
     match status {
         429 => LlmError::RateLimit(body.to_string()),
         401 | 403 => LlmError::Auth(body.to_string()),
-        400 => {
-            if lower.contains("context")
-                && (lower.contains("length") || lower.contains("overflow") || lower.contains("maximum") || lower.contains("token") || lower.contains("limit"))
-            {
-                LlmError::ContextOverflow(body.to_string())
-            } else {
-                LlmError::BadRequest(body.to_string())
-            }
-        }
+        // 413: the request as a whole, with its pictures, is too large.
+        400 | 413 if status == 413 || is_too_long(&body.to_lowercase()) => LlmError::ContextOverflow(body.to_string()),
+        400 => LlmError::BadRequest(body.to_string()),
         408 => LlmError::Timeout(body.to_string()),
         500..=599 => LlmError::Server(body.to_string()),
         _ => LlmError::Unknown(format!("HTTP {status}: {body}")),
     }
+}
+
+/// Whether an error says that the conversation is too long for the model. Each
+/// provider has its own words for it. A limit for the reply is another matter,
+/// a shorter conversation would not help there.
+fn is_too_long(error: &str) -> bool {
+    let about_the_context =
+        error.contains("context") && ["length", "overflow", "maximum", "token", "limit", "window", "size"].iter().any(|word| error.contains(word));
+    let words = [
+        "prompt is too long",                // Anthropic
+        "input is too long",                 // Amazon Bedrock
+        "input token count",                 // Gemini
+        "maximum prompt length",             // xAI
+        "exceeded model token limit",        // Kimi
+        "input token length too long",       // Kimi
+        "prompt exceeds max length",         // GLM
+        "prompt too long",                   // GLM
+        "range of input length should be",   // Qwen
+        "reduce the length of the messages", // Groq
+        "prompt token count",                // GitHub Copilot
+    ];
+    about_the_context || words.iter().any(|words| error.contains(words))
+}
+
+/// How long a provider may be silent before its reply counts as lost. Nothing
+/// limits how long a whole reply takes: the newest models may think and write
+/// for more than ten minutes.
+pub(crate) const LONGEST_SILENCE: Duration = Duration::from_secs(600);
+
+/// A client for replies that arrive bit by bit.
+pub(crate) fn streaming_client(longest_silence: Duration) -> reqwest::Client {
+    reqwest::Client::builder()
+        .read_timeout(longest_silence)
+        .connect_timeout(Duration::from_secs(20))
+        // Drop pooled keep-alive connections that may have been closed by
+        // a relay/NAT while idle instead of reusing a dead socket.
+        .pool_idle_timeout(Some(Duration::from_secs(90)))
+        .tcp_keepalive(Some(Duration::from_secs(30)))
+        // Never let a redirect downgrade HTTPS to plaintext or move the
+        // credential to another origin implicitly.
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent(concat!("tea/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .unwrap_or_default()
+}
+
+/// Send a request, racing the wait against cancellation so that Stop takes
+/// effect at once. A refusal comes back as its status and what it says.
+pub(crate) async fn send(request: reqwest::RequestBuilder, cancel: &CancellationToken) -> Result<Result<reqwest::Response, (u16, String)>, LlmError> {
+    let response = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(crate::cancelled_error()),
+        sent = request.send() => sent.map_err(|e| transport_or_timeout(&e))?,
+    };
+    let status = response.status();
+    if status.is_success() {
+        return Ok(Ok(response));
+    }
+    let text = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(crate::cancelled_error()),
+        text = response.text() => text.unwrap_or_default(),
+    };
+    Ok(Err((status.as_u16(), text)))
 }
 
 /// Render a `reqwest::Error` together with its cause chain into one readable
@@ -294,6 +360,33 @@ mod tests {
         assert!(matches!(classify_http_status(503, "unavailable"), LlmError::Server(_)));
         assert!(classify_http_status(429, "").retryable());
         assert!(!classify_http_status(400, "bad").retryable());
+    }
+
+    #[tokio::test]
+    async fn a_reply_may_take_long_but_not_fall_silent() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = socket.read(&mut [0; 4096]).await;
+            socket.write_all(b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n").await.unwrap();
+            for _ in 0..6 {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                socket.write_all(b"1\r\nx\r\n").await.unwrap();
+            }
+            std::future::pending::<()>().await;
+        });
+        let mut response = streaming_client(Duration::from_secs(1)).get(url).send().await.unwrap();
+        let mut received = 0;
+        let error = loop {
+            match response.chunk().await {
+                Ok(part) => received += part.expect("the server does not end the reply").len(),
+                Err(error) => break error,
+            }
+        };
+        assert_eq!(received, 6);
+        assert!(matches!(transport_or_timeout(&error), LlmError::Timeout(_)), "{error:?}");
     }
 
     #[test]

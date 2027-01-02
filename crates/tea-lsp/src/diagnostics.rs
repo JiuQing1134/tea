@@ -6,12 +6,13 @@
 //! bounded waits. Every failure mode (missing binary, crash, timeout) degrades
 //! to `available: false` with a human-readable note — it never blocks a turn.
 
-use crate::client::{detect_lsp_specs, LspClient, LspSpec};
-use crate::protocol::{path_to_uri, uri_to_path, Diagnostic};
-use std::collections::{HashMap, HashSet};
+use crate::client::{detect_lsp_specs, is_about_options, needs_trust, server_command, LspSpec};
+use crate::protocol::{uri_to_path, Diagnostic};
+use crate::session::Session;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use tea_protocol::{severity_label, DiagnosticsProvider, DiagnosticsReport, FileDiagnostic};
 
@@ -39,66 +40,32 @@ impl Default for LspTiming {
     }
 }
 
-struct Session {
-    client: LspClient,
-    /// uri -> last document version sent to the server.
-    versions: HashMap<String, i64>,
-}
-
 /// Diagnostics provider backed by an external language server.
 pub struct LspDiagnostics {
     root: PathBuf,
     spec: LspSpec,
     timing: LspTiming,
+    /// The server needs a trusted workspace and this one is not: never start it,
+    /// only say why there are no diagnostics.
+    withheld: bool,
     state: tokio::sync::Mutex<Option<Session>>,
 }
 
-/// `std::process::Command` for `spec.command` + `args`, handling Windows
-/// `.cmd`/`.bat` shims (npm-installed servers such as pyright-langserver) by
-/// wrapping them in `cmd /C`.
-fn probe_command(spec: &crate::LspSpec) -> std::process::Command {
-    #[cfg(windows)]
-    {
-        if let Some(path) = tea_runner::find_on_path(&spec.command) {
-            let ext = path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase());
-            if matches!(ext.as_deref(), Some("cmd") | Some("bat")) {
-                use std::os::windows::process::CommandExt;
-                let mut line = format!("\"{}\"", path.display());
-                for a in &spec.args {
-                    line.push(' ');
-                    let safe =
-                        !a.is_empty() && a.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | ':' | '=' | '@' | '+' | ','));
-                    if safe {
-                        line.push_str(a);
-                    } else {
-                        line.push('"');
-                        line.push_str(&a.replace('"', "\\\""));
-                        line.push('"');
-                    }
-                }
-                let mut c = std::process::Command::new("cmd");
-                c.raw_arg("/C");
-                c.raw_arg(line);
-                return c;
-            }
-        }
-        let mut c = std::process::Command::new(&spec.command);
-        c.args(&spec.args);
-        c
-    }
-    #[cfg(not(windows))]
-    {
-        let mut c = std::process::Command::new(&spec.command);
-        c.args(&spec.args);
-        c
-    }
+const DETECT_CACHE_TTL: Duration = Duration::from_secs(60);
+static DETECT_CACHE: LazyLock<Mutex<HashMap<String, (Instant, Option<LspSpec>)>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn detect_cache_key(root: &Path) -> String {
+    let canonical = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let env_part = |name: &str| std::env::var(name).unwrap_or_default();
+    format!("{}|{}|{}|{}", canonical.to_string_lossy(), env_part("TEA_LSP_CMD"), env_part("TEA_LSP_ARGS"), env_part("TEA_LSP_LANG"))
 }
 
 /// Whether a language server command is actually runnable (a rustup proxy
 /// without the component installed answers `--version` with an error).
 pub fn command_is_runnable(cmd: &str) -> bool {
     let spec = crate::LspSpec { language: "any".into(), command: cmd.to_string(), args: vec!["--version".into()], available: true };
-    probe_command(&spec)
+    server_command(&spec)
+        .into_std()
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -117,7 +84,7 @@ pub fn spec_is_runnable(spec: &crate::LspSpec) -> bool {
     if command_is_runnable(&spec.command) {
         return true;
     }
-    let mut cmd = probe_command(spec);
+    let mut cmd = server_command(spec).into_std();
     // Keep stdin open (piped, held by the Child): servers that read LSP frames
     // from stdin would exit immediately on EOF if stdin were /dev/null.
     cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
@@ -137,32 +104,28 @@ pub fn spec_is_runnable(spec: &crate::LspSpec) -> bool {
     }
 }
 
-/// First detected, available and actually runnable language server for `root`.
+/// Installed language servers for `root`, best first. Starts none of them.
 ///
 /// `TEA_LSP_CMD` (plus optional `TEA_LSP_ARGS`, whitespace separated)
 /// overrides the server command — useful for pointing at a language server
 /// outside PATH or at a deterministic test double. `TEA_LSP_LANG`
 /// selects the language ID when no project type was detected.
-pub fn find_runnable_spec(root: &Path) -> Option<LspSpec> {
-    if let Ok(cmd) = std::env::var("TEA_LSP_CMD") {
-        let cmd = cmd.trim().to_string();
-        if cmd.is_empty() {
-            return None;
-        }
-        let args: Vec<String> = std::env::var("TEA_LSP_ARGS").unwrap_or_default().split_whitespace().map(str::to_string).collect();
-        let detected = detect_lsp_specs(root);
-        let language = std::env::var("TEA_LSP_LANG")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| detected.first().map(|s| s.language.clone()))
-            .unwrap_or_else(|| "rust".to_string());
-        let spec = LspSpec { language, command: cmd.clone(), args, available: true };
-        if spec_is_runnable(&spec) {
-            return Some(spec);
-        }
-        return None;
+pub fn candidate_specs(root: &Path) -> Vec<LspSpec> {
+    let detected = detect_lsp_specs(root);
+    let Ok(cmd) = std::env::var("TEA_LSP_CMD") else {
+        return detected.into_iter().filter(|s| s.available).collect();
+    };
+    let command = cmd.trim().to_string();
+    if command.is_empty() {
+        return Vec::new();
     }
-    detect_lsp_specs(root).into_iter().find(|s| s.available && spec_is_runnable(s))
+    let args: Vec<String> = std::env::var("TEA_LSP_ARGS").unwrap_or_default().split_whitespace().map(str::to_string).collect();
+    let language = std::env::var("TEA_LSP_LANG")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| detected.first().map(|s| s.language.clone()))
+        .unwrap_or_else(|| "rust".to_string());
+    vec![LspSpec { language, command, args, available: true }]
 }
 
 fn supported_extension(language: &str, file: &str) -> bool {
@@ -217,7 +180,7 @@ fn to_file_diagnostic(file: &str, d: &Diagnostic) -> FileDiagnostic {
 
 impl LspDiagnostics {
     pub fn from_spec(root: &Path, spec: LspSpec) -> Self {
-        Self { root: root.to_path_buf(), spec, timing: LspTiming::default(), state: tokio::sync::Mutex::new(None) }
+        Self { root: root.to_path_buf(), spec, timing: LspTiming::default(), withheld: false, state: tokio::sync::Mutex::new(None) }
     }
 
     pub fn with_timing(mut self, timing: LspTiming) -> Self {
@@ -227,8 +190,34 @@ impl LspDiagnostics {
 
     /// Detect and prepare a provider for `root`; `None` when no language
     /// server is installed and runnable (degrade to build/test verification).
-    pub fn detect(root: &Path) -> Option<Arc<Self>> {
-        let spec = find_runnable_spec(root)?;
+    /// In an untrusted workspace, a server that [`needs_trust`] is not started,
+    /// not even to see whether it runs.
+    pub fn detect(root: &Path, trusted: bool) -> Option<Arc<Self>> {
+        if !trusted {
+            if let Some(spec) = candidate_specs(root).into_iter().find(needs_trust) {
+                return Some(Arc::new(Self { withheld: true, ..Self::from_spec(root, spec) }));
+            }
+        }
+        let key = detect_cache_key(root);
+        let cached = {
+            let cache = DETECT_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            cache.get(&key).and_then(|(at, spec)| (at.elapsed() < DETECT_CACHE_TTL).then(|| spec.clone()))
+        };
+        let spec = match cached {
+            Some(spec) => spec,
+            None => {
+                let found = candidate_specs(root).into_iter().find(spec_is_runnable);
+                let mut cache = DETECT_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+                cache.retain(|_, (at, _)| at.elapsed() < DETECT_CACHE_TTL);
+                if cache.len() > 128 {
+                    cache.clear();
+                }
+                cache.insert(key, (Instant::now(), found.clone()));
+                found
+            }
+        }?;
+        // Each caller gets its own server session/lifecycle; only the expensive
+        // process/PATH probe result is cached.
         Some(Arc::new(Self::from_spec(root, spec)))
     }
 
@@ -244,7 +233,14 @@ impl LspDiagnostics {
     }
 
     async fn collect(&self, files: &[String]) -> DiagnosticsReport {
-        let mut report = DiagnosticsReport::default();
+        let unavailable = |note: String| DiagnosticsReport { note: Some(note), ..Default::default() };
+        if self.withheld {
+            return unavailable(format!(
+                "{} runs programs that the project chooses, so it starts only in a trusted workspace (`te trust allow`)",
+                self.spec.command
+            ));
+        }
+        let mut report = DiagnosticsReport { available: true, ..Default::default() };
         // Only workspace-relative source files the server understands.
         let mut wanted: Vec<(String, PathBuf)> = Vec::new();
         for f in files {
@@ -264,160 +260,58 @@ impl LspDiagnostics {
             }
         }
         if wanted.is_empty() {
-            report.available = true;
             report.note = Some(format!("no {} source files among the changed paths", self.spec.language));
             return report;
         }
 
         let mut guard = self.state.lock().await;
-        if guard.is_none() {
-            let mut client = match LspClient::spawn(&self.spec, &self.root).await {
-                Ok(c) => c,
-                Err(e) => {
-                    report.available = false;
-                    report.note = Some(format!("failed to start {}: {e}", self.spec.command));
-                    return report;
-                }
-            };
-            if let Err(e) = client.initialize(&self.root).await {
-                // Dropping the client kills the child (kill_on_drop).
-                report.available = false;
-                report.note = Some(format!("{} initialize failed: {e}", self.spec.command));
-                return report;
-            }
-            *guard = Some(Session { client, versions: HashMap::new() });
+        let session = match guard.as_mut() {
+            Some(session) => session,
+            None => match Session::start(&self.spec, &self.root).await {
+                Ok(session) => guard.insert(session),
+                Err(note) => return unavailable(note),
+            },
+        };
+        let docs = session.open(&wanted).await;
+        let result = match docs {
+            Ok(docs) => session.diagnose(&docs, self.timing).await.map(|answers| (docs, answers)),
+            Err(e) => Err(e),
+        };
+        let why_missing = if !session.client.is_running() {
+            "the language server exited".to_string()
+        } else if !session.client.is_ready() {
+            format!("{} is still loading the project", self.spec.command)
+        } else {
+            "no diagnostics in time (the server may still be indexing)".to_string()
+        };
+        // A dead server is dropped here and started again by the next pass.
+        if result.is_err() || !session.client.is_running() {
+            *guard = None;
         }
-        let session = guard.as_mut().expect("session just ensured");
-
-        // Open new documents / push changes for already-open ones.
-        let mut target_uris: HashSet<String> = HashSet::new();
-        let mut sent: Vec<String> = Vec::new();
-        for (rel, abs) in &wanted {
-            let Ok(text) = std::fs::read_to_string(abs) else {
-                continue;
-            };
-            let uri = path_to_uri(abs);
-            let res = match session.versions.get(&uri).copied() {
-                Some(prev) => {
-                    let next = prev + 1;
-                    let r = session.client.did_change(abs, next, text).await;
-                    if r.is_ok() {
-                        session.versions.insert(uri.clone(), next);
-                    }
-                    r
-                }
-                None => {
-                    let r = session.client.did_open(abs, &self.spec.language).await;
-                    if r.is_ok() {
-                        session.versions.insert(uri.clone(), 1);
-                    }
-                    r
-                }
-            };
-            if let Err(e) = res {
-                // Server died or the pipe broke: drop it so the next pass can
-                // respawn, and degrade this pass.
-                *guard = None;
-                report.available = false;
-                report.note = Some(format!("language server I/O error: {e}"));
-                return report;
-            }
-            target_uris.insert(uri);
-            sent.push(rel.clone());
-        }
-        // URIs from real servers may differ from ours in drive-letter case or
-        // percent-encoding (`file:///c:/...` vs `file:///C:/...`); compare a
-        // normalized form (decoded, forward slashes, lowercase on Windows).
-        fn norm_uri_key(u: &str) -> String {
-            let rest = u.strip_prefix("file://").unwrap_or(u);
-            let decoded = super::protocol::percent_decode(rest).replace('\\', "/");
-            if cfg!(windows) {
-                decoded.to_lowercase()
-            } else {
-                decoded
-            }
-        }
-        let target_keys: HashSet<String> = target_uris.iter().map(|u| norm_uri_key(u)).collect();
-        if target_uris.is_empty() {
-            report.available = true;
-            report.files = Vec::new();
+        let (docs, answers) = match result {
+            Ok(done) => done,
+            Err(e) => return unavailable(format!("language server I/O error: {e}")),
+        };
+        if docs.is_empty() {
             report.note = Some("no readable source files to diagnose".into());
             return report;
         }
 
-        // Collect publishDiagnostics with bounded waits. publishDiagnostics
-        // replaces the whole diagnostic set for a URI, so keep the latest batch.
-        let start = Instant::now();
-        let total = Duration::from_millis(self.timing.total_ms);
-        let first = Duration::from_millis(self.timing.first_ms);
-        let quiet = Duration::from_millis(self.timing.quiet_ms);
-        let empty_quiet = Duration::from_millis(self.timing.empty_quiet_ms);
-        let mut latest: HashMap<String, (String, Vec<Diagnostic>)> = HashMap::new();
-        let mut last_target_at: Option<Instant> = None;
-        let mut timed_out_without = false;
-
-        loop {
-            let elapsed = start.elapsed();
-            if elapsed >= total {
-                if last_target_at.is_none() {
-                    timed_out_without = true;
-                }
-                break;
-            }
-            let total_left = total.saturating_sub(elapsed);
-            // Settle fast only when the current latest state holds a non-empty
-            // batch for some target. While the latest state is all-empty (cold
-            // start, or a server's reload cycle that clears then re-publishes)
-            // wait the longer `empty_quiet` window for the follow-up publish.
-            let has_nonempty_latest = latest.values().any(|(_, l)| !l.is_empty());
-            let settle = if has_nonempty_latest { quiet } else { empty_quiet };
-            let wait = match last_target_at {
-                None => first.min(total_left).saturating_sub(elapsed),
-                Some(t) => settle.saturating_sub(t.elapsed()).min(total_left),
-            };
-            if wait.is_zero() {
-                if last_target_at.is_none() {
-                    timed_out_without = true;
-                }
-                break;
-            }
-            match session.client.next_diagnostics(wait.as_millis() as u64).await {
-                Some((uri, items)) => {
-                    let key = norm_uri_key(&uri);
-                    if target_keys.contains(&key) {
-                        // An empty list clears this document (file became clean),
-                        // but on a cold index it may precede the real diagnostics.
-                        latest.insert(key, (uri, items));
-                        last_target_at = Some(Instant::now());
-                    }
-                }
-                None => {
-                    if last_target_at.is_none() {
-                        timed_out_without = true;
-                    }
-                    break;
-                }
-            }
-        }
-
         let root_canon = std::fs::canonicalize(&self.root).unwrap_or_else(|_| self.root.clone());
-        let mut diagnostics: Vec<FileDiagnostic> = Vec::new();
-        for (uri, list) in latest.values() {
-            let file_label = match uri_to_path(uri) {
-                Some(p) => relative_label(&root_canon, &p),
-                None => uri.clone(),
+        let mut missing: Vec<String> = Vec::new();
+        for (doc, answer) in docs.into_iter().zip(answers) {
+            let Some(items) = answer else {
+                missing.push(doc.file);
+                continue;
             };
-            for d in list {
-                diagnostics.push(to_file_diagnostic(&file_label, d));
-            }
+            let label = uri_to_path(&doc.uri).map_or_else(|| doc.uri.clone(), |p| relative_label(&root_canon, &p));
+            report.diagnostics.extend(items.iter().filter(|d| !is_about_options(d)).map(|d| to_file_diagnostic(&label, d)));
+            report.files.push(doc.file);
         }
-        diagnostics.sort_by(|a, b| a.file.cmp(&b.file).then(a.line.cmp(&b.line)).then(a.character.cmp(&b.character)));
-
-        report.available = true;
-        report.files = sent;
-        report.diagnostics = diagnostics;
-        if timed_out_without {
-            report.note = Some(format!("no diagnostics published within {} ms (the server may still be indexing)", self.timing.first_ms));
+        report.diagnostics.sort_by(|a, b| a.file.cmp(&b.file).then(a.line.cmp(&b.line)).then(a.character.cmp(&b.character)));
+        if !missing.is_empty() {
+            report.available = !report.files.is_empty();
+            report.note = Some(format!("{why_missing}; not checked: {}", missing.join(", ")));
         }
         report
     }
@@ -475,7 +369,7 @@ mod tests {
     #[tokio::test]
     async fn real_lsp_detect_when_available() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/rust-app");
-        match LspDiagnostics::detect(&root) {
+        match LspDiagnostics::detect(&root, true) {
             Some(provider) => {
                 let report = provider.diagnose(&["src/lib.rs".to_string()]).await;
                 if !report.available {

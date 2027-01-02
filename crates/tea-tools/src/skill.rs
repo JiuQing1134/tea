@@ -1,3 +1,4 @@
+use crate::text_file::read_text;
 use crate::tool::*;
 use async_trait::async_trait;
 use serde_json::json;
@@ -162,7 +163,7 @@ fn find_in_skill_root(root: &std::path::Path, name: &str) -> Option<(std::path::
     dirs.sort();
     for dir in dirs {
         let skill = dir.join("SKILL.md");
-        let Ok(content) = std::fs::read_to_string(&skill) else {
+        let Ok(content) = read_text(&skill) else {
             continue;
         };
         let dir_name = dir.file_name().and_then(|s| s.to_str()).unwrap_or("");
@@ -198,7 +199,7 @@ fn lookup_skill(cwd: &std::path::Path, config_dir: &std::path::Path, name: &str)
     if let Some(home) = tea_context::prompt::default_home_dir() {
         for s in tea_context::prompt::discover_external_skills(cwd, &home) {
             if s.name == name {
-                if let Ok(content) = std::fs::read_to_string(&s.path) {
+                if let Ok(content) = read_text(&s.path) {
                     return Some((s.path, content));
                 }
             }
@@ -273,7 +274,7 @@ fn find_in_plugins(config_dir: &std::path::Path, hidden: &[tea_context::prompt::
                     continue;
                 }
                 let skill = dir.join(rel_path).join("SKILL.md");
-                let Ok(content) = std::fs::read_to_string(&skill) else {
+                let Ok(content) = read_text(&skill) else {
                     continue;
                 };
                 let dir_name = skill.parent().and_then(|p| p.file_name()).and_then(|s| s.to_str()).unwrap_or("");
@@ -359,12 +360,7 @@ mod tests {
         #[cfg(windows)]
         std::fs::write(bin.join("tea-audit-plugin.cmd"), format!("@echo off\r\nmore >nul\r\necho {response}\r\n")).unwrap();
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let p = bin.join("tea-audit-plugin");
-            std::fs::write(&p, format!("#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '{response}'\n")).unwrap();
-            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        crate::write_script(&bin.join("tea-audit-plugin"), &format!("#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '{response}'\n"));
     }
 
     const BLOCKED_STUB: &str =

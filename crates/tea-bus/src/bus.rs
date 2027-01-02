@@ -11,9 +11,9 @@
 
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
@@ -33,12 +33,28 @@ const LOCK_RETRY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Handle to one workspace's interop bus directory.
 ///
-/// The handle is stateless (only the directory path); it is cheap to clone and
-/// safe to share across threads and processes. Every mutation re-reads the log
-/// under the exclusive lock, so concurrent handles always observe each other.
+/// Cheap to clone and safe to share across threads and processes. Clones share
+/// an advisory projection cache that is revalidated under the exclusive lock
+/// from its last applied byte offset; concurrent handles still observe each other.
 #[derive(Debug, Clone)]
 pub struct Bus {
     dir: PathBuf,
+    cache: Arc<Mutex<ProjectionCache>>,
+}
+
+#[derive(Debug)]
+struct ProjectionCache {
+    proj: Projection,
+    offset: u64,
+    next_line_no: usize,
+    initialized: bool,
+    file_modified: Option<SystemTime>,
+}
+
+impl Default for ProjectionCache {
+    fn default() -> Self {
+        Self { proj: Projection::default(), offset: 0, next_line_no: 1, initialized: false, file_modified: None }
+    }
 }
 
 impl Bus {
@@ -49,7 +65,7 @@ impl Bus {
     pub fn open(dir: impl Into<PathBuf>) -> Result<Bus, BusError> {
         let dir = dir.into();
         fs::create_dir_all(&dir).map_err(|e| io_err(&format!("create bus dir {}", dir.display()), &e))?;
-        Ok(Bus { dir })
+        Ok(Bus { dir, cache: Arc::new(Mutex::new(ProjectionCache::default())) })
     }
 
     /// Directory holding `bus.jsonl` and `bus.lock`.
@@ -69,7 +85,7 @@ impl Bus {
     /// failure surfaces as [`BusError::Io`] on later mutations.
     pub fn discover(cwd: &Path, tea_home: &Path) -> Bus {
         let dir = project::bus_dir(cwd, tea_home);
-        Bus::open(dir.clone()).unwrap_or(Bus { dir })
+        Bus::open(dir.clone()).unwrap_or_else(|_| Bus { dir, cache: Arc::new(Mutex::new(ProjectionCache::default())) })
     }
 
     /// Discover the bus for `cwd` using the default Tea home directory
@@ -299,6 +315,35 @@ impl Bus {
         })
     }
 
+    /// Publish transcript entries and/or the latest peer state in ONE locked
+    /// read-modify-append transaction (one `write_all` + one `sync_data`).
+    pub fn observe_peer(&self, peer: &str, entries: &[TranscriptEntry], state: Option<&PeerState>) -> Result<(), BusError> {
+        if entries.is_empty() && state.is_none() {
+            return Ok(());
+        }
+        let clean_peer = if entries.is_empty() { peer.to_string() } else { clean_peer_id(peer)? };
+        self.mutate(|b| {
+            if !entries.is_empty() {
+                let now = b.now_ms();
+                let mut next = b.state().next_transcript_seq;
+                let mut out = Vec::with_capacity(entries.len());
+                for entry in entries {
+                    let seq = next;
+                    next = next.checked_add(1).ok_or_else(|| BusError::Invalid("transcript sequence overflow".into()))?;
+                    out.push(normalize_transcript_entry(&clean_peer, entry, seq, now));
+                }
+                let data = to_value(&TranscriptBatch { peer: clean_peer.clone(), entries: out }, kinds::PEER_TRANSCRIPT)?;
+                b.push(&clean_peer, kinds::PEER_TRANSCRIPT, data);
+            }
+            if let Some(state) = state {
+                let published = normalize_peer_state(state, b.now_ms())?;
+                let data = to_value(&published, kinds::PEER_STATE)?;
+                b.push(&published.peer, kinds::PEER_STATE, data);
+            }
+            Ok(())
+        })
+    }
+
     /// Read transcript entries with `seq > since_seq` in ascending sequence
     /// order, at most `limit` entries (`limit == 0` returns empty).
     ///
@@ -444,36 +489,99 @@ impl Bus {
         self.dir.join(BUS_LOG)
     }
 
-    /// Projection read (no lock): ignores an incomplete last line.
+    /// Projection read (no lock): ignores an incomplete last line and reuses
+    /// the validated cache offset across calls.
     fn read_projection(&self) -> Result<Projection, BusError> {
-        let path = self.log_path();
-        let bytes = match fs::read(&path) {
-            Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Projection::default()),
-            Err(e) => return Err(io_err(&format!("read {}", path.display()), &e)),
-        };
-        events::replay(&bytes[..complete_prefix_len(&bytes)])
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        self.refresh_cache(&mut cache, false)?;
+        Ok(cache.proj.clone())
     }
 
-    /// Reload under the exclusive lock; repairs (truncates) a torn last line
-    /// left by a crashed writer so the next append starts on a clean line
-    /// boundary. The valid prefix is replayed before truncating so corrupt
-    /// complete lines never cause a destructive write.
-    fn load_locked(&self) -> Result<Projection, BusError> {
+    fn reload_cache(&self, cache: &mut ProjectionCache, repair: bool) -> Result<(), BusError> {
         let path = self.log_path();
         let bytes = match fs::read(&path) {
             Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Projection::default()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                *cache = ProjectionCache { initialized: true, ..Default::default() };
+                return Ok(());
+            }
             Err(e) => return Err(io_err(&format!("read {}", path.display()), &e)),
         };
         let valid_len = complete_prefix_len(&bytes);
         let proj = events::replay(&bytes[..valid_len])?;
-        if valid_len < bytes.len() {
-            let file = OpenOptions::new().write(true).open(&path).map_err(|e| io_err(&format!("open {} to repair torn tail", path.display()), &e))?;
-            file.set_len(valid_len as u64).map_err(|e| io_err(&format!("truncate torn tail of {}", path.display()), &e))?;
-            file.sync_data().map_err(|e| io_err(&format!("sync repaired {}", path.display()), &e))?;
+        if repair && valid_len < bytes.len() {
+            truncate_file(&path, valid_len as u64)?;
         }
-        Ok(proj)
+        let line_count = bytes[..valid_len].iter().filter(|&&b| b == b'\n').count();
+        let file_modified = fs::metadata(&path).ok().and_then(|m| m.modified().ok());
+        *cache = ProjectionCache { proj, offset: valid_len as u64, next_line_no: line_count + 1, initialized: true, file_modified };
+        Ok(())
+    }
+
+    fn apply_new_bytes(&self, cache: &mut ProjectionCache, bytes: &[u8]) -> Result<usize, BusError> {
+        let valid_len = complete_prefix_len(bytes);
+        let mut pos = 0usize;
+        while pos < valid_len {
+            let end = bytes[pos..valid_len]
+                .iter()
+                .position(|&b| b == b'\n')
+                .map(|rel| pos + rel)
+                .ok_or_else(|| BusError::Json("missing newline inside complete prefix".into()))?;
+            let line = &bytes[pos..end];
+            if !line.iter().all(|b| b.is_ascii_whitespace()) {
+                let env: Envelope =
+                    serde_json::from_slice(line).map_err(|e| BusError::Json(format!("bus.jsonl line {}: invalid event envelope: {e}", cache.next_line_no)))?;
+                events::apply(&mut cache.proj, env, cache.next_line_no)?;
+            }
+            cache.offset = cache.offset.saturating_add((end + 1 - pos) as u64);
+            cache.next_line_no += 1;
+            pos = end + 1;
+        }
+        Ok(valid_len)
+    }
+
+    fn refresh_cache(&self, cache: &mut ProjectionCache, repair: bool) -> Result<(), BusError> {
+        let path = self.log_path();
+        let meta = match fs::metadata(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if !cache.initialized || cache.offset != 0 {
+                    return self.reload_cache(cache, false);
+                }
+                cache.file_modified = None;
+                return Ok(());
+            }
+            Err(e) => return Err(io_err(&format!("stat {}", path.display()), &e)),
+        };
+        let len = meta.len();
+        let modified = meta.modified().ok();
+        if !cache.initialized
+            || len < cache.offset
+            || (len == cache.offset && cache.file_modified != modified && (cache.offset > 0 || cache.file_modified.is_some()))
+        {
+            return self.reload_cache(cache, repair);
+        }
+        if len == cache.offset {
+            cache.file_modified = modified;
+            return Ok(());
+        }
+        let mut file = File::open(&path).map_err(|e| io_err(&format!("open {} for incremental read", path.display()), &e))?;
+        file.seek(SeekFrom::Start(cache.offset)).map_err(|e| io_err(&format!("seek {} for incremental read", path.display()), &e))?;
+        let mut tail = Vec::new();
+        file.read_to_end(&mut tail).map_err(|e| io_err(&format!("read tail {}", path.display()), &e))?;
+        match self.apply_new_bytes(cache, &tail) {
+            Ok(valid_len) => {
+                if repair && valid_len < tail.len() {
+                    truncate_file(&path, cache.offset)?;
+                }
+                cache.file_modified = fs::metadata(&path).ok().and_then(|m| m.modified().ok());
+                Ok(())
+            }
+            Err(_) => {
+                *cache = ProjectionCache::default();
+                self.reload_cache(cache, repair)
+            }
+        }
     }
 
     /// Run one locked read-modify-append transaction. The closure sees the
@@ -482,31 +590,56 @@ impl Bus {
     /// are written with a single `write_all` + `sync_data`.
     fn mutate<T>(&self, f: impl FnOnce(&mut Batch<'_>) -> Result<T, BusError>) -> Result<T, BusError> {
         let _lock = acquire_lock(&self.dir)?;
-        let proj = self.load_locked()?;
-        let (ts, now_ms) = clock_now();
-        let mut batch = Batch::new(&proj, ts, now_ms);
-        let out = f(&mut batch)?;
-        let pending = batch.finish();
-        if !pending.is_empty() {
-            self.append_events(proj.last_seq, &pending)?;
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        self.refresh_cache(&mut cache, true)?;
+        let (pending, out) = {
+            let (ts, now_ms) = clock_now();
+            let mut batch = Batch::new(&cache.proj, ts, now_ms);
+            let out = f(&mut batch)?;
+            (batch.finish(), out)
+        };
+        if pending.is_empty() {
+            return Ok(out);
+        }
+        let base_seq = cache.proj.last_seq;
+        let (envelopes, written_bytes) = self.append_events(base_seq, &pending)?;
+        let env_count = envelopes.len();
+        let first_line_no = cache.next_line_no;
+        cache.offset = cache.offset.saturating_add(written_bytes as u64);
+        let mut apply_failed = false;
+        for (i, env) in envelopes.into_iter().enumerate() {
+            if events::apply(&mut cache.proj, env, first_line_no + i).is_err() {
+                apply_failed = true;
+                break;
+            }
+        }
+        cache.next_line_no = first_line_no.saturating_add(env_count);
+        cache.file_modified = fs::metadata(self.log_path()).ok().and_then(|m| m.modified().ok());
+        if apply_failed {
+            // Disk commit already succeeded; never report Err (caller would
+            // retry and duplicate the mutation). Drop cache for next read.
+            *cache = ProjectionCache::default();
         }
         Ok(out)
     }
 
-    fn append_events(&self, base_seq: u64, pending: &[PendingEvent]) -> Result<(), BusError> {
+    fn append_events(&self, base_seq: u64, pending: &[PendingEvent]) -> Result<(Vec<Envelope>, usize), BusError> {
         let mut buf = String::new();
+        let mut envelopes = Vec::with_capacity(pending.len());
         for (i, ev) in pending.iter().enumerate() {
             let envelope =
                 Envelope { seq: base_seq + 1 + i as u64, ts: ev.ts.clone(), actor: ev.actor.clone(), kind: ev.kind.to_string(), data: ev.data.clone() };
             let line = serde_json::to_string(&envelope).map_err(|e| BusError::Json(format!("serialize event: {e}")))?;
             buf.push_str(&line);
             buf.push('\n');
+            envelopes.push(envelope);
         }
+        let written = buf.len();
         let path = self.log_path();
         let mut file = OpenOptions::new().create(true).append(true).open(&path).map_err(|e| io_err(&format!("open {} for append", path.display()), &e))?;
         file.write_all(buf.as_bytes()).map_err(|e| io_err(&format!("append {}", path.display()), &e))?;
         file.sync_data().map_err(|e| io_err(&format!("sync {}", path.display()), &e))?;
-        Ok(())
+        Ok((envelopes, written))
     }
 }
 
@@ -570,6 +703,13 @@ impl<'a> Batch<'a> {
 /// no newline). Anything after it is an incomplete / torn final line.
 fn complete_prefix_len(bytes: &[u8]) -> usize {
     bytes.iter().rposition(|&b| b == b'\n').map(|i| i + 1).unwrap_or(0)
+}
+
+fn truncate_file(path: &Path, len: u64) -> Result<(), BusError> {
+    let file = OpenOptions::new().write(true).open(path).map_err(|e| io_err(&format!("open {} to repair torn tail", path.display()), &e))?;
+    file.set_len(len).map_err(|e| io_err(&format!("truncate torn tail of {}", path.display()), &e))?;
+    file.sync_data().map_err(|e| io_err(&format!("sync repaired {}", path.display()), &e))?;
+    Ok(())
 }
 
 /// Current UTC time as (RFC3339 envelope timestamp, Unix epoch milliseconds).
@@ -680,5 +820,71 @@ fn is_lock_contention(e: &std::io::Error, contended: Option<i32>) -> bool {
         // ERROR_LOCK_VIOLATION (Windows), EAGAIN/EWOULDBLOCK (Unix).
         (Some(code), _) => code == 33 || code == 11 || code == 35,
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod incremental_cache_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn temp_dir(name: &str) -> PathBuf {
+        static NEXT: AtomicUsize = AtomicUsize::new(1);
+        let dir = std::env::temp_dir().join(format!("tea_bus_cache_{name}_{}_{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn cached_handles_observe_each_other_and_external_appends() {
+        let dir = temp_dir("handles");
+        let a = Bus::open(&dir).unwrap();
+        let b = a.clone();
+        let external = Bus::open(&dir).unwrap();
+        let state = |peer: &str| PeerState { peer: peer.into(), provider: "tea".into(), status: PeerStatus::Working, ..Default::default() };
+        a.publish_state(&state("one")).unwrap();
+        b.publish_state(&state("two")).unwrap();
+        assert!(a.peer("two").is_some());
+        assert_eq!(a.snapshot().unwrap(), external.snapshot().unwrap());
+
+        // Append a valid envelope without going through this Bus handle.
+        let last_seq = a.tail_events(0, 1000).unwrap().iter().filter_map(|v| v.get("seq").and_then(Value::as_u64)).max().unwrap_or(0);
+        let env = serde_json::json!({"seq": last_seq + 1, "ts": "2026-12-31T00:00:00Z", "actor": "external", "kind": "peer/state", "data": state("external")});
+        use std::io::Write as _;
+        let mut f = OpenOptions::new().append(true).open(dir.join(BUS_LOG)).unwrap();
+        writeln!(f, "{}", serde_json::to_string(&env).unwrap()).unwrap();
+        drop(f);
+        assert!(a.peer("external").is_some(), "cached handle must absorb external append");
+        assert_eq!(a.snapshot().unwrap(), Bus::open(&dir).unwrap().snapshot().unwrap());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn observe_peer_commits_one_batch_and_next_write_repairs_torn_tail() {
+        let dir = temp_dir("observe");
+        let bus = Bus::open(&dir).unwrap();
+        let state = PeerState { peer: "p1".into(), provider: "tea".into(), status: PeerStatus::Working, ..Default::default() };
+        let entry = TranscriptEntry { role: TranscriptRole::ToolResult, text: "ok".into(), ..Default::default() };
+        bus.observe_peer("p1", &[entry], Some(&state)).unwrap();
+        let snap1 = bus.snapshot().unwrap();
+        assert!(snap1.peers.contains_key("p1"));
+        assert_eq!(bus.transcript("p1", 0, 10).len(), 1);
+
+        // Write a torn partial line at EOF; next mutation must truncate it before appending.
+        use std::io::Write as _;
+        let mut f = OpenOptions::new().append(true).open(dir.join(BUS_LOG)).unwrap();
+        f.write_all(b"{\"seq\":999,\"kind\":").unwrap();
+        drop(f);
+        let mut state2 = state.clone();
+        state2.status = PeerStatus::Idle;
+        bus.observe_peer("p1", &[], Some(&state2)).unwrap();
+
+        let fresh = Bus::open(&dir).unwrap();
+        assert_eq!(fresh.snapshot().unwrap(), bus.snapshot().unwrap());
+        assert_eq!(fresh.transcript("p1", 0, 10).len(), 1);
+        let last_seq = fresh.tail_events(0, 100).unwrap().iter().filter_map(|v| v.get("seq").and_then(Value::as_u64)).max().unwrap();
+        assert!(last_seq < 100, "seq 999 from torn line must not leak into applied seq");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

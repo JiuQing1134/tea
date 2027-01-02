@@ -18,6 +18,7 @@
 //!   long-lived memory.
 //! - A hard 4000-char cap keeps the memory small and cache-friendly.
 
+use crate::text_file::TextFile;
 use crate::tool::*;
 use async_trait::async_trait;
 use serde_json::json;
@@ -48,11 +49,13 @@ fn validate(content: &str, path: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn write_memory(path: &std::path::Path, content: &str) -> Result<(), String> {
+/// A new file is UTF-8, an existing one keeps its encoding.
+fn write_memory(path: &std::path::Path, old: Option<&TextFile>, content: &str) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("create dir failed: {e}"))?;
     }
-    std::fs::write(path, content).map_err(|e| format!("write memory failed: {e}"))
+    let bytes = old.map_or_else(|| Ok(content.as_bytes().to_vec()), |old| old.with_text(content)).map_err(|e| e.to_string())?;
+    std::fs::write(path, bytes).map_err(|e| format!("write memory failed: {e}"))
 }
 
 #[async_trait]
@@ -78,10 +81,33 @@ impl Tool for MemoryTool {
     }
 
     async fn execute(&self, call: &ToolCall, ctx: &ToolCtx) -> ToolResult {
+        let call_id = call.id.clone();
+        let (call, ctx) = (call.clone(), ctx.clone());
+        match tokio::task::spawn_blocking(move || MemoryTool.run(&call, &ctx)).await {
+            Ok(result) => result,
+            Err(error) => ToolResult::error(&call_id, format!("memory task failed: {error}")),
+        }
+    }
+}
+
+impl MemoryTool {
+    fn run(&self, call: &ToolCall, ctx: &ToolCtx) -> ToolResult {
         let action = arg_str(&call.arguments, "action").unwrap_or_else(|| "view".to_string());
         let path = memory_path(ctx);
         let path_s = MEMORY_REL.to_string();
-        let existing = std::fs::read_to_string(&path).unwrap_or_default();
+        // Other sessions may add entries too, from reading the file until it is written.
+        let locked = (action != "view").then(|| ctx.lock_for_change(std::slice::from_ref(&path), "memory", &call.id));
+        let _lock = match locked.transpose() {
+            Ok(lock) => lock,
+            Err(e) => return ToolResult::error(&call.id, format!("memory {action}: {e}")),
+        };
+        let old = match TextFile::read(&path, None) {
+            Ok(file) => Some(file),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            // Taken for an empty file, it would lose what it holds.
+            Err(e) => return ToolResult::error(&call.id, format!("memory {action}: cannot read {path_s}: {e}")),
+        };
+        let existing = old.as_ref().map(|file| file.text.as_str()).unwrap_or_default();
         match action.as_str() {
             "view" => {
                 let trimmed = existing.trim();
@@ -121,7 +147,7 @@ impl Tool for MemoryTool {
                 if let Err(e) = validate(&new_content, &path_s) {
                     return ToolResult::error(&call.id, format!("memory add: {e}"));
                 }
-                if let Err(e) = write_memory(&path, &new_content) {
+                if let Err(e) = write_memory(&path, old.as_ref(), &new_content) {
                     return ToolResult::error(&call.id, format!("memory add: {e}"));
                 }
                 ToolResult::ok(
@@ -160,7 +186,7 @@ impl Tool for MemoryTool {
                     if !new_content.trim().is_empty() {
                         new_content.push('\n');
                     }
-                    if let Err(e) = write_memory(&path, &new_content) {
+                    if let Err(e) = write_memory(&path, old.as_ref(), &new_content) {
                         return ToolResult::error(&call.id, format!("memory remove: {e}"));
                     }
                     ToolResult::ok(
@@ -182,7 +208,7 @@ impl Tool for MemoryTool {
                     if let Err(e) = validate(&new_content, &path_s) {
                         return ToolResult::error(&call.id, format!("memory replace: {e}"));
                     }
-                    if let Err(e) = write_memory(&path, &new_content) {
+                    if let Err(e) = write_memory(&path, old.as_ref(), &new_content) {
                         return ToolResult::error(&call.id, format!("memory replace: {e}"));
                     }
                     ToolResult::ok(
@@ -266,6 +292,52 @@ mod tests {
         let r = run(&ctx, "c10", json!({"action": "frobnicate"})).await;
         assert_eq!(r.status, tea_protocol::ToolStatus::Error);
         assert!(r.preview.contains("unknown memory action"), "{}", r.preview);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Each of them used to read the same old file, and the last one won.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn entries_that_several_agents_add_at_once_are_all_kept() {
+        let (_, dir) = setup("together");
+        let adding = (0..8).map(|n| {
+            // Every session has its own context.
+            let ctx = ToolCtx::new(&dir, dir.join("artifacts"));
+            tokio::spawn(async move {
+                for entry in 0..5 {
+                    let r = run(&ctx, "c", json!({"action": "add", "content": format!("fact {n}-{entry}")})).await;
+                    assert_eq!(r.status, tea_protocol::ToolStatus::Ok, "{}", r.preview);
+                }
+            })
+        });
+        for agent in adding.collect::<Vec<_>>() {
+            agent.await.unwrap();
+        }
+        let text = std::fs::read_to_string(dir.join(".tea").join("MEMORY.md")).unwrap();
+        assert_eq!(text.lines().filter(|line| line.starts_with("- fact")).count(), 40, "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A file that was not UTF-8 counted as empty, and `add` wrote over it.
+    #[tokio::test]
+    async fn entries_in_another_encoding_survive() {
+        let (ctx, dir) = setup("encodings");
+        let mem = dir.join(".tea").join("MEMORY.md");
+        std::fs::create_dir_all(dir.join(".tea")).unwrap();
+        std::fs::write(&mem, b"# Project memory\n\n- \xD6\xD0\xCE\xC4\n").unwrap();
+        let r = run(&ctx, "c1", json!({"action": "add", "content": "中文"})).await;
+        assert!(r.preview.contains("already in project memory"), "{}", r.preview);
+        let r = run(&ctx, "c2", json!({"action": "add", "content": "文中"})).await;
+        assert_eq!(r.status, tea_protocol::ToolStatus::Ok, "{}", r.preview);
+        assert_eq!(std::fs::read(&mem).unwrap(), b"# Project memory\n\n- \xD6\xD0\xCE\xC4\n- \xCE\xC4\xD6\xD0\n");
+
+        let unreadable = b"\xff\xfe-\x00\x00\x00";
+        std::fs::write(&mem, unreadable).unwrap();
+        for args in [json!({"action": "add", "content": "x"}), json!({"action": "view"})] {
+            let r = run(&ctx, "c3", args).await;
+            assert_eq!(r.status, tea_protocol::ToolStatus::Error);
+            assert!(r.preview.contains("cannot read .tea/MEMORY.md"), "{}", r.preview);
+        }
+        assert_eq!(std::fs::read(&mem).unwrap(), unreadable);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

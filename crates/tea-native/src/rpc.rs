@@ -52,13 +52,19 @@ pub enum CliResult {
     Balance(Result<Value, String>),
     Branch(Result<Value, String>),
     SessionDeleted(Result<Value, String>),
-    SkillsList(Result<Value, String>),
+    SkillsList {
+        query: String,
+        result: Result<Value, String>,
+    },
     SkillsSearch {
         query: String,
         result: Result<Value, String>,
     },
     SkillsChanged(Result<Value, String>),
-    PluginsList(Result<Value, String>),
+    PluginsList {
+        query: String,
+        result: Result<Value, String>,
+    },
     PluginsSearch {
         query: String,
         result: Result<Value, String>,

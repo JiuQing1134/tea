@@ -13,6 +13,7 @@ pub mod claude;
 pub mod cli;
 pub mod codex;
 pub mod hub;
+pub mod merge_all;
 pub mod paths;
 pub mod provider_catalog;
 pub mod subscription;

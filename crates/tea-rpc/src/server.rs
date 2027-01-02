@@ -1,4 +1,7 @@
+mod compact;
 use crate::protocol::{CommandFrame, RpcCommand, RpcOut};
+use crate::revert::{revert_change, RevertError};
+use crate::side_question::in_plain_text;
 use futures_util::StreamExt;
 use std::collections::HashMap;
 use std::path::Path;
@@ -11,7 +14,7 @@ use tea_core::{ApprovalDecision, ApprovalHandler, ApprovalRequest, DeltaHook, Ru
 use tea_llm::provider::{ModelRequest, Provider, StreamEvent};
 use tea_orchestrator::{Orchestrator, OrchestratorConfig, OrchestratorEvent, TaskApprovalHandler};
 use tea_policy::{PolicyEngine, PolicyMode, Rule};
-use tea_protocol::{Block, Event, EventLog, Message, Role};
+use tea_protocol::{Block, Event, EventLog, Message};
 use tea_tools::consent::{ConsentDecision, ConsentHandler, ConsentRequest};
 use tea_tools::question::{QuestionAnswer, QuestionHandler, QuestionRequest};
 use tea_tools::tool::{ToolCtx, ToolRegistry};
@@ -115,115 +118,6 @@ fn drain_events(log: &Arc<Mutex<EventLog>>, sent_seq: &mut u64, out_tx: &mpsc::U
 
 /// Maximum artifact content returned by `artifact_read` (bytes).
 const MAX_ARTIFACT_READ_BYTES: usize = 512 * 1024;
-
-/// Normalize a path for change-event matching: forward slashes and no leading `./`.
-fn normalize_change_path(path: &str) -> String {
-    let slashed = path.replace('\\', "/");
-    let mut s = slashed.as_str();
-    while let Some(rest) = s.strip_prefix("./") {
-        s = rest;
-    }
-    s.to_string()
-}
-
-/// Resolve a client-supplied path relative to the workspace. Rejects absolute
-/// paths, drive/UNC prefixes, any `..` component and symlink escapes.
-fn resolve_workspace_relative(workspace: &Path, path: &str) -> Result<PathBuf, String> {
-    if path.trim().is_empty() {
-        return Err("path must not be empty".to_string());
-    }
-    let normalized = path.replace('\\', "/");
-    let rel = Path::new(&normalized);
-    if rel.is_absolute() {
-        return Err(format!("path must be relative to the workspace: {path}"));
-    }
-    for component in rel.components() {
-        match component {
-            std::path::Component::Normal(_) | std::path::Component::CurDir => {}
-            _ => return Err(format!("path escapes the workspace: {path}")),
-        }
-    }
-    let root = tea_policy::normalize_path(workspace);
-    let target = tea_policy::normalize_path(&workspace.join(rel));
-    if target == root || !target.starts_with(&root) {
-        return Err(format!("path escapes the workspace: {path}"));
-    }
-    Ok(target)
-}
-
-struct ChangePreImage {
-    handle: Option<String>,
-    existed: bool,
-}
-
-/// Latest `file/changed` pre-image recorded for `path` (comparison normalizes
-/// slashes and leading `./`).
-fn latest_change_pre_image(log: &EventLog, path: &str) -> Option<ChangePreImage> {
-    let target = normalize_change_path(path);
-    log.events().iter().rev().find_map(|event| {
-        if event.kind != "file/changed" {
-            return None;
-        }
-        let event_path = event.data.get("path").and_then(|v| v.as_str())?;
-        if normalize_change_path(event_path) != target {
-            return None;
-        }
-        let handle = event
-            .data
-            .get("handle")
-            .and_then(|v| v.as_str())
-            .filter(|h| !h.is_empty())
-            .or_else(|| event.data.get("artifact").and_then(|v| v.as_str()).filter(|h| !h.is_empty()))
-            .map(str::to_string);
-        let existed = event.data.get("existed").and_then(|v| v.as_bool()).unwrap_or(true);
-        Some(ChangePreImage { handle, existed })
-    })
-}
-
-struct ChangeRevertOutcome {
-    existed: bool,
-    new_artifact: Option<String>,
-    event_write_error: Option<String>,
-}
-
-/// Revert the latest AI change to `path` using its recorded pre-image. A file
-/// that did not exist before the change is deleted; otherwise the pre-image is
-/// restored and the content being replaced is snapshotted for redo.
-fn revert_change(workspace: &Path, log: &Arc<Mutex<EventLog>>, path: &str) -> Result<ChangeRevertOutcome, String> {
-    let pre = {
-        let log = log.lock().map_err(|_| "event log lock poisoned".to_string())?;
-        latest_change_pre_image(&log, path).ok_or_else(|| format!("no AI file change recorded for `{path}`"))?
-    };
-    let target = resolve_workspace_relative(workspace, path)?;
-    let store = tea_tools::artifact::ArtifactStore::new(workspace.join(".tea/artifacts"));
-    let (existed, new_artifact, event_data) = if !pre.existed && pre.handle.is_none() {
-        match std::fs::remove_file(&target) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("failed to remove {path}: {e}")),
-        }
-        (false, None, serde_json::json!({"path": path, "existed": false}))
-    } else {
-        let handle = pre.handle.ok_or_else(|| format!("no pre-image snapshot is available for `{path}`"))?;
-        let snapshot = store.load(&handle)?;
-        let owner = format!("{}:change_revert:{}", std::process::id(), path);
-        let _lock = tea_tools::lock::acquire_workspace_lock(workspace, &target, &owner, "change_revert", tea_tools::lock::default_lock_timeout())?;
-        // Snapshot the content being replaced so this revert can be redone.
-        let current = std::fs::read_to_string(&target).ok();
-        let new_artifact = current.and_then(|content| store.save(&content).ok());
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("failed to create directory for {path}: {e}"))?;
-        }
-        std::fs::write(&target, snapshot.as_bytes()).map_err(|e| format!("failed to restore {path}: {e}"))?;
-        (true, new_artifact.clone(), serde_json::json!({"path": path, "existed": true, "artifact": handle, "new_artifact": new_artifact}))
-    };
-    let event_write_error = {
-        let mut log = log.lock().map_err(|_| "event log lock poisoned".to_string())?;
-        log.emit("change/reverted", event_data);
-        log.write_error().map(str::to_string)
-    };
-    Ok(ChangeRevertOutcome { existed, new_artifact, event_write_error })
-}
 
 /// Truncate artifact content to `max_bytes` on a UTF-8 char boundary.
 fn truncate_artifact_content(content: String, max_bytes: usize) -> (String, bool) {
@@ -627,6 +521,7 @@ fn approval_info(id: &str, task_id: Option<&str>, req: &ApprovalRequest) -> serd
         "reason": &req.reason,
         "risk": &req.risk,
         "rememberable": req.rememberable,
+        "persistable": req.persistable,
         "task_id": task_id,
     })
 }
@@ -657,6 +552,7 @@ impl ApprovalHandler for RpcApprovalHandler {
             reason: req.reason,
             preview: req.preview,
             rememberable: req.rememberable,
+            persistable: req.persistable,
             risk: req.risk,
             diff: req.diff,
             task_id: None,
@@ -838,6 +734,7 @@ impl TaskApprovalHandler for RpcTaskApprovalHandler {
             reason: req.reason,
             preview: req.preview,
             rememberable: req.rememberable,
+            persistable: req.persistable,
             risk: req.risk,
             diff: req.diff,
             task_id: Some(task_id.to_string()),
@@ -888,11 +785,17 @@ pub struct RpcServer {
     /// Resolved workspace layout convention (shared by the runner, the
     /// subagent tool and `get_state.layout_mode`).
     layout_rules: Arc<tea_layout::LayoutRules>,
+    /// Long-lived search engine so manifest and verified segment fingerprints
+    /// are reused across queries instead of reopened on every command.
+    search_engine: Option<Arc<tea_search::SessionSearch>>,
 }
 
 /// System prompt for side questions: the main conversation is read-only
 /// context and the side answer must not act on the workspace.
 const SIDE_SYSTEM_PROMPT: &str = "You are answering a side question about the conversation shown above. Use the conversation as context; answer the question concisely and directly. This side conversation is separate from the main conversation: do not modify files, run tools, or claim to have changed anything.";
+
+/// The longest answer, unless the user has chosen another limit.
+const SIDE_ANSWER_TOKENS: u32 = 2048;
 
 /// In-memory state for the side-question panel. Side Q/A turns live only here
 /// (never in the session event log), so follow-ups see prior side turns while
@@ -1072,7 +975,9 @@ fn parse_session_search_fields(raw: Option<&[String]>) -> Result<Option<Vec<tea_
 /// Uses the explicit RPC config roots (`config.config_dir`) rather than the
 /// process-wide default so embedded hosts and tests stay isolated.
 fn search_sessions_data(
-    config: &RpcConfig,
+    engine: Option<&tea_search::SessionSearch>,
+    config_dir: &Path,
+    workspace: &Path,
     query: &str,
     session: Option<&str>,
     fields: Option<&[String]>,
@@ -1080,8 +985,8 @@ fn search_sessions_data(
     include_within: bool,
 ) -> Result<serde_json::Value, String> {
     let fields = parse_session_search_fields(fields)?;
-    let new_root = tea_workspace::sessions::sessions_root_in(&config.config_dir, &config.workspace);
-    let legacy_root = tea_workspace::sessions::legacy_sessions_root(&config.workspace);
+    let new_root = tea_workspace::sessions::sessions_root_in(config_dir, workspace);
+    let legacy_root = tea_workspace::sessions::legacy_sessions_root(workspace);
     let sources: Vec<tea_search::SessionSource> = tea_workspace::sessions::list_session_dirs_in(&new_root, &legacy_root)
         .into_iter()
         .map(|s| tea_search::SessionSource { session_id: s.id, events_path: s.events })
@@ -1091,19 +996,24 @@ fn search_sessions_data(
     req.fields = fields;
     req.limit = limit.unwrap_or(tea_search::DEFAULT_LIMIT);
     req.include_within = include_within;
-    let index_dir = tea_search::default_index_dir(&config.config_dir, &config.workspace);
-    let frames = match tea_search::SessionSearch::open(&index_dir) {
-        Ok(engine) => {
-            // Best-effort incremental sync before searching.
-            let _ = engine.sync(&sources);
-            engine.search_blocking(&req, &sources)
-        }
-        Err(_) => {
+    // `SessionSearch::search` already performs an incremental stale-only sync;
+    // do not call an extra full `sync` first. Search itself falls back to scan
+    // internally on sync failures; also retain an outer scan fallback on errors.
+    let frames = match engine {
+        Some(engine) => match engine.search_blocking(&req, &sources) {
+            Ok(frames) => frames,
+            Err(_) => {
+                let mut frames = Vec::new();
+                tea_search::scan_search(&sources, &req, &mut |frame| frames.push(frame)).map_err(|e| e.to_string())?;
+                frames
+            }
+        },
+        None => {
             let mut frames = Vec::new();
-            tea_search::scan_search(&sources, &req, &mut |frame| frames.push(frame)).map(|_| frames)
+            tea_search::scan_search(&sources, &req, &mut |frame| frames.push(frame)).map_err(|e| e.to_string())?;
+            frames
         }
-    }
-    .map_err(|e| e.to_string())?;
+    };
 
     let mut hits: Vec<tea_search::SessionHit> = Vec::new();
     let mut within = serde_json::Map::new();
@@ -1240,6 +1150,8 @@ impl RpcServer {
             max_concurrent: config.task_max_concurrent.max(1),
             approver: task_approver,
         });
+        let index_dir = tea_search::default_index_dir(&config.config_dir, &config.workspace);
+        let search_engine = tea_search::SessionSearch::open(&index_dir).ok().map(Arc::new);
         Self {
             config,
             runner,
@@ -1252,6 +1164,7 @@ impl RpcServer {
             late_answers,
             orchestrator,
             layout_rules,
+            search_engine,
         }
     }
 
@@ -1334,7 +1247,11 @@ impl RpcServer {
         // pause tasks left running by a previous interrupted process; run after
         // subscribing so their updates reach the client.
         self.orchestrator.resume_queued();
-        let (done_tx, mut done_rx) = mpsc::unbounded_channel::<RunOutcome>();
+        enum Completed {
+            Turn(RunOutcome),
+            Compact(Box<RpcOut>),
+        }
+        let (done_tx, mut done_rx) = mpsc::unbounded_channel::<Completed>();
         let mut active_cancel: Option<CancellationToken> = None;
         // True once `cancel` was requested for the current turn; cleared when
         // the turn finishes or a new prompt starts. Drives `Cancelling`.
@@ -1580,7 +1497,7 @@ impl RpcServer {
                                 } else {
                                     runner.resume_turn_with_images(prior, &text, &images, &cfg, cancel_child).await
                                 };
-                                let _ = done.send(outcome);
+                                let _ = done.send(Completed::Turn(outcome));
                             });
                             cancel_requested = false;
                             active_cancel = Some(cancel);
@@ -1590,84 +1507,17 @@ impl RpcServer {
                                 let _ = out_tx.send(RpcOut::err(id, "compact", "turn already running"));
                                 continue;
                             }
-                            let prior = {
-                                let log = self.log.lock().unwrap();
-                                tea_session::resume_state(log.events()).messages
-                            };
-                            let mut msgs: Vec<tea_protocol::Message> = Vec::with_capacity(prior.len() + 1);
-                            msgs.push(tea_protocol::Message::system(self.runner.build_system_prompt_for(&self.config.run_cfg)));
-                            msgs.extend(prior.iter().cloned());
-                            let task = prior
-                                .iter()
-                                .find(|m| {
-                                    m.role == tea_protocol::Role::User
-                                        && !m.content.iter().any(|b| matches!(b, tea_protocol::Block::ToolResult { .. }))
-                                })
-                                .map(|m| m.text())
-                                .unwrap_or_default();
-                            let before = msgs.len();
-                            let cfg = self.config.run_cfg.clone();
+                            let cancel = CancellationToken::new();
+                            active_cancel = Some(cancel.clone());
+                            cancel_requested = false;
+                            let done = done_tx.clone();
+                            let runner = self.runner.clone();
                             let log = self.log.clone();
-                            // Manual "Compact now" keeps only the last 4 messages
-                            // verbatim (automatic compaction keeps 8), so it still
-                            // folds a short history such as one left right after an
-                            // auto-compaction. The events are written inside the
-                            // compaction bracket (`compact_messages_with_keep_recent_and_events`).
-                            match self
-                                .runner
-                                .compact_messages_with_keep_recent_and_events(&msgs, &task, &cfg, 4, |new_messages, result| {
-                                    let snapshot: Vec<tea_protocol::Message> =
-                                        new_messages.iter().filter(|m| m.role != tea_protocol::Role::System).cloned().collect();
-                                    let summary_chars = result.summary.chars().count();
-                                    if let Ok(mut log) = log.lock() {
-                                        log.emit(
-                                            "context/compacted",
-                                            serde_json::json!({
-                                                "manual": true,
-                                                "before_messages": before,
-                                                "after_messages": snapshot.len(),
-                                                "dropped_messages": result.dropped_messages,
-                                                "evidence_records": result.evidence.len(),
-                                                "summary_chars": summary_chars,
-                                                "llm_summary": cfg.compaction_llm,
-                                            }),
-                                        );
-                                        let checkpoint = serde_json::to_value(&result.checkpoint).unwrap_or_default();
-                                        log.emit("context/checkpoint", checkpoint);
-                                        log.emit("context/snapshot", serde_json::json!({"messages": snapshot, "reason": "manual"}));
-                                    }
-                                })
-                                .await
-                            {
-                                Some((new_messages, result)) => {
-                                    let after = new_messages.iter().filter(|m| m.role != tea_protocol::Role::System).count();
-                                    let summary_chars = result.summary.chars().count();
-                                    let _ = out_tx.send(RpcOut::ok(
-                                        id,
-                                        "compact",
-                                        Some(serde_json::json!({
-                                            "compacted": true,
-                                            "before_messages": before,
-                                            "after_messages": after,
-                                            "dropped_messages": result.dropped_messages,
-                                            "evidence_records": result.evidence.len(),
-                                            "summary_chars": summary_chars,
-                                            "llm_summary": cfg.compaction_llm,
-                                        })),
-                                    ));
-                                }
-                                None => {
-                                    let _ = out_tx.send(RpcOut::ok(
-                                        id,
-                                        "compact",
-                                        Some(serde_json::json!({
-                                            "compacted": false,
-                                            "reason": "nothing to compact",
-                                            "before_messages": before,
-                                        })),
-                                    ));
-                                }
-                            }
+                            let cfg = self.config.run_cfg.clone();
+                            tokio::spawn(async move {
+                                let reply = compact::run(id, runner, log, cfg, cancel).await;
+                                let _ = done.send(Completed::Compact(Box::new(reply)));
+                            });
                         }
                         RpcCommand::Cancel => {
                             let cancelled = if let Some(c) = &active_cancel {
@@ -1727,7 +1577,7 @@ impl RpcServer {
                             // `None` and the side question runs untraced.
                             let (conversation, trace_target): (Vec<Message>, Option<TraceTarget>) = {
                                 let log = self.log.lock().unwrap();
-                                let conversation = tea_session::derive_messages(log.events()).into_iter().filter(|m| m.role != Role::System).collect();
+                                let conversation = in_plain_text(tea_session::derive_messages(log.events()));
                                 let target = TraceTarget::from_event_log(&log);
                                 (conversation, target)
                             };
@@ -1741,7 +1591,10 @@ impl RpcServer {
                                 model: cfg.model.clone(),
                                 messages,
                                 tools: Vec::new(),
-                                max_output_tokens: Some(cfg.max_output_tokens.unwrap_or(2048)),
+                                max_output_tokens: Some(
+                                    cfg.max_output_tokens
+                                        .unwrap_or_else(|| tea_llm::claude::max_tokens_for_answer(&cfg.model, cfg.reasoning_effort.as_deref(), SIDE_ANSWER_TOKENS)),
+                                ),
                                 temperature: cfg.temperature,
                                 reasoning_effort: cfg.reasoning_effort.clone(),
                             };
@@ -2198,17 +2051,19 @@ impl RpcServer {
                             let _ = out_tx.send(out);
                             drain_events(&self.log, &mut sent_seq, &out_tx);
                         }
-                        RpcCommand::ChangeRevert { path } => {
-                            let out = match revert_change(&self.config.workspace, &self.log, &path) {
+                        RpcCommand::ChangeRevert { path, force } => {
+                            let out = match revert_change(&self.config.workspace, &self.log, &path, force) {
                                 Ok(outcome) => {
+                                    if let Some(handle) = &outcome.original {
+                                        self.runner.snapshot_restored(&path, handle);
+                                    }
                                     let mut data = serde_json::json!({
                                         "path": path,
                                         "reverted": true,
                                         "existed": outcome.existed,
+                                        "new_artifact": outcome.copy,
+                                        "other_changes": outcome.other_changes,
                                     });
-                                    if outcome.existed {
-                                        data["new_artifact"] = serde_json::json!(outcome.new_artifact);
-                                    }
                                     if let Some(error) = outcome.event_write_error {
                                         data["warning"] = serde_json::json!(format!(
                                             "change was reverted, but the change/reverted event could not be written: {error}"
@@ -2216,7 +2071,13 @@ impl RpcServer {
                                     }
                                     RpcOut::ok(id, "change_revert", Some(data))
                                 }
-                                Err(error) => RpcOut::err(id, "change_revert", error),
+                                Err(RevertError::OtherChanges) => RpcOut::err_code(
+                                    id,
+                                    "change_revert",
+                                    "other_changes",
+                                    format!("{path} also holds changes that the AI did not make; send `force: true` to undo them as well (a copy is kept)"),
+                                ),
+                                Err(RevertError::Failed(error)) => RpcOut::err(id, "change_revert", error),
                             };
                             let _ = out_tx.send(out);
                             drain_events(&self.log, &mut sent_seq, &out_tx);
@@ -2376,14 +2237,30 @@ impl RpcServer {
                             }
                         },
                         RpcCommand::SearchSessions { query, session, fields, limit, include_within } => {
-                            match search_sessions_data(&self.config, &query, session.as_deref(), fields.as_deref(), limit, include_within) {
-                                Ok(data) => {
-                                    let _ = out_tx.send(RpcOut::ok(id, "search_sessions", Some(data)));
+                            // Run filesystem/index work off the Tokio worker AND
+                            // do not await it inside the command loop: Stop,
+                            // approvals and other requests keep being served.
+                            let engine = self.search_engine.clone();
+                            let config_dir = self.config.config_dir.clone();
+                            let workspace = self.config.workspace.clone();
+                            let tx = out_tx.clone();
+                            tokio::spawn(async move {
+                                let result = tokio::task::spawn_blocking(move || {
+                                    search_sessions_data(engine.as_deref(), &config_dir, &workspace, &query, session.as_deref(), fields.as_deref(), limit, include_within)
+                                })
+                                .await;
+                                match result {
+                                    Ok(Ok(data)) => {
+                                        let _ = tx.send(RpcOut::ok(id, "search_sessions", Some(data)));
+                                    }
+                                    Ok(Err(e)) => {
+                                        let _ = tx.send(RpcOut::err(id, "search_sessions", e));
+                                    }
+                                    Err(e) => {
+                                        let _ = tx.send(RpcOut::err(id, "search_sessions", format!("search task failed: {e}")));
+                                    }
                                 }
-                                Err(e) => {
-                                    let _ = out_tx.send(RpcOut::err(id, "search_sessions", e));
-                                }
-                            }
+                            });
                         }
                         RpcCommand::TeamSnapshot => {
                             let board = rpc_team_board(&self.config);
@@ -2506,8 +2383,10 @@ impl RpcServer {
                     }
                 }
                 done = done_rx.recv(), if active_cancel.is_some() => {
-                    if let Some(outcome) = done {
-                        last_outcome = Some(outcome_label(&outcome).to_string());
+                    match done {
+                        Some(Completed::Turn(outcome)) => last_outcome = Some(outcome_label(&outcome).to_string()),
+                        Some(Completed::Compact(reply)) => { let _ = out_tx.send(*reply); }
+                        None => break,
                     }
                     active_cancel = None;
                     cancel_requested = false;

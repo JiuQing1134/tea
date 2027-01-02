@@ -1,13 +1,28 @@
-use futures_util::future::join_all;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tea_protocol::{ToolCall, ToolResult, ToolStatus};
+use tea_tools::change_gate::ChangeGate;
 use tea_tools::tool::{Tool, ToolCtx, ToolRegistry};
+
+/// How much longer than its time limit a call may take that is already
+/// changing files. That is a matter of milliseconds unless the disk hangs.
+const CHANGE_GRACE: Duration = Duration::from_secs(30);
+
+/// A call that is dropped while it waits must not change files later on.
+struct GiveUpOnDrop(ChangeGate);
+
+impl Drop for GiveUpOnDrop {
+    fn drop(&mut self) {
+        self.0.give_up();
+    }
+}
 
 /// Execute tool calls: consecutive read-only/parallel-safe calls run concurrently,
 /// everything else runs serially in order (§10.4, §16.4).
 pub async fn dispatch_calls(registry: Arc<ToolRegistry>, calls: Vec<ToolCall>, ctx: &ToolCtx) -> Vec<ToolResult> {
     let mut results = Vec::with_capacity(calls.len());
+    let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(2, 16);
+    let permits = Arc::new(tokio::sync::Semaphore::new(workers));
     let mut i = 0;
     while i < calls.len() {
         if is_parallel(&registry, &calls[i]) {
@@ -15,13 +30,29 @@ pub async fn dispatch_calls(registry: Arc<ToolRegistry>, calls: Vec<ToolCall>, c
             while j < calls.len() && is_parallel(&registry, &calls[j]) {
                 j += 1;
             }
-            let batch: Vec<ToolCall> = calls[i..j].to_vec();
-            let futs = batch.into_iter().map(|call| {
-                let reg = registry.clone();
-                let ctx = ctx.clone();
-                async move { run_one(reg, call, ctx).await }
-            });
-            results.extend(join_all(futs).await);
+            // Spawn onto Tokio workers so synchronous CPU/FS tool futures actually
+            // overlap; `join_all` on same-task futures ran them sequentially.
+            let handles: Vec<(String, tokio::task::JoinHandle<ToolResult>)> = calls[i..j]
+                .iter()
+                .cloned()
+                .map(|call| {
+                    let id = call.id.clone();
+                    let reg = registry.clone();
+                    let ctx = ctx.clone();
+                    let permits = permits.clone();
+                    let handle = tokio::spawn(async move {
+                        let _permit = permits.acquire_owned().await.ok();
+                        run_one(reg, call, ctx).await
+                    });
+                    (id, handle)
+                })
+                .collect();
+            for (id, handle) in handles {
+                match handle.await {
+                    Ok(result) => results.push(result),
+                    Err(error) => results.push(ToolResult::error(&id, format!("parallel tool task failed: {error}"))),
+                }
+            }
             i = j;
         } else {
             let r = run_one(registry.clone(), calls[i].clone(), ctx.clone()).await;
@@ -33,13 +64,7 @@ pub async fn dispatch_calls(registry: Arc<ToolRegistry>, calls: Vec<ToolCall>, c
 }
 
 fn is_parallel(registry: &ToolRegistry, call: &ToolCall) -> bool {
-    registry
-        .get(&call.name)
-        .map(|t| {
-            let s = t.spec();
-            s.read_only && s.parallel_safe
-        })
-        .unwrap_or(false)
+    registry.is_parallel_safe(&call.name)
 }
 
 async fn run_one(registry: Arc<ToolRegistry>, call: ToolCall, ctx: ToolCtx) -> ToolResult {
@@ -91,14 +116,26 @@ pub fn step_timeout_result(call: &ToolCall, elapsed: Duration, step_timeout_ms: 
 /// directly so their own Timeout result wins.
 pub async fn execute_with_step_timeout(tool: &dyn Tool, call: &ToolCall, ctx: &ToolCtx) -> ToolResult {
     let step_ms = ctx.step_timeout_ms;
-    if step_ms == 0 || tool.handles_step_timeout() {
+    let changes = ChangeGate::default();
+    let _stop = GiveUpOnDrop(changes.clone());
+    let ctx = &ToolCtx { changes: changes.clone(), ..ctx.clone() };
+    if step_ms == 0 || tool.handles_step_timeout_for(call) {
         return tool.execute(call, ctx).await;
     }
     let started = Instant::now();
-    match tokio::time::timeout(Duration::from_millis(step_ms), tool.execute(call, ctx)).await {
-        Ok(r) => r,
-        Err(_) => step_timeout_result(call, started.elapsed(), step_ms),
+    let mut running = tool.execute(call, ctx);
+    if let Ok(result) = tokio::time::timeout(Duration::from_millis(step_ms), &mut running).await {
+        return result;
     }
+    if changes.give_up() {
+        return step_timeout_result(call, started.elapsed(), step_ms);
+    }
+    // Files are changing. Only the real result tells which, and how to undo it.
+    tokio::time::timeout(CHANGE_GRACE, running).await.unwrap_or_else(|_| {
+        let mut result = step_timeout_result(call, started.elapsed(), step_ms);
+        result.preview.push_str(" It had begun to change files and may still do so: read them again before you go on.");
+        result
+    })
 }
 
 #[cfg(test)]
@@ -212,6 +249,23 @@ mod tests {
             tokio::time::sleep(Duration::from_secs(30)).await;
             ToolResult::ok(&call.id, "too late")
         }
+    }
+
+    #[tokio::test]
+    async fn explicit_verify_timeout_overrides_short_step_limit() {
+        let dir = std::env::temp_dir().join(format!("tea_verify_step_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut ctx = ToolCtx::new(&dir, dir.join("artifacts"));
+        ctx.step_timeout_ms = 10;
+        let slow = if cfg!(windows) { "ping -n 2 127.0.0.1 >nul" } else { "sleep 0.1" };
+        let mut check = call("check", "verify");
+        check.arguments = serde_json::json!({"commands":[slow],"timeout_secs":5});
+        let result = execute_with_step_timeout(&tea_tools::VerifyTool, &check, &ctx).await;
+        assert_eq!(result.status, tea_protocol::ToolStatus::Ok, "{}", result.preview);
+        check.arguments = serde_json::json!({"commands":[slow]});
+        let result = execute_with_step_timeout(&tea_tools::VerifyTool, &check, &ctx).await;
+        assert_eq!(result.status, tea_protocol::ToolStatus::Timeout);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

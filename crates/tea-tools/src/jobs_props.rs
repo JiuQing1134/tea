@@ -4,6 +4,7 @@
 //!
 //! Declared from `jobs.rs` as `#[cfg(test)] #[path = "jobs_props.rs"] mod props;`.
 
+use super::tests::text_of;
 use super::*;
 use proptest::prelude::*;
 use std::pin::Pin;
@@ -152,11 +153,11 @@ proptest! {
             });
         }
         let o = output.lock().unwrap();
-        prop_assert_eq!(&o.stdout, &stdout_text);
-        prop_assert_eq!(&o.stderr, &stderr_text);
+        prop_assert_eq!(&text_of(&o.stdout), &stdout_text);
+        prop_assert_eq!(&text_of(&o.stderr), &stderr_text);
         prop_assert_eq!(o.stdout_bytes, stdout_text.len());
         prop_assert_eq!(o.stderr_bytes, stderr_text.len());
-        prop_assert!(!o.truncated);
+        prop_assert!(!o.stdout.is_shortened() && !o.stderr.is_shortened());
     }
 }
 
@@ -397,10 +398,11 @@ mod gbk {
                 });
             }
             let o = output.lock().unwrap();
-            prop_assert_eq!(&o.stdout, &doc.text);
+            let text = text_of(&o.stdout);
+            prop_assert_eq!(&text, &doc.text);
             prop_assert_eq!(o.stdout_bytes, doc.bytes.len());
-            prop_assert!(!o.stdout.contains(REPLACEMENT));
-            prop_assert!(!o.stdout.chars().any(|c| (PUA_LO..=PUA_HI).contains(&c)));
+            prop_assert!(!text.contains(REPLACEMENT));
+            prop_assert!(!text.chars().any(|c| (PUA_LO..=PUA_HI).contains(&c)));
         }
     }
 }

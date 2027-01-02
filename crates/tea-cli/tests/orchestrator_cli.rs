@@ -155,6 +155,25 @@ fn deferred_dispatch_cancel_pause_and_delete_guard() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// A desktop window has the task; the terminal only writes into the store.
+#[test]
+fn a_running_task_can_be_paused_and_cancelled_from_a_terminal() {
+    let root = temp_dir("remote_stop");
+    let out = run_orch(&root, &["task", "dispatch", "--json", "a long job"]);
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    let store = root.join("ws/.tea/orchestrator.json");
+    for (command, from, to) in [("pause", "running", "paused"), ("cancel", "waiting_approval", "cancelled")] {
+        let mut data = json_of(&std::fs::read_to_string(&store).unwrap());
+        data["tasks"][0]["status"] = from.into();
+        let id = data["tasks"][0]["id"].as_str().unwrap().to_string();
+        std::fs::write(&store, data.to_string()).unwrap();
+        let out = run_orch(&root, &["task", command, &id, "--json"]);
+        assert_eq!(out.code, 0, "{}", out.stderr);
+        assert_eq!(json_of(&out.stdout)["task"]["status"], to);
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn wait_dispatch_runs_mock_task_and_steer_resumes_session() {
     let root = temp_dir("wait");

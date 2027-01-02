@@ -1,4 +1,8 @@
+use crate::artifact::ArtifactStore;
+use crate::change_gate::ChangeGate;
 use crate::jobs::JobRegistry;
+use crate::lock::{acquire_workspace_locks, default_lock_timeout, FileLockGuard};
+use crate::text_file::Encoding;
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use sha2::Digest;
@@ -30,6 +34,8 @@ pub struct ToolCtx {
     pub workspace_contained: bool,
     pub artifact_dir: PathBuf,
     pub cancel: CancellationToken,
+    /// Whether the running call may still change files.
+    pub changes: ChangeGate,
     pub ledger: Arc<Mutex<FileLedger>>,
     pub todos: Arc<Mutex<Vec<TodoItem>>>,
     /// Project-configured verify shell commands (from trusted .tea/config.toml).
@@ -86,6 +92,7 @@ impl ToolCtx {
             workspace_contained: true,
             artifact_dir: artifact_dir.into(),
             cancel: CancellationToken::new(),
+            changes: ChangeGate::default(),
             ledger: Arc::new(Mutex::new(FileLedger::default())),
             todos: Arc::new(Mutex::new(Vec::new())),
             verify_commands: Vec::new(),
@@ -119,6 +126,31 @@ impl ToolCtx {
         } else {
             self.cwd.as_ref().join(p)
         }
+    }
+
+    /// Lock `paths` against other sessions before a call reads and changes
+    /// them. This blocks, and it fails if the call took too long meanwhile.
+    pub fn lock_for_change(&self, paths: &[PathBuf], tool: &str, call_id: &str) -> Result<Vec<FileLockGuard>, String> {
+        let owner = format!("{}:{call_id}", std::process::id());
+        let locks = acquire_workspace_locks(&self.cwd, paths, &owner, tool, default_lock_timeout())?;
+        if !self.changes.begin() {
+            return Err(format!("{tool}: the call had already timed out, so nothing was changed"));
+        }
+        Ok(locks)
+    }
+
+    /// Keep what `path` holds for an undo, and how to read it. Returns the handle.
+    pub fn save_pre_image(&self, content: &[u8], path: &Path) -> Result<String, String> {
+        let handle = ArtifactStore::new(&self.artifact_dir).save_for_path(content, path)?;
+        if let Ok(mut ledger) = self.ledger.lock() {
+            ledger.note_snapshot(path, &handle);
+        }
+        Ok(handle)
+    }
+
+    /// See [`FileLedger::named_encoding`].
+    pub fn named_encoding(&self, path: &Path) -> Option<Encoding> {
+        self.ledger.lock().ok()?.named_encoding(path)
     }
 
     /// Validate a write target before any filesystem mutation. File-mutating
@@ -206,7 +238,10 @@ impl FileFingerprint {
 #[derive(Debug, Clone)]
 struct ReadRecord {
     fp: FileFingerprint,
+    /// Every line of this content is known: it was read in full or written by Tea.
     full: bool,
+    /// `read` returned the whole text, and it is still part of the conversation.
+    shown: bool,
     /// 1-based inclusive line ranges read so far (only meaningful when !full).
     ranges: Vec<(usize, usize)>,
 }
@@ -242,19 +277,71 @@ impl LedgerDecision {
     }
 }
 
+fn encoding_key(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
 /// Read/write ledger: tracks full vs partial reads, content fingerprints and
 /// writer claims so edits cannot be applied blindly or over stale/sibling state.
 #[derive(Default)]
 pub struct FileLedger {
     reads: HashMap<PathBuf, ReadRecord>,
     claims: HashMap<PathBuf, String>,
+    encodings: HashMap<PathBuf, Encoding>,
+    /// The named encodings of snapshots, by path and handle.
+    snapshot_encodings: HashMap<(PathBuf, String), Encoding>,
 }
 
 impl FileLedger {
+    /// The file at `path` is in `encoding`, whatever it looks like.
+    pub fn name_encoding(&mut self, path: &Path, encoding: Encoding) {
+        self.encodings.insert(encoding_key(path), encoding);
+    }
+
+    /// There is a new file at `path`, which has nothing to do with an earlier one.
+    pub fn forget_encoding(&mut self, path: &Path) {
+        self.encodings.remove(&encoding_key(path));
+    }
+
+    /// The artifact `handle` now holds what is at `path`.
+    pub fn note_snapshot(&mut self, path: &Path, handle: &str) {
+        let key = (encoding_key(path), handle.to_string());
+        match self.encodings.get(&key.0) {
+            Some(encoding) => self.snapshot_encodings.insert(key, *encoding),
+            None => self.snapshot_encodings.remove(&key),
+        };
+    }
+
+    /// The encoding that `path` was named to be in when `handle` was taken.
+    pub fn snapshot_encoding(&self, path: &Path, handle: &str) -> Option<Encoding> {
+        self.snapshot_encodings.get(&(encoding_key(path), handle.to_string())).copied()
+    }
+
+    /// `path` holds what is in the artifact `handle` again.
+    pub fn snapshot_restored(&mut self, path: &Path, handle: &str) {
+        match self.snapshot_encoding(path, handle) {
+            Some(encoding) => self.name_encoding(path, encoding),
+            None => self.forget_encoding(path),
+        }
+    }
+
+    pub fn named_encoding(&self, path: &Path) -> Option<Encoding> {
+        if self.encodings.is_empty() {
+            return None;
+        }
+        self.encodings.get(&std::fs::canonicalize(path).ok()?).copied()
+    }
+
+    /// Every named encoding, by canonical path.
+    pub fn named_encodings(&self) -> &HashMap<PathBuf, Encoding> {
+        &self.encodings
+    }
+
     pub fn record_read(&mut self, path: &PathBuf, fp: FileFingerprint, full: bool, range: Option<(usize, usize)>) {
         if let Some(rec) = self.reads.get_mut(path) {
             if rec.fp == fp {
                 rec.full |= full;
+                rec.shown |= full;
                 if let Some(r) = range {
                     rec.ranges.push(r);
                 }
@@ -262,17 +349,27 @@ impl FileLedger {
             }
         }
         let ranges = range.into_iter().collect();
-        self.reads.insert(path.clone(), ReadRecord { fp, full, ranges });
+        self.reads.insert(path.clone(), ReadRecord { fp, full, shown: full, ranges });
     }
 
     /// Record content that we just wrote: we know its exact new state, so a
-    /// subsequent edit does not need an extra read.
+    /// subsequent edit does not need an extra read. The model has not seen the
+    /// new file as a whole, so its next full read still returns the text.
     pub fn record_written(&mut self, path: &Path, fp: FileFingerprint) {
-        self.reads.insert(path.to_path_buf(), ReadRecord { fp, full: true, ranges: Vec::new() });
+        self.reads.insert(path.to_path_buf(), ReadRecord { fp, full: true, shown: false, ranges: Vec::new() });
     }
 
+    /// True while the conversation still holds the full text of this very content.
     pub fn is_full_read_unchanged(&self, path: &PathBuf, current: &FileFingerprint) -> bool {
-        self.reads.get(path).map(|r| r.full && r.fp == *current).unwrap_or(false)
+        self.reads.get(path).map(|r| r.shown && r.fp == *current).unwrap_or(false)
+    }
+
+    /// Earlier `read` results may no longer be in the conversation (a new turn,
+    /// a compaction, a context edit): the next full read returns the text again.
+    pub fn forget_shown(&mut self) {
+        for rec in self.reads.values_mut() {
+            rec.shown = false;
+        }
     }
 
     pub fn decide_write(&self, path: &PathBuf, current: &FileFingerprint, writer: &str) -> LedgerDecision {
@@ -358,20 +455,44 @@ pub trait Tool: Send + Sync {
     fn handles_step_timeout(&self) -> bool {
         false
     }
+    /// Some tools have an explicit per-call timeout overriding the step default.
+    fn handles_step_timeout_for(&self, _call: &ToolCall) -> bool {
+        self.handles_step_timeout()
+    }
     async fn execute(&self, call: &ToolCall, ctx: &ToolCtx) -> ToolResult;
+}
+
+struct RegisteredTool {
+    tool: Arc<dyn Tool>,
+    spec: ToolSpec,
+}
+
+struct ToolSpecSnapshot {
+    specs: Arc<Vec<ToolSpec>>,
+    all_tokens: u64,
+    mcp_tokens: u64,
+    builtin_tokens: u64,
+}
+
+#[derive(Default)]
+struct ToolRegistryInner {
+    tools: HashMap<String, RegisteredTool>,
+    snapshot: Option<Arc<ToolSpecSnapshot>>,
 }
 
 /// Registry of available tools. Cheaply cloneable and interior-mutable
 /// (`Arc<RwLock<..>>`) so long-lived handles (e.g. the kernel's `Arc<ToolRegistry>`
 /// and MCP `tools/list_changed` watchers) observe dynamic registrations/removals.
+/// `ToolSpec` and token estimates are cached per registration revision rather
+/// than rebuilt from every tool's `spec()` callback on every model step.
 #[derive(Clone)]
 pub struct ToolRegistry {
-    tools: Arc<RwLock<HashMap<String, Arc<dyn Tool>>>>,
+    inner: Arc<RwLock<ToolRegistryInner>>,
 }
 
 impl ToolRegistry {
     pub fn new() -> Self {
-        Self { tools: Arc::new(RwLock::new(HashMap::new())) }
+        Self { inner: Arc::new(RwLock::new(ToolRegistryInner::default())) }
     }
     /// Register (or replace) a tool by `spec().name`.
     pub fn register(&mut self, tool: Arc<dyn Tool>) {
@@ -380,33 +501,76 @@ impl ToolRegistry {
     /// Register (or replace) a tool through a shared handle (`&self`), used
     /// for dynamic updates such as MCP `tools/list_changed`.
     pub fn register_shared(&self, tool: Arc<dyn Tool>) {
-        let name = tool.spec().name.clone();
-        if let Ok(mut map) = self.tools.write() {
-            map.insert(name, tool);
+        let spec = tool.spec();
+        let name = spec.name.clone();
+        if let Ok(mut inner) = self.inner.write() {
+            inner.tools.insert(name, RegisteredTool { tool, spec });
+            inner.snapshot = None;
         }
     }
     /// Remove a tool by name. Returns true when a tool was actually removed.
     pub fn unregister(&self, name: &str) -> bool {
-        self.tools.write().map(|mut map| map.remove(name).is_some()).unwrap_or(false)
+        self.inner
+            .write()
+            .map(|mut inner| {
+                let removed = inner.tools.remove(name).is_some();
+                if removed {
+                    inner.snapshot = None;
+                }
+                removed
+            })
+            .unwrap_or(false)
     }
     pub fn get(&self, name: &str) -> Option<Arc<dyn Tool>> {
-        self.tools.read().ok().and_then(|map| map.get(name).cloned())
+        self.inner.read().ok().and_then(|inner| inner.tools.get(name).map(|entry| entry.tool.clone()))
     }
+
+    fn snapshot(&self) -> Arc<ToolSpecSnapshot> {
+        if let Ok(inner) = self.inner.read() {
+            if let Some(snapshot) = &inner.snapshot {
+                return snapshot.clone();
+            }
+        }
+        let Ok(mut inner) = self.inner.write() else {
+            return Arc::new(ToolSpecSnapshot { specs: Arc::new(Vec::new()), all_tokens: 0, mcp_tokens: 0, builtin_tokens: 0 });
+        };
+        if inner.snapshot.is_none() {
+            let mut specs: Vec<ToolSpec> = inner.tools.values().map(|entry| entry.spec.clone()).collect();
+            specs.sort_by(|a, b| a.name.cmp(&b.name));
+            let mcp_tokens: u64 =
+                specs.iter().filter(|s| s.name.starts_with("mcp__")).map(|s| tea_context::estimate_tool_specs_tokens(std::slice::from_ref(s))).sum();
+            let all_tokens = tea_context::estimate_tool_specs_tokens(&specs);
+            let builtin_tokens = all_tokens.saturating_sub(mcp_tokens);
+            inner.snapshot = Some(Arc::new(ToolSpecSnapshot { specs: Arc::new(specs), all_tokens, mcp_tokens, builtin_tokens }));
+        }
+        inner.snapshot.clone().expect("snapshot initialized")
+    }
+
+    /// Cached sorted spec snapshot + cached `(all, mcp, builtin)` token estimates.
+    pub fn spec_bundle(&self) -> (Arc<Vec<ToolSpec>>, u64, u64, u64) {
+        let snapshot = self.snapshot();
+        (snapshot.specs.clone(), snapshot.all_tokens, snapshot.mcp_tokens, snapshot.builtin_tokens)
+    }
+
+    /// Cached parallel scheduling flags without invoking `Tool::spec()`.
+    pub fn is_parallel_safe(&self, name: &str) -> bool {
+        self.inner.read().ok().and_then(|inner| inner.tools.get(name).map(|entry| entry.spec.read_only && entry.spec.parallel_safe)).unwrap_or(false)
+    }
+
     /// Deterministic tool list (sorted by name) for cache-stable prompts.
     pub fn specs(&self) -> Vec<ToolSpec> {
-        let mut v: Vec<ToolSpec> = self.tools.read().map(|map| map.values().map(|t| t.spec()).collect()).unwrap_or_default();
-        v.sort_by(|a, b| a.name.cmp(&b.name));
-        v
+        self.snapshot().specs.as_ref().clone()
     }
     pub fn names(&self) -> Vec<String> {
-        let mut v: Vec<String> = self.tools.read().map(|map| map.keys().cloned().collect()).unwrap_or_default();
+        let mut v: Vec<String> = self.inner.read().map(|inner| inner.tools.keys().cloned().collect()).unwrap_or_default();
         v.sort();
         v
     }
     /// All registered tools (sorted by name) for building filtered child
     /// registries (e.g. subagents without the `subagent` tool itself).
     pub fn tools(&self) -> Vec<Arc<dyn Tool>> {
-        let mut v: Vec<(String, Arc<dyn Tool>)> = self.tools.read().map(|map| map.iter().map(|(k, t)| (k.clone(), t.clone())).collect()).unwrap_or_default();
+        let mut v: Vec<(String, Arc<dyn Tool>)> =
+            self.inner.read().map(|inner| inner.tools.iter().map(|(k, entry)| (k.clone(), entry.tool.clone())).collect()).unwrap_or_default();
         v.sort_by(|a, b| a.0.cmp(&b.0));
         v.into_iter().map(|(_, t)| t).collect()
     }
@@ -492,5 +656,53 @@ mod tests {
         let fresh = ws.join("newdir").join("sub").join("file.txt");
         assert!(ctx.reject_unsafe_write_path(&fresh).is_ok());
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod registry_cache_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingSpecTool {
+        spec_calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl Tool for CountingSpecTool {
+        fn spec(&self) -> ToolSpec {
+            self.spec_calls.fetch_add(1, Ordering::SeqCst);
+            ToolSpec {
+                name: "cached_count_test".into(),
+                description: "counted".into(),
+                schema: json!({"type":"object","properties":{"x":{"type":"string"}}}),
+                read_only: true,
+                parallel_safe: true,
+                irreversible: false,
+            }
+        }
+        async fn execute(&self, call: &ToolCall, _ctx: &ToolCtx) -> ToolResult {
+            ToolResult::ok(&call.id, "ok")
+        }
+    }
+
+    #[test]
+    fn registry_reuses_cached_spec_and_flags_across_reads_and_invalidates_on_register() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let registry = ToolRegistry::new();
+        registry.register_shared(Arc::new(CountingSpecTool { spec_calls: calls.clone() }));
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "registration computes spec once");
+        for _ in 0..20 {
+            assert!(registry.is_parallel_safe("cached_count_test"));
+            let (specs, all, mcp, builtin) = registry.spec_bundle();
+            assert_eq!(specs.len(), 1);
+            assert!(all > 0 && mcp == 0 && builtin == all);
+            assert_eq!(registry.specs().len(), 1);
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "cached reads never invoke Tool::spec() again");
+        registry.unregister("cached_count_test");
+        assert!(!registry.is_parallel_safe("cached_count_test"));
+        registry.register_shared(Arc::new(CountingSpecTool { spec_calls: calls.clone() }));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 }

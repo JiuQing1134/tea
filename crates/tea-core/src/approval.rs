@@ -25,6 +25,11 @@ pub struct ApprovalRequest {
     /// degrade to a one-time allow and no grant is remembered.
     #[serde(default = "default_true")]
     pub rememberable: bool,
+    /// False when files in the repository decide what the request does
+    /// (`Decision.persistable == false`): `AllowAlways` then degrades to
+    /// `AllowSession` and nothing is stored.
+    #[serde(default = "default_true")]
+    pub persistable: bool,
     /// Coarse risk level for the request (`low` | `medium` | `high` |
     /// `critical`), derived from the tool call and the policy engine.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -33,6 +38,18 @@ pub struct ApprovalRequest {
     /// apply (write / edit / apply_patch).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diff: Option<String>,
+}
+
+impl ApprovalRequest {
+    /// What an answer really grants: an answer that lasts longer than the
+    /// policy allows shrinks to the longest grant that it does allow.
+    pub fn granted_by(&self, answer: ApprovalDecision) -> ApprovalDecision {
+        match answer {
+            ApprovalDecision::AllowSession | ApprovalDecision::AllowAlways if !self.rememberable => ApprovalDecision::AllowOnce,
+            ApprovalDecision::AllowAlways if !self.persistable => ApprovalDecision::AllowSession,
+            other => other,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

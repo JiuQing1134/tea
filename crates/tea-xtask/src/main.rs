@@ -19,6 +19,8 @@
 //! Run `cargo xtask help` for this list.
 
 mod installer_art;
+// Only the Windows installer shows the agreement.
+#[cfg(any(windows, test))]
 mod installer_license;
 mod make_icon;
 mod packaging;

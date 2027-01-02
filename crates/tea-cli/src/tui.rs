@@ -324,20 +324,8 @@ impl TuiState {
         let Some(pending) = self.approval.take() else { return };
         let dec = match selected {
             0 => ApprovalDecision::AllowOnce,
-            1 => {
-                if pending.req.rememberable {
-                    ApprovalDecision::AllowSession
-                } else {
-                    ApprovalDecision::AllowOnce
-                }
-            }
-            2 => {
-                if pending.req.rememberable {
-                    ApprovalDecision::AllowAlways
-                } else {
-                    ApprovalDecision::AllowOnce
-                }
-            }
+            1 => pending.req.granted_by(ApprovalDecision::AllowSession),
+            2 => pending.req.granted_by(ApprovalDecision::AllowAlways),
             _ => {
                 let fb = feedback.unwrap_or_default();
                 let fb = fb.trim();
@@ -663,8 +651,13 @@ impl TuiState {
                 lines.push(Line::from(l));
             }
         }
-        if !p.req.rememberable {
-            lines.push(Line::from(Span::styled("(non-rememberable: s/a act as allow once and nothing is persisted)", Style::default().fg(Color::Yellow))));
+        let limit = match (p.req.rememberable, p.req.persistable) {
+            (false, _) => Some("(non-rememberable: s/a act as allow once and nothing is persisted)"),
+            (true, false) => Some("(runs repository code: a lasts for this session only and nothing is persisted)"),
+            _ => None,
+        };
+        if let Some(limit) = limit {
+            lines.push(Line::from(Span::styled(limit, Style::default().fg(Color::Yellow))));
         }
         lines.push(Line::from(""));
         if p.edit_feedback {
@@ -679,7 +672,7 @@ impl TuiState {
                 if selected {
                     st = st.bg(Color::Blue).fg(Color::White).add_modifier(Modifier::BOLD);
                 }
-                if !p.req.rememberable && (idx == 1 || idx == 2) {
+                if (idx == 1 && !p.req.rememberable) || (idx == 2 && limit.is_some()) {
                     st = st.add_modifier(Modifier::DIM);
                 }
                 spans.push(Span::styled(format!(" [{key}] {label} "), st));
@@ -938,9 +931,10 @@ pub async fn run(args: TuiArgs) -> anyhow::Result<i32> {
     let (to_ui, ui_rx) = mpsc::unbounded_channel::<UiMsg>();
     let delta_tx = to_ui.clone();
     let provider_for_verifier = provider.clone();
+    let layout = Arc::new(tea_layout::resolve_for(&cwd));
     let mut runner = Runner::new(provider, registry, log.clone(), ctx)
         .with_policy(policy)
-        .with_layout(Arc::new(tea_layout::resolve_for(&cwd)))
+        .with_layout(layout.clone())
         .with_approver(Arc::new(UiApprover { tx: to_ui.clone() }))
         .with_delta_hook(Arc::new(move |_step, kind, delta| {
             if kind == "text" {
@@ -968,7 +962,7 @@ pub async fn run(args: TuiArgs) -> anyhow::Result<i32> {
         context_window: args.context_window.or(eff.config.context_window),
         verify_gate: !(args.no_verify || eff.config.no_verify.unwrap_or(false)),
         no_progress_limit: 0,
-        plan_first: !args.no_plan && eff.config.plan_first.unwrap_or(true),
+        plan_first: !args.no_plan && eff.config.plan_first.unwrap_or(false),
         scope_allow: eff.config.scope_allow.clone(),
         role_models: role_models(&eff),
         compaction_llm: args.compact_llm || eff.config.compaction_llm.unwrap_or(false),
@@ -1010,8 +1004,11 @@ pub async fn run(args: TuiArgs) -> anyhow::Result<i32> {
         cwd.display().to_string(),
         log.lock().unwrap().len(),
     );
-    for w in &eff.warnings {
+    for w in eff.warnings.iter().chain(&layout.problem) {
         state.push_system(format!("config warning: {w}"));
+    }
+    if let Some(advice) = tea_tools::sandbox::advice() {
+        state.push_system(format!("sandbox warning: {advice}"));
     }
     if has_history {
         state.push_system(format!("resumed session {} ({} events)", session_id, log.lock().unwrap().len()));
@@ -1073,6 +1070,7 @@ mod tests {
             reason: "unrecognized command".into(),
             preview: "cargo test --all".into(),
             rememberable,
+            persistable: rememberable,
             risk: None,
             diff: None,
         }
@@ -1187,6 +1185,14 @@ mod tests {
         assert!(text.contains("non-rememberable"), "{text}");
         st.on_key(key(KeyCode::Char('a')));
         assert_eq!(rx.try_recv().unwrap(), ApprovalDecision::AllowOnce);
+
+        // Runs repository code: 'a' becomes AllowSession.
+        let (tx, mut rx) = oneshot::channel();
+        st.on_ui_msg(UiMsg::Approval { req: ApprovalRequest { persistable: false, ..approval_req(true) }, reply: tx });
+        let text = render_text(&st, 110, 30);
+        assert!(text.contains("this session only"), "{text}");
+        st.on_key(key(KeyCode::Char('a')));
+        assert_eq!(rx.try_recv().unwrap(), ApprovalDecision::AllowSession);
 
         // Keyboard selection: Right moves to "allow for session"; Enter confirms.
         let (tx, mut rx) = oneshot::channel();

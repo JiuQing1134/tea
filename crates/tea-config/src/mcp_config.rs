@@ -11,7 +11,7 @@
 //! atomically (owner-private permissions on Unix). Env values, HTTP header
 //! values and OAuth secrets are never logged by these helpers.
 
-use crate::{mcp_env_entry_valid, mcp_env_key_valid, mcp_header_entry_valid, write_private_atomic, McpConfig, McpServerEntry};
+use crate::{mcp_env_entry_valid, mcp_env_key_valid, mcp_header_entry_valid, write_private_atomic, ConfigLock, McpConfig, McpServerEntry};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -169,6 +169,7 @@ pub fn load_user_mcp_config(config_dir: &Path) -> Result<McpConfig, String> {
 pub fn save_user_mcp_config(config_dir: &Path, config: &McpConfig) -> Result<McpConfig, String> {
     let config = normalize_config(config.clone());
     validate_config(&config)?;
+    let _lock = ConfigLock::acquire(config_dir).map_err(|e| e.to_string())?;
     write_mcp_config(config_dir, &config)?;
     Ok(config)
 }
@@ -179,6 +180,7 @@ pub fn upsert_mcp_server(config_dir: &Path, entry: &McpServerEntry) -> Result<Mc
     let mut entry = entry.clone();
     entry.name = entry.name.trim().to_string();
     validate_server(&entry)?;
+    let _lock = ConfigLock::acquire(config_dir).map_err(|e| e.to_string())?;
     let mut config = load_user_mcp_config(config_dir)?;
     // Existing hand-edited configs may contain duplicate names; keep the first
     // slot and drop later duplicates.
@@ -205,6 +207,7 @@ pub fn upsert_mcp_server(config_dir: &Path, entry: &McpServerEntry) -> Result<Mc
 /// Remove a user MCP server by name; returns the remaining config.
 pub fn delete_mcp_server(config_dir: &Path, name: &str) -> Result<McpConfig, String> {
     let name = name.trim();
+    let _lock = ConfigLock::acquire(config_dir).map_err(|e| e.to_string())?;
     let mut config = load_user_mcp_config(config_dir)?;
     let before = config.servers.len();
     config.servers.retain(|s| s.name.trim() != name);
@@ -218,6 +221,7 @@ pub fn delete_mcp_server(config_dir: &Path, name: &str) -> Result<McpConfig, Str
 /// Enable or disable a user MCP server by name; returns the updated config.
 pub fn set_mcp_server_enabled(config_dir: &Path, name: &str, enabled: bool) -> Result<McpConfig, String> {
     let name = name.trim();
+    let _lock = ConfigLock::acquire(config_dir).map_err(|e| e.to_string())?;
     let mut config = load_user_mcp_config(config_dir)?;
     let Some(slot) = config.servers.iter_mut().find(|s| s.name.trim() == name) else {
         return Err(format!("MCP server `{name}` not found in {}", user_mcp_config_path(config_dir).display()));

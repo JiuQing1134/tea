@@ -1,6 +1,6 @@
 use crate::artifact::ArtifactStore;
 use crate::edit::make_diff;
-use crate::lock::{acquire_workspace_lock, default_lock_timeout};
+
 use crate::tool::*;
 use async_trait::async_trait;
 use serde_json::json;
@@ -32,6 +32,21 @@ impl Tool for RevertTool {
     }
 
     async fn execute(&self, call: &ToolCall, ctx: &ToolCtx) -> ToolResult {
+        let call = call.clone();
+        let ctx = ctx.clone();
+        let call_id = call.id.clone();
+        match tokio::task::spawn_blocking(move || RevertTool.run_blocking(&call, &ctx)).await {
+            Ok(result) => result,
+            Err(error) => ToolResult::error(&call_id, format!("revert task failed: {error}")),
+        }
+    }
+}
+
+impl RevertTool {
+    /// Synchronous critical section (workspace file lock, read, ledger check,
+    /// write and ledger update) run on a blocking thread so lock waits and
+    /// file IO never stall a Tokio worker.
+    fn run_blocking(&self, call: &ToolCall, ctx: &ToolCtx) -> ToolResult {
         let Some(path_str) = arg_str(&call.arguments, "path") else {
             return missing_arg_error(&call.id, "revert", "path");
         };
@@ -46,25 +61,32 @@ impl Tool for RevertTool {
         // A handle can only restore the file it was snapshotted from (INV-B-23).
         // A path-bound handle may also restore a currently missing target (revert
         // of a delete/move), whereas an unbound handle is always refused.
-        let snapshot = match store.load_for_path(&handle, &path) {
+        let snapshot = match store.load_bytes_for_path(&handle, &path) {
             Ok(s) => s,
             Err(e) => return ToolResult::error(&call.id, format!("revert failed: {e}")),
         };
         // Cross-process workspace lock: held from before reading the current
         // content until after the restore and ledger update.
-        let owner = format!("{}:{}", std::process::id(), call.id);
-        let _lock = match acquire_workspace_lock(&ctx.cwd, &path, &owner, "revert", default_lock_timeout()) {
-            Ok(guard) => guard,
+        let _lock = match ctx.lock_for_change(std::slice::from_ref(&path), "revert", &call.id) {
+            Ok(lock) => lock,
             Err(e) => return ToolResult::error(&call.id, e),
         };
         let existed = path.exists();
         let old = if existed {
-            match std::fs::read_to_string(&path) {
+            match std::fs::read(&path) {
                 Ok(s) => s,
                 Err(e) => return ToolResult::error(&call.id, format!("revert failed: cannot read {path_str}: {e}")),
             }
         } else {
-            String::new()
+            Vec::new()
+        };
+        let pre_image = if existed {
+            match ctx.save_pre_image(&old, &path) {
+                Ok(handle) => Some(handle),
+                Err(e) => return ToolResult::error(&call.id, format!("cannot save original {path_str}: {e}")),
+            }
+        } else {
+            None
         };
         {
             let mut ledger = match ctx.ledger.lock() {
@@ -75,9 +97,6 @@ impl Tool for RevertTool {
                 return ToolResult::error(&call.id, d.message(&path_str, "revert"));
             }
         }
-        // Snapshot the content that is about to be overwritten so this revert
-        // can itself be reverted (the new pre-image is the post-edit content).
-        let pre_image = if existed { store.save_for_path(&old, &path).ok() } else { None };
         let write_res: Result<(), String> = (|| {
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent).map_err(|e| format!("create dir failed: {e}"))?;
@@ -90,12 +109,17 @@ impl Tool for RevertTool {
             }
             return ToolResult::error(&call.id, e);
         }
-        let fp = FileFingerprint::from_bytes(&path, snapshot.as_bytes());
+        let fp = FileFingerprint::from_bytes(&path, &snapshot);
+        let old_encoding = ctx.named_encoding(&path);
         if let Ok(mut ledger) = ctx.ledger.lock() {
             ledger.release(&path, &call.id);
             ledger.record_written(&path, fp);
+            ledger.snapshot_restored(&path, &handle);
         }
-        let mut diff = make_diff(&old, &snapshot);
+        let mut diff = match (crate::text_file::decode(&old, old_encoding), crate::text_file::decode(&snapshot, ctx.named_encoding(&path))) {
+            (Ok((before, _)), Ok((after, _))) => make_diff(&before, &after),
+            _ => format!("[binary content: {} -> {} bytes]", old.len(), snapshot.len()),
+        };
         let mut truncated = false;
         if diff.chars().count() > MAX_REVERT_DIFF_CHARS {
             diff = diff.chars().take(MAX_REVERT_DIFF_CHARS).collect::<String>() + "\n...[diff truncated]";
@@ -194,6 +218,33 @@ mod tests {
         let rr = RevertTool.execute(&revert, &ctx).await;
         assert!(!rr.status.is_error(), "{}", rr.preview);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "original\n");
+    }
+
+    /// Only a file that exists has a canonical path, and it may differ from the
+    /// path in use: on Windows it always does, elsewhere below a link.
+    #[tokio::test]
+    async fn a_deleted_file_can_be_restored() {
+        let (_, path) = setup("deleted", "alpha\n");
+        let workspace = path.parent().unwrap();
+        #[cfg(unix)]
+        let link = workspace.with_extension("link");
+        #[cfg(unix)]
+        let workspace = {
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink(workspace, &link).unwrap();
+            link.as_path()
+        };
+        let ctx = ToolCtx::new(workspace, workspace.join("artifacts"));
+        let read = ToolCall { id: "r1".into(), name: "read".into(), arguments: json!({"path": "file.txt"}) };
+        ReadTool.execute(&read, &ctx).await;
+        let patch = "*** Begin Patch\n*** Delete File: file.txt\n*** End Patch";
+        let delete = ToolCall { id: "d1".into(), name: "apply_patch".into(), arguments: json!({"patch": patch}) };
+        let deleted = crate::ApplyPatchTool.execute(&delete, &ctx).await;
+        assert!(!path.exists(), "{}", deleted.preview);
+        let revert = ToolCall { id: "v1".into(), name: "revert".into(), arguments: json!({"path": "file.txt", "handle": deleted.pre_images[0].handle}) };
+        let restored = RevertTool.execute(&revert, &ctx).await;
+        assert!(!restored.status.is_error(), "{}", restored.preview);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "alpha\n");
     }
 
     #[tokio::test]

@@ -30,6 +30,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+use tea_workspace::text_file::TextFile;
 
 /// Wire protocol version Tea speaks (`protocolVersion` in `initialize`).
 pub const ACP_PROTOCOL_VERSION: u32 = 1;
@@ -781,7 +782,7 @@ fn read_text_file(cwd: &Path, params: &Value) -> Result<String, (i64, String)> {
     let raw_path = params.get("path").and_then(Value::as_str).ok_or_else(|| (-32602, "fs/read_text_file: missing `path`".to_string()))?;
     let requested = Path::new(raw_path);
     let path = if requested.is_absolute() { requested.to_path_buf() } else { cwd.join(requested) };
-    let content = std::fs::read_to_string(&path).map_err(|error| (-32603, format!("fs/read_text_file: failed to read {}: {error}", path.display())))?;
+    let content = TextFile::read(&path, None).map_err(|error| (-32603, format!("fs/read_text_file: failed to read {}: {error}", path.display())))?.text;
     let line = params.get("line").and_then(Value::as_u64).filter(|line| *line > 0);
     let limit = params.get("limit").and_then(Value::as_u64);
     if line.is_none() && limit.is_none() {

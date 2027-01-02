@@ -214,20 +214,21 @@ fn gate_verify_runner(dir: &Path, script: Vec<Vec<tea_llm::provider::StreamEvent
 async fn unverified_claim_blocked() -> Result<String, String> {
     let dir = temp_dir("unverified_claim");
     // Auto-verify (`{}` → no explicit commands) fails twice, then the model
-    // claims "final" again and the generic verify gate intercepts once; the
-    // explicit `verify {"commands": ["echo ok"]}` passes → verified=passed.
+    // claims "final" again and the generic verify gate intercepts once. The
+    // model answers with a command of its own that passes, but the project's
+    // checks still fail → verified=failed.
     let script = vec![
         MockProvider::tool_call("w1", "write", serde_json::json!({"path": "a.txt", "content": "hello\n"})),
         MockProvider::text("done"),  // auto-verify attempt 1 fails
         MockProvider::text("again"), // auto-verify attempt 2 fails
         MockProvider::text("final"), // auto-verify cap reached → verify gate intercepts
         MockProvider::tool_call("v1", "verify", serde_json::json!({"commands": ["echo ok"]})),
-        MockProvider::text("verified done"),
+        MockProvider::text("All tests passed."),
     ];
     let (r, log) = gate_verify_runner(&dir, script);
     let out = r.run_turn("create a.txt", &RunConfig::new("mock"), CancellationToken::new()).await;
     let mut problems = Vec::new();
-    if !matches!(out, RunOutcome::Finished { ref text } if text == "verified done") {
+    if !matches!(out, RunOutcome::Finished { ref text } if text == "All tests passed.") {
         problems.push(format!("unexpected outcome {out:?}"));
     }
     {
@@ -241,14 +242,14 @@ async fn unverified_claim_blocked() -> Result<String, String> {
             problems.push("missing passing verify/result".into());
         }
         if let Some(ended) = log.events().iter().rev().find(|e| e.kind == "turn/ended") {
-            if ended.data["verified"] != "passed" {
-                problems.push(format!("expected verified=passed, got {}", ended.data["verified"]));
+            if ended.data["verified"] != "failed" || ended.data["claim_warning"].is_null() {
+                problems.push(format!("expected verified=failed with a claim warning, got {}", ended.data));
             }
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
     if problems.is_empty() {
-        Ok("unverified finalize intercepted once; verified finish passes".into())
+        Ok("unverified finalize intercepted once; a command picked by the model does not hide failed checks".into())
     } else {
         Err(problems.join("; "))
     }
@@ -745,8 +746,8 @@ async fn shell_analysis_policy() -> Result<String, String> {
         problems.push(format!("cargo test (full-access): {d:?}"));
     }
     let d = ww.check_shell("cargo test --workspace");
-    if d.effect != tea_policy::Effect::Ask || d.rememberable {
-        problems.push(format!("cargo test (workspace-write): expected one-time ask, got {d:?}"));
+    if d.effect != tea_policy::Effect::Ask || !d.rememberable || d.persistable {
+        problems.push(format!("cargo test (workspace-write): expected an ask that lasts for the session at most, got {d:?}"));
     }
     let _ = std::fs::remove_dir_all(&dir);
     if problems.is_empty() {

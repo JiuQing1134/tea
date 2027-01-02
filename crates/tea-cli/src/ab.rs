@@ -42,8 +42,8 @@ use tokio_util::sync::CancellationToken;
 pub const BASELINE_SYSTEM_PROMPT: &str = "You are a coding agent. Use the provided tools to inspect and change files, then answer the user.";
 
 /// Options for one A/B run. [`AbOptions::default()`] mirrors the product
-/// defaults: no step limit (`max_steps = 0` = unlimited), planner pre-pass ON
-/// (`plan_first = true`), verify-on-stop gate ON (`verify_gate = true`),
+/// defaults: no step limit (`max_steps = 0` = unlimited), planner pre-pass OFF
+/// unless configured (`plan_first = false`), verify-on-stop gate ON (`verify_gate = true`),
 /// prompt-matched baseline, and the full-guard policy stack OFF
 /// (`--full-guard` enables WorkspaceWrite + the headless approver).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,8 +54,8 @@ pub struct AbOptions {
     /// `--full-guard`: WorkspaceWrite policy + test-file protection + headless
     /// approver on the tea arm (product mode).
     pub full_guard: bool,
-    /// Planner pre-pass on the tea arm (product default: true; `--no-plan`
-    /// turns it off).
+    /// Planner pre-pass on the tea arm (product default: false; config/UI can
+    /// enable it, `--no-plan` forces it off).
     pub plan_first: bool,
     /// Verify-on-stop gate on the tea arm (product default: true;
     /// `--no-verify` turns it off).
@@ -67,7 +67,7 @@ pub struct AbOptions {
 
 impl Default for AbOptions {
     fn default() -> Self {
-        Self { max_steps: 0, full_guard: false, plan_first: true, verify_gate: true, plain_baseline_prompt: false }
+        Self { max_steps: 0, full_guard: false, plan_first: false, verify_gate: true, plain_baseline_prompt: false }
     }
 }
 
@@ -709,6 +709,9 @@ pub struct AbArmResult {
     pub success: bool,
     pub check_error: Option<String>,
     pub steps: u32,
+    /// Auxiliary role model calls (planner/verifier/summarizer), separate from main-loop steps.
+    #[serde(default)]
+    pub aux_model_calls: u32,
     pub tool_calls: u64,
     pub input_tokens: u64,
     pub output_tokens: u64,
@@ -750,6 +753,8 @@ pub struct ArmSummary {
     pub success: usize,
     pub success_rate: f64,
     pub avg_steps: f64,
+    #[serde(default)]
+    pub avg_aux_model_calls: f64,
     /// Total prompt input (uncached + cache read + cache creation).
     pub total_input_tokens: u64,
     /// Disjoint uncached input portion.
@@ -1078,6 +1083,7 @@ fn summarize(arm: &str, rows: &[AbArmResult], model: &str) -> ArmSummary {
         success,
         success_rate: success as f64 / n as f64,
         avg_steps: sel.iter().map(|r| r.steps as f64).sum::<f64>() / n as f64,
+        avg_aux_model_calls: sel.iter().map(|r| r.aux_model_calls as f64).sum::<f64>() / n as f64,
         total_input_tokens: total_prompt,
         total_uncached_input_tokens: total_uncached,
         total_output_tokens: total_output,
@@ -1193,6 +1199,7 @@ async fn run_baseline(provider: &Arc<dyn Provider>, model: &str, task: &AbTask, 
         success,
         check_error,
         steps,
+        aux_model_calls: 0,
         tool_calls,
         input_tokens: usage.input_tokens,
         output_tokens: usage.output_tokens,
@@ -1212,8 +1219,8 @@ async fn run_tea(provider: &Arc<dyn Provider>, model: &str, task: &AbTask, dir: 
     // policy stack: WorkspaceWrite policy (test-file edits and shell commands
     // require approval) plus a headless fail-closed approver that only
     // auto-approves reads/tests/verification/non-test workspace edits.
-    // Planner and verify gate follow the product defaults (`true`) unless
-    // `--no-plan` / `--no-verify` turn them off, independent of the guard.
+    // Planner and verify gate follow `opts` (which defaults planner off and
+    // verify gate on); `--no-plan` / `--no-verify` turn them off.
     let mode = if opts.full_guard { PolicyMode::WorkspaceWrite } else { PolicyMode::FullAccess };
     let policy = Arc::new(PolicyEngine::new(dir, mode, vec![]));
     let mut runner = Runner::new(provider.clone(), registry, log.clone(), ctx).with_policy(policy);
@@ -1226,12 +1233,13 @@ async fn run_tea(provider: &Arc<dyn Provider>, model: &str, task: &AbTask, dir: 
     cfg.plan_first = opts.plan_first;
     cfg.verify_gate = opts.verify_gate;
     let outcome = runner.run_turn(task.prompt, &cfg, CancellationToken::new()).await;
-    let (steps, tool_calls, usage) = {
+    let (steps, tool_calls, aux_model_calls, usage) = {
         let l = log.lock().unwrap();
         let steps = l.events().iter().filter(|e| e.kind == "step/started").count() as u32;
         let tool_calls = l.events().iter().filter(|e| e.kind == "tool/call").count() as u64;
+        let aux_model_calls = l.events().iter().filter(|e| e.kind == "aux_model/started").count() as u32;
         let mut usage = Usage::default();
-        for e in l.events().iter().filter(|e| e.kind == "usage/reported") {
+        for e in l.events().iter().filter(|e| e.kind == "usage/reported" || e.kind == "subagent/ended") {
             let u = tea_protocol::Usage {
                 input_tokens: e.data["input_tokens"].as_u64().unwrap_or(0),
                 output_tokens: e.data["output_tokens"].as_u64().unwrap_or(0),
@@ -1240,7 +1248,7 @@ async fn run_tea(provider: &Arc<dyn Provider>, model: &str, task: &AbTask, dir: 
             };
             add_usage(&mut usage, &u);
         }
-        (steps, tool_calls, usage)
+        (steps, tool_calls, aux_model_calls, usage)
     };
     let final_text = outcome.text();
     let (success, check_error) = match (task.check)(dir) {
@@ -1254,6 +1262,7 @@ async fn run_tea(provider: &Arc<dyn Provider>, model: &str, task: &AbTask, dir: 
         success,
         check_error,
         steps,
+        aux_model_calls,
         tool_calls,
         input_tokens: usage.input_tokens,
         output_tokens: usage.output_tokens,
@@ -1280,22 +1289,33 @@ pub async fn run_ab(
     let baseline_prompt = opts.baseline_system_prompt();
     let mut arms = Vec::new();
     for run in 1..=repeat {
-        for task in tasks {
+        for (task_index, task) in tasks.iter().enumerate() {
             let base_dir = temp_dir(&format!("baseline_{}_{run}", task.name));
             (task.setup)(&base_dir);
-            let base_provider = provider_factory();
-            let mut r = run_baseline(&base_provider, model, task, &base_dir, max_steps, baseline_prompt).await;
-            r.arm = "baseline".into();
-            r.run = run;
-            arms.push(r);
-            let _ = std::fs::remove_dir_all(&base_dir);
-
             let tess_dir = temp_dir(&format!("tea_{}_{run}", task.name));
             (task.setup)(&tess_dir);
-            let tess_provider = provider_factory();
-            let mut r = run_tea(&tess_provider, model, task, &tess_dir, max_steps, opts).await;
-            r.run = run;
-            arms.push(r);
+            // Fixed provider construction order keeps stateful mock factories
+            // deterministic; counterbalanced execution order cancels relay/time bias.
+            let base_provider = provider_factory();
+            let tea_provider = provider_factory();
+            let global_pair = task_index + (run as usize - 1) * tasks.len();
+            let tea_first = global_pair % 2 == 1;
+            if tea_first {
+                let mut r = run_tea(&tea_provider, model, task, &tess_dir, max_steps, opts).await;
+                r.run = run;
+                arms.push(r);
+                let mut r = run_baseline(&base_provider, model, task, &base_dir, max_steps, baseline_prompt).await;
+                r.run = run;
+                arms.push(r);
+            } else {
+                let mut r = run_baseline(&base_provider, model, task, &base_dir, max_steps, baseline_prompt).await;
+                r.run = run;
+                arms.push(r);
+                let mut r = run_tea(&tea_provider, model, task, &tess_dir, max_steps, opts).await;
+                r.run = run;
+                arms.push(r);
+            }
+            let _ = std::fs::remove_dir_all(&base_dir);
             let _ = std::fs::remove_dir_all(&tess_dir);
         }
     }
@@ -1326,12 +1346,13 @@ fn arm_markdown(title: &str, s: &ArmSummary) -> String {
     let success_per_cny = s.successes_per_cny.map(|value| format!("{value:.2}")).unwrap_or_else(|| "n/a".to_string());
     let duration_per_success = s.duration_per_success_ms.map(|value| format!("{value:.0} ms")).unwrap_or_else(|| "n/a".to_string());
     format!(
-        "### {title}\n\n- tasks: {} · success: {}/{} ({:.0}%)\n- avg steps: {:.2} · prompt in: {} (uncached {}, cache read {}, cache write {}) · out: {} · cache hit rate: {:.1}%{cost}\n- cost/success: {cost_per_success} · success/CNY: {success_per_cny} · avg duration: {:.0} ms · duration/success: {duration_per_success}\n- total duration: {} ms\n\n",
+        "### {title}\n\n- tasks: {} · success: {}/{} ({:.0}%)\n- avg steps: {:.2} · aux model calls/turn: {:.2} · prompt in: {} (uncached {}, cache read {}, cache write {}) · out: {} · cache hit rate: {:.1}%{cost}\n- cost/success: {cost_per_success} · success/CNY: {success_per_cny} · avg duration: {:.0} ms · duration/success: {duration_per_success}\n- total duration: {} ms\n\n",
         s.tasks,
         s.success,
         s.tasks,
         s.success_rate * 100.0,
         s.avg_steps,
+        s.avg_aux_model_calls,
         s.total_input_tokens,
         s.total_uncached_input_tokens,
         s.total_cache_read_tokens,
@@ -1349,7 +1370,7 @@ pub fn report_markdown(r: &AbReport) -> String {
         if r.guard { "full (WorkspaceWrite policy + test-file protection + headless approver)" } else { "off (tea arm: FullAccess, no approver)" };
     let baseline_prompt_label = if r.prompt_matched_baseline { "prompt-matched (same SYSTEM_PROMPT as tea)" } else { "plain (legacy bare 2-sentence prompt)" };
     out.push_str(&format!(
-        "# Tea A/B Report\n\n- provider: {}\n- model: {}\n- guard: {}\n- planner: {}\n- verify gate: {}\n- baseline prompt: {}\n- tasks: {}\n- runs per task per arm: {}\n\n",
+        "# Tea A/B Report\n\n- provider: {}\n- model: {}\n- guard: {}\n- planner: {}\n- verify gate: {}\n- baseline prompt: {}\n- tasks: {}\n- runs per task per arm: {}\n- arm execution order: counterbalanced AB/BA by pair parity (provider factory order fixed)\n\n",
         r.provider,
         r.model,
         guard_label,
@@ -2355,6 +2376,7 @@ mod tests {
             reason: reason.into(),
             preview: String::new(),
             rememberable: false,
+            persistable: false,
             risk: None,
             diff: None,
         };
@@ -2542,6 +2564,7 @@ mod tests {
             success,
             check_error: if success { None } else { Some("fail".into()) },
             steps: 1,
+            aux_model_calls: 0,
             tool_calls: 0,
             input_tokens: 0,
             output_tokens: 0,
@@ -2626,6 +2649,7 @@ mod tests {
                 success: true,
                 check_error: None,
                 steps: 1,
+                aux_model_calls: 0,
                 tool_calls: 0,
                 input_tokens: 1000,
                 output_tokens: 500,
@@ -2640,6 +2664,7 @@ mod tests {
                 success: 1,
                 success_rate: 1.0,
                 avg_steps: 1.0,
+                avg_aux_model_calls: 0.0,
                 total_input_tokens: 3000,
                 total_uncached_input_tokens: 1000,
                 total_output_tokens: 500,
@@ -2698,8 +2723,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ab_product_defaults_enable_planner_and_verify_gate() {
-        assert_eq!(AbOptions::default(), AbOptions { max_steps: 0, full_guard: false, plan_first: true, verify_gate: true, plain_baseline_prompt: false });
+    async fn ab_product_defaults_disable_planner_but_explicit_planner_runs() {
+        assert_eq!(AbOptions::default(), AbOptions { max_steps: 0, full_guard: false, plan_first: false, verify_gate: true, plain_baseline_prompt: false });
         let providers: Arc<Mutex<Vec<Arc<MockProvider>>>> = Arc::new(Mutex::new(Vec::new()));
         let made = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let report = run_ab(
@@ -2732,7 +2757,7 @@ mod tests {
             "mock-model",
             &[only_task("create_config")],
             1,
-            AbOptions { max_steps: 4, ..AbOptions::default() },
+            AbOptions { max_steps: 4, plan_first: true, ..AbOptions::default() },
         )
         .await;
         let providers = providers.lock().unwrap();
@@ -2742,11 +2767,67 @@ mod tests {
         assert!(providers[1].requests()[0].messages.iter().any(|m| m.text().contains("planner role")));
         assert_eq!(report.baseline.success, 1, "{:?}", report.baseline);
         assert_eq!(report.tea.success, 1, "{:?}", report.tea);
+        assert_eq!(report.tea.avg_aux_model_calls, 1.0);
         assert!(report.plan_first && report.verify_gate && report.prompt_matched_baseline);
         assert!(!report.guard);
         let md = report_markdown(&report);
         assert!(md.contains("planner: on") && md.contains("verify gate: on"), "{md}");
         assert!(md.contains("guard: off"), "{md}");
+    }
+
+    #[tokio::test]
+    async fn ab_run_counterbalances_baseline_and_tea_execution_order() {
+        struct OrderProbeProvider {
+            arm: &'static str,
+            inner: Arc<MockProvider>,
+            order: Arc<Mutex<Vec<&'static str>>>,
+            recorded: std::sync::atomic::AtomicBool,
+        }
+        #[async_trait::async_trait]
+        impl Provider for OrderProbeProvider {
+            async fn stream(&self, req: ModelRequest, cancel: CancellationToken) -> Result<EventStream, LlmError> {
+                if !self.recorded.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    self.order.lock().unwrap().push(self.arm);
+                }
+                self.inner.stream(req, cancel).await
+            }
+        }
+        fn no_setup(_: &Path) {}
+        fn always_ok(_: &Path) -> Result<(), String> {
+            Ok(())
+        }
+
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let made = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let tasks = [
+            AbTask { name: "pair_a", prompt: "a", setup: no_setup, check: always_ok },
+            AbTask { name: "pair_b", prompt: "b", setup: no_setup, check: always_ok },
+        ];
+        let report = run_ab(
+            {
+                let order = order.clone();
+                let made = made.clone();
+                move || {
+                    let idx = made.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let arm = if idx.is_multiple_of(2) { "baseline" } else { "tea" };
+                    Arc::new(OrderProbeProvider {
+                        arm,
+                        inner: Arc::new(MockProvider::new(vec![MockProvider::text("ok")])),
+                        order: order.clone(),
+                        recorded: std::sync::atomic::AtomicBool::new(false),
+                    }) as Arc<dyn Provider>
+                }
+            },
+            "mock",
+            "mock-model",
+            &tasks,
+            1,
+            AbOptions { plan_first: false, verify_gate: false, plain_baseline_prompt: true, ..AbOptions::default() },
+        )
+        .await;
+        assert_eq!(*order.lock().unwrap(), vec!["baseline", "tea", "tea", "baseline"]);
+        assert_eq!(report.baseline.success, 2);
+        assert_eq!(report.tea.success, 2);
     }
 }
 

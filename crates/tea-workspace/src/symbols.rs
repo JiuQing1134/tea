@@ -14,6 +14,7 @@
 //! coverage of exotic syntax.
 
 use crate::index::{walk_files_capped, MAX_INDEXED_FILES};
+use crate::text_file::decode;
 use notify::Watcher;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -403,11 +404,8 @@ fn read_symbol_source(root: &Path, rel: &str) -> Option<(std::path::PathBuf, Str
         return None;
     }
     let bytes = std::fs::read(&p).ok()?;
-    if bytes.iter().take(8192).any(|b| *b == 0) {
-        return None;
-    }
-    let content = String::from_utf8(bytes).ok()?;
-    Some((p, content))
+    let (content, _) = decode(&bytes, None).ok()?;
+    Some((p, content.into_owned()))
 }
 
 /// Extract full symbol info from a file on disk (empty on unreadable / binary /

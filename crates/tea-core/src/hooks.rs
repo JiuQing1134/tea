@@ -2,43 +2,56 @@
 //! on agent events.
 //!
 //! Hooks come only from the user config or a *trusted* project config (same
-//! trust level as `[[permissions]]` and `[[mcp.servers]]`). Events:
+//! trust level as `[[permissions]]` and `[[mcp.servers]]`). They run with
+//! `cmd /C` on Windows and `sh -c` elsewhere, in the workspace root, with the
+//! environment allowlist of shell commands. Programs are looked up on PATH
+//! first and in the workspace last.
 //!
-//! - `pre_tool`: runs before an allowed tool call executes. `cmd /C` on
-//!   Windows, `sh -c` elsewhere, in the workspace root with the parent
-//!   environment plus:
+//! Every hook gets the event as one JSON object on stdin. The field names are
+//! those of Claude Code hooks: `hook_event_name`, `cwd`, and for tool events
+//! `tool_name`, `tool_input` and `tool_use_id`. Short commands can use `TEA_*`
+//! variables instead. Events:
+//!
+//! - `pre_tool`: runs before an allowed tool call executes, with
 //!   `TEA_HOOK_EVENT`, `TEA_CALL_ID`, `TEA_TOOL_NAME`,
 //!   `TEA_TOOL_ARGS` (JSON).
 //!   Blocking convention: exit code `2` blocks the call (the last non-empty
 //!   stdout line, else stderr line, becomes the reason), or exit `0` with
-//!   `{"decision":"block","reason":"..."}` on stdout. Exit `0` allows. Any
+//!   `{"decision":"block","reason":"..."}` on stdout; a Claude Code
+//!   `permissionDecision` of `deny` or `ask` blocks too. Exit `0` allows. Any
 //!   other exit code, spawn error or timeout is a **non-blocking** error
 //!   recorded in `hook/result` (`error` set) so a broken hook never bricks
 //!   the agent.
 //! - `post_tool`: observational, runs after each tool result is recorded.
-//!   Adds `TEA_TOOL_STATUS` and `TEA_TOOL_PREVIEW` (truncated).
-//! - `turn_end`: runs once when the turn ends. Adds `TEA_OUTCOME`
+//!   Adds `tool_status` / `TEA_TOOL_STATUS` and `tool_preview` /
+//!   `TEA_TOOL_PREVIEW` (truncated).
+//! - `turn_end`: runs once when the turn ends. Adds `outcome` / `TEA_OUTCOME`
 //!   (`finished` | `max_steps` | `cancelled` | `error`).
 //!
-//! Default timeout 5000 ms (clamped 100..=60000), enforced with the OS process
-//! sandbox (Windows Job Object) so a hanging hook and its children are killed.
-//! stdout/stderr are captured (64 KiB cap, 300-char head in events) and pass
-//! through the event log's secret redaction.
+//! `TEA_TOOL_ARGS` is not set when the arguments are too long for a variable.
+//! A `pre_tool` hook whose command names it then blocks the call, since it has
+//! no way to check it. On Windows, characters that `cmd.exe` would act on are
+//! written as `\u0026` in `TEA_TOOL_ARGS` and as spaces in the other variables.
+//!
+//! Default timeout 5000 ms (clamped 100..=60000); a hanging hook and everything
+//! it started are killed. stdout/stderr are captured (64 KiB cap, 300-char head
+//! in events) and pass through the event log's secret redaction.
 
 use async_trait::async_trait;
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::{Duration, Instant};
-use tea_tools::sandbox::ProcessSandbox;
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::io::AsyncWriteExt;
+use tokio_util::sync::CancellationToken;
 
 pub const DEFAULT_HOOK_TIMEOUT_MS: u64 = 5_000;
 pub const MAX_HOOK_TIMEOUT_MS: u64 = 60_000;
 const MAX_CAPTURE_BYTES: usize = 64 * 1024;
 const HEAD_CHARS: usize = 300;
+const ARGS_VAR: &str = "TEA_TOOL_ARGS";
 
-/// One configured hook: `event` is `pre_tool` | `post_tool` | `turn_end`.
+/// One configured hook. The event name also selects the stdin dialect:
+/// native Tea (`pre_tool`, `post_tool`, `turn_end`) or imported Claude Code.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HookSpec {
     pub event: String,
@@ -48,6 +61,45 @@ pub struct HookSpec {
     /// hooks (`*` wildcard, e.g. `shell` or `mcp__*`). `None` = every tool.
     /// Ignored for `turn_end`.
     pub matcher: Option<String>,
+}
+
+fn claude_event(event: &str) -> &str {
+    match event {
+        "pre_tool" => "PreToolUse",
+        "post_tool" => "PostToolUse",
+        "turn_end" => "Stop",
+        other => other,
+    }
+}
+
+impl HookSpec {
+    /// Keep the Tea matcher and command, but deliver Claude Code's JSON to the command.
+    pub fn with_claude_input(mut self) -> Self {
+        self.event = claude_event(&self.event).to_owned();
+        self
+    }
+}
+
+fn claude_tool(tool: &str, args: &mut Value) -> String {
+    let (name, renames): (&str, &[(&str, &str)]) = match tool {
+        "shell" => ("Bash", &[("timeout_ms", "timeout"), ("background", "run_in_background")]),
+        "read" => ("Read", &[("path", "file_path")]),
+        "write" => ("Write", &[("path", "file_path")]),
+        "edit" => ("Edit", &[("path", "file_path")]),
+        "glob" => ("Glob", &[]),
+        "grep" => ("Grep", &[]),
+        "web_fetch" => ("WebFetch", &[]),
+        "subagent" => ("Agent", &[("task", "prompt"), ("role", "subagent_type")]),
+        other => (other, &[]),
+    };
+    if let Some(fields) = args.as_object_mut() {
+        for &(from, to) in renames {
+            if let Some(value) = fields.remove(from) {
+                fields.insert(to.to_owned(), value);
+            }
+        }
+    }
+    name.to_owned()
 }
 
 #[derive(Debug, Clone)]
@@ -87,9 +139,36 @@ impl HookEvent {
         }
         v
     }
+
+    /// The event as the hook reads it on stdin.
+    fn input(&self, workspace: &Path, event: &str) -> Value {
+        let cwd = workspace.to_string_lossy();
+        let mut input = match self {
+            HookEvent::PreTool { call_id, tool, args } => {
+                json!({"hook_event_name": event, "cwd": cwd, "tool_name": tool, "tool_input": args, "tool_use_id": call_id})
+            }
+            HookEvent::PostTool { call_id, tool, args, status, preview } => json!({
+                "hook_event_name": event, "cwd": cwd, "tool_name": tool, "tool_input": args, "tool_use_id": call_id,
+                "tool_status": status, "tool_preview": preview,
+            }),
+            HookEvent::TurnEnd { outcome } => json!({"hook_event_name": event, "cwd": cwd, "outcome": outcome}),
+        };
+        if event != self.kind() {
+            match self {
+                HookEvent::PreTool { tool, .. } | HookEvent::PostTool { tool, .. } => {
+                    input["tool_name"] = Value::String(claude_tool(tool, &mut input["tool_input"]));
+                    if let HookEvent::PostTool { preview, .. } = self {
+                        input["tool_response"] = json!(preview);
+                    }
+                }
+                HookEvent::TurnEnd { .. } => input["stop_hook_active"] = Value::Bool(false),
+            }
+        }
+        input
+    }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct HookOutcome {
     pub event: String,
     pub exit_code: Option<i32>,
@@ -140,7 +219,7 @@ impl HookRunner for CommandHookRunner {
             HookEvent::TurnEnd { .. } => None,
         };
         for spec in &self.hooks {
-            if spec.event != event.kind() || spec.command.trim().is_empty() {
+            if (spec.event != event.kind() && spec.event != claude_event(event.kind())) || spec.command.trim().is_empty() {
                 continue;
             }
             if let (Some(m), Some(t)) = (&spec.matcher, tool_name) {
@@ -162,8 +241,7 @@ fn build_hook_command(command: &str) -> tokio::process::Command {
     #[cfg(windows)]
     {
         let mut c = tokio::process::Command::new("cmd");
-        c.raw_arg("/C");
-        c.raw_arg(command);
+        c.raw_arg(tea_runner::launch::cmd_line(command));
         c
     }
     #[cfg(not(windows))]
@@ -174,119 +252,122 @@ fn build_hook_command(command: &str) -> tokio::process::Command {
     }
 }
 
-async fn read_capped<R: AsyncRead + Unpin>(mut r: R) -> Vec<u8> {
-    let mut kept = Vec::new();
-    let mut buf = [0u8; 8192];
-    loop {
-        match r.read(&mut buf).await {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                if kept.len() < MAX_CAPTURE_BYTES {
-                    let room = MAX_CAPTURE_BYTES - kept.len();
-                    kept.extend_from_slice(&buf[..n.min(room)]);
-                }
-            }
-        }
+/// How long `TEA_TOOL_ARGS` may be for a hook. Linux takes 128 KiB for one
+/// variable, Windows 32,767 characters, and `cmd.exe` 8,191 for a command line
+/// after it has filled in the variables.
+fn room_for_args(command: &str) -> usize {
+    match (cfg!(windows), names_args(command)) {
+        (false, _) => 128_000,
+        (true, false) => 32_000,
+        (true, true) => 8_000usize.saturating_sub(command.len()),
     }
-    kept
+}
+
+fn names_args(command: &str) -> bool {
+    command.to_ascii_uppercase().contains(ARGS_VAR)
+}
+
+/// `cmd.exe` fills in `%NAME%` first and looks for operators afterwards, so a
+/// `&` in a variable starts another command. The arguments come from the model
+/// and the preview may come from a web page.
+fn for_cmd(name: &str, value: &str) -> String {
+    let operators = ['&', '|', '<', '>', '^', '%', '!', '(', ')'];
+    if name != ARGS_VAR {
+        return value.replace(operators, " ").replace('"', " ");
+    }
+    // The same JSON: these characters only occur inside its strings.
+    let json = value.replace(r"\\", r"\u005c").replace(r#"\""#, r"\u0022");
+    operators.iter().fold(json, |json, c| json.replace(*c, &format!("\\u{:04x}", *c as u32)))
 }
 
 fn head(s: &str) -> String {
     s.trim().chars().take(HEAD_CHARS).collect()
 }
 
+/// Why a `pre_tool` hook refuses the call, if it does.
+fn refusal(exit_code: Option<i32>, stdout: &str, stderr: &str) -> Option<String> {
+    let reason = match exit_code? {
+        2 => {
+            let last_line = |text: &str| text.lines().rev().map(str::trim).find(|l| !l.is_empty()).map(String::from);
+            last_line(stdout).or_else(|| last_line(stderr)).unwrap_or_else(|| "blocked by pre_tool hook (exit 2)".into())
+        }
+        0 => {
+            let answer: Value = serde_json::from_str(stdout.trim()).ok()?;
+            let claude = &answer["hookSpecificOutput"];
+            let reason = if answer["decision"] == "block" {
+                &answer["reason"]
+            } else if claude["permissionDecision"] == "deny" || claude["permissionDecision"] == "ask" {
+                &claude["permissionDecisionReason"]
+            } else {
+                return None;
+            };
+            reason.as_str().unwrap_or("blocked by pre_tool hook").to_string()
+        }
+        _ => return None,
+    };
+    Some(reason.chars().take(300).collect())
+}
+
 async fn run_one(spec: &HookSpec, event: &HookEvent, workspace: &Path) -> HookOutcome {
-    let timeout_ms = spec.timeout_ms.unwrap_or(DEFAULT_HOOK_TIMEOUT_MS).clamp(100, MAX_HOOK_TIMEOUT_MS);
-    let started = Instant::now();
+    let pre_tool = event.kind() == "pre_tool";
+    let mut outcome = HookOutcome { event: event.kind().to_string(), ..HookOutcome::default() };
     let mut cmd = build_hook_command(&spec.command);
-    cmd.current_dir(workspace).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+    cmd.current_dir(workspace).stdin(Stdio::piped());
     tea_tools::shell::apply_restricted_env(&mut cmd);
-    for (k, v) in event.env_vars() {
-        cmd.env(k, v);
+    tea_runner::launch::path_before_cwd(cmd.as_std_mut());
+    for (name, value) in event.env_vars() {
+        let value = if cfg!(windows) { for_cmd(&name, &value) } else { value };
+        if name == ARGS_VAR && value.len() > room_for_args(&spec.command) {
+            if pre_tool && names_args(&spec.command) {
+                outcome.block =
+                    Some(format!("the arguments ({} bytes) are too long for {ARGS_VAR}, which this hook reads; it can read them from stdin", value.len()));
+                return outcome;
+            }
+            continue;
+        }
+        cmd.env(name, value.replace('\0', " "));
     }
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
+    let (mut child, sandbox) = match tea_tools::child::spawn(&mut cmd) {
+        Ok(started) => started,
         Err(e) => {
-            return HookOutcome {
-                event: event.kind().to_string(),
-                exit_code: None,
-                duration_ms: started.elapsed().as_millis() as u64,
-                timed_out: false,
-                stdout_head: String::new(),
-                stderr_head: String::new(),
-                error: Some(format!("spawn failed: {e}")),
-                block: None,
-            }
+            outcome.error = Some(format!("spawn failed: {e}"));
+            return outcome;
         }
     };
-    let sandbox = ProcessSandbox::attach(&child);
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
-    let out_task = tokio::spawn(async move {
-        match stdout {
-            Some(s) => read_capped(s).await,
-            None => Vec::new(),
+    let (stdin, input) = (child.stdin.take(), event.input(workspace, &spec.event).to_string());
+    let writer = tokio::spawn(async move {
+        if let Some(mut stdin) = stdin {
+            // This fails when the hook ends without reading its input.
+            let _ = stdin.write_all(input.as_bytes()).await;
         }
     });
-    let err_task = tokio::spawn(async move {
-        match stderr {
-            Some(s) => read_capped(s).await,
-            None => Vec::new(),
-        }
-    });
-    let (status, timed_out, error) = match tokio::time::timeout(Duration::from_millis(timeout_ms), child.wait()).await {
-        Ok(Ok(st)) => (Some(st), false, None),
-        Ok(Err(e)) => (None, false, Some(format!("wait failed: {e}"))),
-        Err(_) => {
-            sandbox.terminate();
-            let _ = child.start_kill();
-            let _ = child.wait().await;
-            (None, true, Some(format!("hook timed out after {timeout_ms} ms")))
-        }
+    let timeout_ms = spec.timeout_ms.unwrap_or(DEFAULT_HOOK_TIMEOUT_MS).clamp(100, MAX_HOOK_TIMEOUT_MS);
+    let done = tea_tools::child::wait(child, sandbox, timeout_ms, MAX_CAPTURE_BYTES, &CancellationToken::new()).await;
+    writer.abort();
+
+    let stdout = done.stdout.text(tea_tools::shell::decode_console_output);
+    let stderr = done.stderr.text(tea_tools::shell::decode_console_output);
+    outcome.exit_code = done.exit_code;
+    outcome.duration_ms = done.duration_ms;
+    outcome.timed_out = done.timed_out;
+    outcome.stdout_head = head(&stdout);
+    outcome.stderr_head = head(&stderr);
+    if pre_tool {
+        outcome.block = refusal(done.exit_code, &stdout, &stderr);
+    }
+    outcome.error = match done.exit_code {
+        _ if done.timed_out => Some(format!("hook timed out after {timeout_ms} ms")),
+        None => Some("hook ended without an exit code".into()),
+        Some(code) if pre_tool && code != 0 && code != 2 => Some(format!("hook failed with exit code {code}; only 2 blocks the call")),
+        Some(_) => None,
     };
-    let stdout_bytes = tokio::time::timeout(Duration::from_millis(1000), out_task).await.ok().and_then(|r| r.ok()).unwrap_or_default();
-    let stderr_bytes = tokio::time::timeout(Duration::from_millis(1000), err_task).await.ok().and_then(|r| r.ok()).unwrap_or_default();
-    let stdout_text = String::from_utf8_lossy(&stdout_bytes).into_owned();
-    let stderr_text = String::from_utf8_lossy(&stderr_bytes).into_owned();
-    let exit_code = status.and_then(|s| s.code());
-    // Pre-tool block convention: exit code 2, or exit 0 with
-    // {"decision":"block","reason":"..."} on stdout.
-    let mut block = None;
-    if event.kind() == "pre_tool" && !timed_out {
-        if exit_code == Some(2) {
-            let reason = stdout_text
-                .lines()
-                .rev()
-                .find(|l| !l.trim().is_empty())
-                .map(|l| l.trim().to_string())
-                .or_else(|| stderr_text.lines().rev().find(|l| !l.trim().is_empty()).map(|l| l.trim().to_string()))
-                .unwrap_or_else(|| "blocked by pre_tool hook (exit 2)".to_string());
-            block = Some(reason.chars().take(300).collect());
-        } else if exit_code == Some(0) {
-            if let Ok(v) = serde_json::from_str::<Value>(stdout_text.trim()) {
-                if v.get("decision").and_then(|d| d.as_str()) == Some("block") {
-                    let reason = v.get("reason").and_then(|r| r.as_str()).unwrap_or("blocked by pre_tool hook");
-                    block = Some(reason.chars().take(300).collect());
-                }
-            }
-        }
-    }
-    HookOutcome {
-        event: event.kind().to_string(),
-        exit_code,
-        duration_ms: started.elapsed().as_millis() as u64,
-        timed_out,
-        stdout_head: head(&stdout_text),
-        stderr_head: head(&stderr_text),
-        error,
-        block,
-    }
+    outcome
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use std::time::Instant;
 
     fn tmp(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("tea_hooks_test_{name}_{}", std::process::id()));
@@ -297,6 +378,31 @@ mod tests {
 
     fn pre(tool: &str) -> HookEvent {
         HookEvent::PreTool { call_id: "c1".into(), tool: tool.into(), args: json!({"x": 1}) }
+    }
+
+    #[test]
+    fn claude_inputs_translate_only_the_imported_hooks() {
+        let cwd = Path::new("work");
+        let shell = HookEvent::PreTool { call_id: "1".into(), tool: "shell".into(), args: json!({"command":"echo ok","timeout_ms":1500,"background":true}) };
+        let input = shell.input(cwd, claude_event(shell.kind()));
+        assert_eq!(input["hook_event_name"], "PreToolUse");
+        assert_eq!(input["tool_name"], "Bash");
+        assert_eq!(input["tool_input"], json!({"command":"echo ok","timeout":1500,"run_in_background":true}));
+        for (tool, name) in [("read", "Read"), ("write", "Write"), ("edit", "Edit"), ("grep", "Grep")] {
+            let event =
+                HookEvent::PostTool { call_id: "2".into(), tool: tool.into(), args: json!({"path":"src/lib.rs"}), status: "ok".into(), preview: "done".into() };
+            let input = event.input(cwd, claude_event(event.kind()));
+            assert_eq!(input["hook_event_name"], "PostToolUse");
+            assert_eq!(input["tool_name"], name);
+            let key = if tool == "grep" { "path" } else { "file_path" };
+            assert_eq!(input["tool_input"][key], "src/lib.rs");
+            assert_eq!(input["tool_response"], "done");
+            let native = event.input(cwd, event.kind());
+            assert_eq!(native["tool_name"], tool);
+            assert_eq!(native["tool_input"], json!({"path":"src/lib.rs"}));
+        }
+        let stop = HookEvent::TurnEnd { outcome: "finished".into() };
+        assert_eq!(stop.input(cwd, claude_event(stop.kind()))["hook_event_name"], "Stop");
     }
 
     #[tokio::test]
@@ -364,6 +470,28 @@ mod tests {
         assert!(post[0].block.is_none());
         assert_eq!(post[0].exit_code, Some(2));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_refusal_in_the_claude_code_format_blocks() {
+        let answer = |decision: &str| {
+            json!({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": decision, "permissionDecisionReason": "not here"}}).to_string()
+        };
+        assert_eq!(refusal(Some(0), &answer("deny"), "").as_deref(), Some("not here"));
+        assert_eq!(refusal(Some(0), &answer("ask"), "").as_deref(), Some("not here"));
+        assert_eq!(refusal(Some(0), &answer("allow"), ""), None);
+        assert_eq!(refusal(Some(1), &answer("deny"), ""), None);
+        assert_eq!(refusal(Some(0), "[1]", ""), None);
+    }
+
+    #[test]
+    fn values_for_cmd_hold_no_operators_and_the_arguments_stay_the_same_json() {
+        let args = json!({"path": r#"a" & calc & "\"#, "content": "%PATH% !x! (1 < 2 | 3 > 2) ^\n\\\"& 中文"});
+        let safe = for_cmd(ARGS_VAR, &args.to_string());
+        assert!(!safe.contains(['&', '|', '<', '>', '^', '%', '!', '(', ')']), "{safe}");
+        assert!(!safe.contains(r#"\""#), "a quote inside a string would end it for cmd.exe: {safe}");
+        assert_eq!(serde_json::from_str::<Value>(&safe).unwrap(), args);
+        assert_eq!(for_cmd("TEA_TOOL_PREVIEW", r#"a"&b|c 100%"#), "a  b c 100 ");
     }
 
     #[tokio::test]

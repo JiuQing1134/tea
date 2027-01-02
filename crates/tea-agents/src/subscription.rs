@@ -719,12 +719,19 @@ mod tests {
         path
     }
 
+    /// Writes a script that can be run at once. A shell does it, because a process
+    /// that another test starts meanwhile would inherit our descriptor, and Linux
+    /// does not run a file that anyone has open for writing.
+    #[cfg(unix)]
+    fn write_script(path: &Path, text: &str) {
+        let write = "printf %s \"$1\" > \"$0\" && chmod 755 \"$0\"";
+        assert!(Command::new("sh").args(["-c", write]).arg(path).arg(text).status().unwrap().success());
+    }
+
     #[cfg(unix)]
     fn write_fake_cli(dir: &Path, name: &str, version_line: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let path = dir.join(name);
-        std::fs::write(&path, format!("#!/bin/sh\necho '{version_line}'\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_script(&path, &format!("#!/bin/sh\necho '{version_line}'\n"));
         path
     }
 
@@ -737,10 +744,8 @@ mod tests {
 
     #[cfg(unix)]
     fn write_failing_cli(dir: &Path) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let path = dir.join("broken");
-        std::fs::write(&path, "#!/bin/sh\necho should-not-be-used\nexit 1\n").unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_script(&path, "#!/bin/sh\necho should-not-be-used\nexit 1\n");
         path
     }
 }

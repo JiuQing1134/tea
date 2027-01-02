@@ -513,6 +513,75 @@ fn incremental_sync_append_skip_and_search_autosync() {
     assert_eq!(within.iter().map(|h| (h.seq, h.field)).collect::<Vec<_>>(), vec![(3, Field::User), (4, Field::Assistant)]);
 }
 
+#[test]
+fn incremental_tool_calls_match_rebuild_across_sync_boundaries_and_reopen() {
+    let fx = Fx::new("split_call");
+    let sid = "ses_call";
+    let assistant = ev(
+        sid,
+        1,
+        "message/assistant",
+        json!({"blocks": [
+            {"type":"tool_call","id":"a","name":"read","arguments":{"path":"first"}},
+            {"type":"tool_call","id":"b","name":"read","arguments":{"path":"second"}}
+        ]}),
+    );
+    let src = fx.write_session(sid, &[assistant]);
+    let sessions = std::slice::from_ref(&src);
+    assert_eq!(fx.open().sync(sessions).unwrap().docs_total, 2);
+    for (seq, id, path) in [(2, "a", "first"), (3, "b", "second")] {
+        fx.append_lines(&src, &[ev(sid, seq, "tool/call", json!({"call_id":id,"name":"read","args":{"path":path}}))]);
+        let stats = fx.open().sync(sessions).unwrap();
+        assert_eq!((stats.sessions_updated, stats.sessions_rebuilt, stats.docs_total), (1, 0, 2));
+    }
+    // A later standalone legacy call can reuse an id without being suppressed.
+    fx.append_lines(&src, &[ev(sid, 4, "turn/ended", json!({})), ev(sid, 5, "tool/call", json!({"call_id":"a","name":"read","args":{"path":"third"}}))]);
+    let engine = fx.open();
+    let clean = SessionSearch::open(fx.root.join("clean")).unwrap();
+    assert_eq!(engine.sync(sessions).unwrap().docs_total, clean.sync(sessions).unwrap().docs_total);
+    for query in ["first", "second", "third"] {
+        assert_eq!(session_hits(&run(&engine, &SearchRequest::new(query), sessions))[0].match_count, 1);
+    }
+}
+
+#[test]
+fn valid_unterminated_event_is_searchable_before_and_after_newline() {
+    let fx = Fx::new("unterminated");
+    let src = fx.write_raw("ses_tail", &user("ses_tail", 1, "茶叶"));
+    let sessions = std::slice::from_ref(&src);
+    let engine = fx.open();
+    engine.sync(sessions).unwrap();
+    assert_eq!(fx.manifest()["sessions"]["ses_tail"]["cursor"], 0);
+    for query in ["茶", "茶叶"] {
+        let req = SearchRequest::new(query);
+        let scan = session_hits(&run_scan(&req, sessions));
+        assert_eq!(scan.len(), 1);
+        assert_eq!(session_hits(&run(&engine, &req, sessions)), scan);
+    }
+    fx.append_raw(&src, "\n");
+    assert_eq!(engine.sync(sessions).unwrap().docs_total, 2);
+    assert_eq!(session_hits(&run(&engine, &SearchRequest::new("茶"), sessions))[0].match_count, 2);
+}
+
+#[test]
+fn same_size_log_replacement_with_new_mtime_rebuilds_index() {
+    let fx = Fx::new("same_size");
+    let src = fx.write_session("ses_restore", &[user("ses_restore", 1, "apple")]);
+    let sessions = std::slice::from_ref(&src);
+    let before = fs::metadata(&src.events_path).unwrap();
+    let engine = fx.open();
+    engine.sync(sessions).unwrap();
+    fx.write_session("ses_restore", &[user("ses_restore", 1, "lemon")]);
+    let file = OpenOptions::new().write(true).open(&src.events_path).unwrap();
+    file.set_modified(before.modified().unwrap() + std::time::Duration::from_secs(5)).unwrap();
+    assert_eq!(file.metadata().unwrap().len(), before.len());
+    drop(file);
+    assert_eq!(engine.sync(sessions).unwrap().sessions_rebuilt, 1);
+    let reopened = fx.open();
+    assert_eq!(session_hits(&run(&reopened, &SearchRequest::new("lemon"), sessions)).len(), 1);
+    assert!(session_hits(&run(&reopened, &SearchRequest::new("apple"), sessions)).is_empty());
+}
+
 // ---------------------------------------------------------------------------
 // 5. File truncated / replaced -> rebuild
 // ---------------------------------------------------------------------------
@@ -700,6 +769,7 @@ fn corrupt_manifest_is_rebuilt_on_sync_or_search() {
     let engine = fx.open();
     engine.sync(&sessions).unwrap();
     assert_eq!(session_hits(&run(&engine, &SearchRequest::new("needle"), &sessions)).len(), 1);
+    let expected_version = fx.manifest()["version"].as_u64();
 
     // Corrupt manifest: open treats it as empty, search auto-syncs & rebuilds.
     fs::write(fx.index_dir().join("manifest.json"), b"{ this is not json").unwrap();
@@ -714,7 +784,7 @@ fn corrupt_manifest_is_rebuilt_on_sync_or_search() {
     let engine = fx.open();
     let stats = engine.sync(&sessions).unwrap();
     assert_eq!(stats.sessions_rebuilt, 1);
-    assert_eq!(fx.manifest()["version"].as_u64(), Some(1));
+    assert_eq!(fx.manifest()["version"].as_u64(), expected_version);
     assert_eq!(session_hits(&run(&engine, &SearchRequest::new("needle"), &sessions)).len(), 1);
 
     // Missing manifest entirely behaves the same.
@@ -1410,6 +1480,30 @@ fn missing_or_corrupt_segment_falls_back_to_scan_and_heals_on_sync() {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn splitting_a_tool_call_across_syncs_cannot_evict_the_only_exact_match() {
+    let fx = Fx::new("split_cap");
+    let sid = "ses_call";
+    let first = ev(sid, 1, "message/assistant", json!({"blocks":[{"type":"tool_call","id":"a","name":"read","arguments":{"path":"cache"}}]}));
+    let src = fx.write_session(sid, &[first]);
+    let sessions = std::slice::from_ref(&src);
+    let engine = fx.open();
+    engine.sync(sessions).unwrap();
+    // The remaining arguments contain all trigrams of "cache" but no exact
+    // match. Counting the first call twice would exceed the candidate cap.
+    let mut lines = vec![ev(sid, 2, "tool/call", json!({"call_id":"a","name":"read","args":{"path":"cache"}}))];
+    for i in 1..tea_search::MAX_CANDIDATE_DOCS {
+        lines.push(ev(sid, 2 + i as u64, "tool/call", json!({"args":{"path":"cac-ach-che"}})));
+    }
+    fx.append_lines(&src, &lines);
+    let req = SearchRequest { fields: Some(vec![Field::ToolArgs]), ..SearchRequest::new("cache") };
+    let frames = run(&engine, &req, sessions);
+    assert!(!done(&frames).1);
+    let hits = session_hits(&frames);
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].best_seq, 1);
+}
+
+#[test]
 fn candidate_doc_cap_keeps_most_recent_docs_and_sets_truncated() {
     let fx = Fx::new("cap");
     let lines: Vec<String> = (1..=4002).map(|seq| user("ses_cap", seq, "needle")).collect();
@@ -1433,4 +1527,126 @@ fn candidate_doc_cap_keeps_most_recent_docs_and_sets_truncated() {
     let frames = run(&engine, &req, &sessions);
     assert_eq!(session_hits(&frames).len(), 1);
     assert!(done(&frames).1);
+}
+
+// ---------------------------------------------------------------------------
+// 17. Single-char tokens through the index when every selected source is fresh
+// ---------------------------------------------------------------------------
+
+#[test]
+fn single_char_queries_use_fresh_index_and_match_scan() {
+    let fx = Fx::new("single_fresh");
+    let (en, zh) = build_multilingual_fixture(&fx);
+    let uni = fx.write_session("ses_uni", &[user("ses_uni", 1, "x a y qab a"), assistant_text("ses_uni", 2, "ALPHA xylophone live")]);
+    let sessions = vec![en, zh, uni];
+    let engine = fx.open();
+    engine.sync(&sessions).unwrap();
+    let before = fs::read(fx.index_dir().join("manifest.json")).unwrap();
+
+    for q in ["a", "e", "s", "x", "q", "搜", "文", "请", "a cache", "a live", "e 搜"] {
+        let mut req = SearchRequest::new(q);
+        req.include_within = true;
+        let indexed = run(&engine, &req, &sessions);
+        let scanned = run_scan(&req, &sessions);
+        let a = compact_frames(&indexed);
+        let b = compact_frames(&scanned);
+        assert_eq!(a.len(), b.len(), "hit count differs for {q:?}: indexed {a:?} vs scan {b:?}");
+        for (x, y) in a.iter().zip(b.iter()) {
+            assert_eq!(x.0, y.0, "session order differs for {q:?}");
+            assert_eq!(x.1, y.1, "within hits differ for {q:?}");
+            approx(x.2, y.2);
+            assert_eq!(x.3, y.3, "snippet differs for {q:?}");
+            assert_eq!((x.4, &x.5), (y.4, &y.5), "snippet_start/spans differ for {q:?}");
+        }
+        assert_eq!(done(&indexed).1, done(&scanned).1, "truncated differs for {q:?}");
+        assert!(indexed.iter().all(|f| !matches!(f, SearchFrame::Done { .. }) || f == indexed.last().unwrap()));
+    }
+    // Sanity: single-char queries really hit multiple sessions after sync.
+    let hits = session_hits(&run(&engine, &SearchRequest::new("a"), &sessions));
+    assert!(hits.len() >= 2, "single-char 'a' must hit multiple sessions: {hits:?}");
+    let hits = session_hits(&run(&engine, &SearchRequest::new("搜"), &sessions));
+    assert_eq!(hits.iter().map(|h| h.session_id.as_str()).collect::<Vec<_>>(), vec!["ses_zh"]);
+
+    // Fields + session_filter behave identically on the fresh indexed path.
+    let mut req = SearchRequest::new("a");
+    req.fields = Some(vec![Field::User]);
+    req.session_filter = Some("ses_uni".into());
+    let indexed = compact_frames(&run(&engine, &req, &sessions));
+    let scanned = compact_frames(&run_scan(&req, &sessions));
+    assert_eq!(indexed.len(), 1, "{indexed:?}");
+    assert_eq!(indexed.len(), scanned.len());
+    assert_eq!(indexed[0].0, scanned[0].0);
+    assert_eq!(indexed[0].1, scanned[0].1);
+
+    // Fresh single-char queries must not rewrite the manifest (no sync ran).
+    let after = fs::read(fx.index_dir().join("manifest.json")).unwrap();
+    assert_eq!(before, after, "single-char queries on a fresh index must not trigger a sync");
+}
+
+#[test]
+fn single_char_query_falls_back_to_scan_when_source_is_stale_or_unindexed() {
+    let fx = Fx::new("single_stale");
+    let src = fx.write_session("ses_s", &[user("ses_s", 1, "alpha beta")]);
+    let sessions = vec![src.clone()];
+    let engine = fx.open();
+    engine.sync(&sessions).unwrap();
+    let manifest_before = fx.manifest();
+
+    // Fresh index path: no 'z' anywhere yet.
+    let fresh = compact_frames(&run(&engine, &SearchRequest::new("z"), &sessions));
+    assert!(fresh.is_empty(), "no 'z' in the synced source: {fresh:?}");
+
+    // Append a doc containing 'z' WITHOUT syncing: the source is stale, so a
+    // single-char query must fall back to the raw scan and still find it.
+    fx.append_lines(&src, &[user("ses_s", 2, "zebra crossing")]);
+    let stale_frames = run(&engine, &SearchRequest::new("z"), &sessions);
+    let hits = session_hits(&stale_frames);
+    assert_eq!(hits.len(), 1, "stale source must fall back to scan_search: {hits:?}");
+    assert_eq!(hits[0].match_count, 1);
+    assert_eq!(hits[0].best_seq, 2);
+    // The fallback search must not have synced or rewritten the manifest.
+    assert_eq!(manifest_before, fx.manifest(), "single-char fallback must not sync the stale source");
+    assert_eq!(fx.manifest()["sessions"]["ses_s"]["cursor"], manifest_before["sessions"]["ses_s"]["cursor"]);
+
+    // After an explicit sync the indexed path serves the new doc as well.
+    engine.sync(&sessions).unwrap();
+    let synced = session_hits(&run(&engine, &SearchRequest::new("z"), &sessions));
+    assert_eq!(synced.len(), 1);
+    assert_eq!(synced[0].match_count, 1);
+
+    // A never-indexed source in the same selection also forces the scan
+    // fallback for the whole request (both sources found).
+    let other = fx.write_session("ses_other", &[user("ses_other", 1, "zoo")]);
+    let mixed_sessions = vec![src.clone(), other];
+    let hits = session_hits(&run(&engine, &SearchRequest::new("z"), &mixed_sessions));
+    assert!(hits.iter().any(|h| h.session_id == "ses_s"), "synced source still matched: {hits:?}");
+    assert!(hits.iter().any(|h| h.session_id == "ses_other"), "unindexed source matched via scan: {hits:?}");
+    assert_eq!(fx.manifest()["sessions"].get("ses_other"), None, "fallback scan must not index the unseen source");
+}
+
+/// Proof that a fresh single-char query takes the INDEXED path (and not the
+/// scan fallback): the index caps candidates at MAX_CANDIDATE_DOCS and sets
+/// `truncated`, while scan_search has no candidate cap. Once the source goes
+/// stale it falls back to scan, which sees the newly appended doc uncapped.
+#[test]
+fn single_char_fresh_query_takes_indexed_path_with_candidate_cap() {
+    let fx = Fx::new("single_cap");
+    let lines: Vec<String> = (1..=4002).map(|seq| user("ses_cap", seq, "a")).collect();
+    let sessions = vec![fx.write_session("ses_cap", &lines)];
+    let engine = fx.open();
+    engine.sync(&sessions).unwrap();
+
+    let frames = run(&engine, &SearchRequest::new("a"), &sessions);
+    let hits = session_hits(&frames);
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].match_count, 4000, "fresh single-char query must use the indexed candidate cap");
+    assert!(done(&frames).1, "candidate cap sets truncated on the indexed path");
+
+    // Stale source -> scan fallback (no cap; sees the appended doc too).
+    fx.append_lines(&sessions[0], &[user("ses_cap", 4003, "a")]);
+    let frames = run(&engine, &SearchRequest::new("a"), &sessions);
+    let hits = session_hits(&frames);
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].match_count, 4004, "stale single-char query falls back to uncapped scan_search");
+    assert!(!done(&frames).1, "scan fallback does not report the index candidate cap");
 }

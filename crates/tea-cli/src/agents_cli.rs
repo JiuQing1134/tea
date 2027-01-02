@@ -13,6 +13,8 @@ use std::time::{Duration, Instant};
 use tea_agents::types::{AgentEventKind, AgentStatus, Directive, HubSnapshot, Provider, SpawnRequest};
 use tea_agents::{AgentPaths, Hub};
 
+mod merge_all;
+
 #[derive(clap::Args)]
 pub struct AgentsCli {
     #[command(subcommand)]
@@ -144,8 +146,18 @@ pub enum AgentsCmd {
     /// GitHub-style merge: three-way merge the agent branch in a temporary integration
     /// worktree, run checks (auto-detected build/test by default), and land it as a real
     /// merge commit on the main branch only if every check passes (--no-commit leaves it unstaged).
+    ///
+    /// With --all, merge every agent of this repository that is done, one after the other.
+    /// An agent whose work conflicts is left out and asked to resolve it; the rest goes on.
     Merge {
-        id: String,
+        #[arg(required_unless_present = "all")]
+        id: Option<String>,
+        /// Merge all agents of the repository in the current folder.
+        #[arg(long, conflicts_with_all = ["id", "no_commit"])]
+        all: bool,
+        /// With --all: only report conflicts. Leave the agents and their worktrees alone.
+        #[arg(long, requires = "all")]
+        no_hand_back: bool,
         /// CI command to run in the integration worktree (repeatable; overrides auto-detection).
         #[arg(long = "check")]
         checks: Vec<String>,
@@ -159,7 +171,7 @@ pub enum AgentsCmd {
         /// Leave the verified merge result as unstaged changes instead of creating a merge commit.
         #[arg(long)]
         no_commit: bool,
-        /// Per-check timeout in seconds.
+        /// Per-check timeout in seconds, and the longest wait for other merges into this repository.
         #[arg(long, default_value_t = 600)]
         timeout_secs: u64,
         #[arg(long)]
@@ -214,9 +226,10 @@ pub fn run(cli: AgentsCli) -> anyhow::Result<i32> {
         AgentsCmd::Approve { id, request, decision, json } => cmd_approve(&id, &request, &decision, json),
         AgentsCmd::Diff { id, json } => cmd_diff(&id, json),
         AgentsCmd::Apply { id, json } => cmd_apply(&id, json),
-        AgentsCmd::Merge { id, checks, no_detect, commit: _, no_commit, timeout_secs, json } => {
-            cmd_merge(&id, checks, no_detect, !no_commit, timeout_secs, json)
-        }
+        AgentsCmd::Merge { id, all: _, no_hand_back, checks, no_detect, commit: _, no_commit, timeout_secs, json } => match id {
+            Some(id) => cmd_merge(&id, checks, no_detect, !no_commit, timeout_secs, json),
+            None => merge_all::run(checks, no_detect, timeout_secs, !no_hand_back, json),
+        },
         AgentsCmd::Sync { id, abort, json } => cmd_sync(&id, abort, json),
         AgentsCmd::Cleanup { id, force, json } => cmd_cleanup(&id, force, json),
         AgentsCmd::Resume { id, json } => cmd_resume(&id, json),
@@ -565,17 +578,13 @@ fn cmd_apply(id: &str, json: bool) -> anyhow::Result<i32> {
     Ok(0)
 }
 
-fn cmd_merge(id: &str, checks: Vec<String>, no_detect: bool, commit: bool, timeout_secs: u64, json: bool) -> anyhow::Result<i32> {
-    let mut hub = hub();
-    let snap = hub.refresh();
-    let agent = snap.agents.iter().find(|a| a.key == id).cloned().ok_or_else(|| anyhow!("unknown agent `{id}` (try `te agents list`)"))?;
-    let wt = agent.worktree.clone().ok_or_else(|| anyhow!("Agent {id} has no isolated worktree to merge."))?;
-    let mut checks = checks;
+/// The checks to run on a merge: those given, or else those found in the project.
+fn checks_for(repo: &str, mut checks: Vec<String>, no_detect: bool, json: bool) -> anyhow::Result<Vec<String>> {
     if checks.is_empty() && !no_detect {
-        let plan = tea_runner::detect_verify_plan(std::path::Path::new(&wt.repo_root));
+        let plan = tea_runner::detect_verify_plan(std::path::Path::new(repo));
         checks = plan.commands.iter().map(|c| c.display()).collect();
         if !json && !checks.is_empty() {
-            println!("CI plan ({}) detected for {}:", plan.language, wt.repo_root);
+            println!("CI plan ({}) detected for {}:", plan.language, repo);
             for c in &checks {
                 println!("  · {c}");
             }
@@ -586,10 +595,19 @@ fn cmd_merge(id: &str, checks: Vec<String>, no_detect: bool, commit: bool, timeo
         if checks.is_empty() {
             return Err(anyhow!(
                 "No CI check available for {}: merging without checks would only detect textual git conflicts. Pass --check \"CMD\" (repeatable) to verify the merged result, or --no-detect to explicitly merge without checks.",
-                wt.repo_root
+                repo
             ));
         }
     }
+    Ok(checks)
+}
+
+fn cmd_merge(id: &str, checks: Vec<String>, no_detect: bool, commit: bool, timeout_secs: u64, json: bool) -> anyhow::Result<i32> {
+    let mut hub = hub();
+    let snap = hub.refresh();
+    let agent = snap.agents.iter().find(|a| a.key == id).cloned().ok_or_else(|| anyhow!("unknown agent `{id}` (try `te agents list`)"))?;
+    let wt = agent.worktree.clone().ok_or_else(|| anyhow!("Agent {id} has no isolated worktree to merge."))?;
+    let checks = checks_for(&wt.repo_root, checks, no_detect, json)?;
     let outcome = hub.agent_merge(id, &checks, commit, timeout_secs).map_err(|e| anyhow!(e))?;
     if json {
         println!("{}", serde_json::to_string_pretty(&json!({"ok": true, "agent": id, "merge": outcome}))?);

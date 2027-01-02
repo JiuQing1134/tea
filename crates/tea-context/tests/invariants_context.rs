@@ -2,8 +2,8 @@
 //! INV-R-18 budget arithmetic, INV-R-19 TokenMeter bounds). No persistence files.
 
 use proptest::prelude::*;
-use tea_context::compact::compact;
-use tea_context::tokens::{estimate_messages_tokens, input_budget, TokenMeter};
+use tea_context::compact::{compact, compact_with, CompactionPlan};
+use tea_context::tokens::{estimate_messages_tokens, estimate_text_tokens, input_budget, TokenMeter};
 use tea_protocol::{Block, Message, Role, ToolResult};
 
 fn prop_cfg() -> ProptestConfig {
@@ -156,6 +156,59 @@ proptest! {
                 }
             }
         }
+    }
+
+    /// However a session goes on and however often it is compacted, it carries
+    /// one bounded checkpoint, the latest request in the user's words, and
+    /// every remaining tool result right behind its call.
+    #[test]
+    fn prop_repeated_compaction_keeps_one_checkpoint_and_the_latest_request(
+        parts in prop::collection::vec((prop::collection::vec(step_strategy(), 1..8), 0usize..6, prop::option::of(20u64..400)), 1..8),
+        summary_tokens in 60u64..1_000,
+    ) {
+        let mut history = vec![Message::system("You are helpful.")];
+        let mut latest = String::new();
+        let mut folded = 0;
+        for (n, (steps, keep_recent, fit_tokens)) in parts.into_iter().enumerate() {
+            let mut request = Message::user(format!("request {n}: never skip a step"));
+            latest = request.text();
+            if n % 2 == 1 {
+                request.content.push(Block::text("with a second part"));
+            }
+            history.push(request);
+            for m in build_history(false, &steps).into_iter().skip(1) {
+                let is_follow_up = m.role == Role::User && !m.content.iter().any(|b| matches!(b, Block::ToolResult { .. }));
+                if is_follow_up {
+                    latest = m.text();
+                }
+                history.push(m);
+            }
+
+            let r = compact_with(&history, &CompactionPlan { keep_recent, request: Some(&latest), summary_tokens, fit_tokens });
+            folded += r.dropped_messages;
+            prop_assert_eq!(history.len() - r.dropped_messages, r.messages.len());
+            history = r.messages;
+
+            let texts: Vec<&str> = history.iter().filter(|m| m.role == Role::User).flat_map(|m| &m.content).filter_map(|b| b.as_text()).collect();
+            prop_assert!(texts.contains(&latest.as_str()), "the latest request {:?} is gone: {:?}", latest, texts);
+            let summaries: Vec<&&str> = texts.iter().filter(|t| t.starts_with("[compacted] ")).collect();
+            prop_assert_eq!(summaries.len(), usize::from(folded > 0));
+            if r.dropped_messages > 0 {
+                let marker = format!("[compacted] {folded} earlier messages");
+                prop_assert!(summaries[0].starts_with(&marker), "{} in {}", marker, summaries[0]);
+                // Nothing but the goal is left when even that is over the limit.
+                prop_assert!(estimate_text_tokens(&r.checkpoint.render()) <= summary_tokens.max(120), "{}", r.checkpoint.render());
+                prop_assert_eq!(&r.checkpoint.goal, &latest);
+            }
+            for (i, m) in history.iter().enumerate() {
+                for b in &m.content {
+                    if let Block::ToolResult { call_id, .. } = b {
+                        prop_assert!(history[i - 1].content.iter().any(|c| matches!(c, Block::ToolCall { id, .. } if id == call_id)), "orphan {}", call_id);
+                    }
+                }
+            }
+        }
+        prop_assert_eq!(tea_context::compact::current_request(&history), latest);
     }
 
     #[test]

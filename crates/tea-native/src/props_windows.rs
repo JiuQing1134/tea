@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::app::{ActivityTab, BranchDraft, CloseConfirm, CloseIntent, Dialog, ItemDraft, NativeApp, PromptDraft, SessionMenu};
 use crate::state::ApprovalRequest;
 use crate::ui::overlays::{main_window_layer_id, raise_window, window_layer_id, window_order};
+use crate::ui::revert_confirm::{AtStake, RevertConfirm};
 
 fn prop_cfg() -> ProptestConfig {
     ProptestConfig { cases: 6, max_shrink_iters: 256, max_shrink_time: 2_000, failure_persistence: None, ..ProptestConfig::default() }
@@ -95,6 +96,7 @@ fn approval_req() -> ApprovalRequest {
         reason: String::new(),
         preview: String::new(),
         rememberable: false,
+        persistable: false,
         task_id: None,
         risk: None,
         diff: None,
@@ -155,7 +157,7 @@ proptest! {
 // BUG-106: every drawn window's Area id matches window_layer_id
 // =====================================================================
 
-const WINDOW_KINDS: usize = 10;
+const WINDOW_KINDS: usize = 11;
 
 fn open_window_kind(h: &mut Headless, kind: usize) -> &'static str {
     match kind % WINDOW_KINDS {
@@ -196,6 +198,10 @@ fn open_window_kind(h: &mut Headless, kind: usize) -> &'static str {
         8 => {
             h.app.settings_open = true;
             "settings"
+        }
+        9 => {
+            h.app.revert_confirm = Some(RevertConfirm { path: "x.txt".into(), at_stake: AtStake::OtherChanges });
+            "revert-confirm"
         }
         _ => {
             h.app.close_confirm = Some(CloseConfirm { intent: CloseIntent::App, paths: vec!["x.txt".into()] });
@@ -247,6 +253,7 @@ fn window_ids() -> Vec<&'static str> {
         "task-steer",
         "close-confirm",
         "delete-session-confirm",
+        "revert-confirm",
         "item",
         "catalog-detail",
         "prompt",
@@ -263,7 +270,7 @@ fn window_ids() -> Vec<&'static str> {
 /// top-most `Order::Foreground` stack; everything else is a reorderable `Order::Middle`
 /// window next to the main surface.
 fn expected_order(id: &str) -> Order {
-    if matches!(id, "approval" | "question" | "consent" | "delete-session-confirm" | "close-confirm") {
+    if matches!(id, "approval" | "question" | "consent" | "delete-session-confirm" | "revert-confirm" | "close-confirm") {
         Order::Foreground
     } else {
         Order::Middle

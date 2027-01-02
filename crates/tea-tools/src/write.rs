@@ -1,5 +1,4 @@
-use crate::artifact::ArtifactStore;
-use crate::lock::{acquire_workspace_lock, default_lock_timeout};
+use crate::text_file::{decode, Encoding};
 use crate::tool::*;
 use async_trait::async_trait;
 use serde_json::json;
@@ -17,7 +16,8 @@ impl Tool for WriteTool {
             schema: schema_object(
                 json!({
                     "path": {"type": "string"},
-                    "content": {"type": "string"}
+                    "content": {"type": "string"},
+                    "encoding": {"type": "string", "description": "Only if the user wants a certain encoding, e.g. utf-8, utf-8-bom, gbk (default: an existing file keeps its encoding, a new one is UTF-8)"}
                 }),
                 &["path", "content"],
             ),
@@ -28,11 +28,30 @@ impl Tool for WriteTool {
     }
 
     async fn execute(&self, call: &ToolCall, ctx: &ToolCtx) -> ToolResult {
+        let call = call.clone();
+        let ctx = ctx.clone();
+        let call_id = call.id.clone();
+        match tokio::task::spawn_blocking(move || WriteTool.run_blocking(&call, &ctx)).await {
+            Ok(result) => result,
+            Err(error) => ToolResult::error(&call_id, format!("write task failed: {error}")),
+        }
+    }
+}
+
+impl WriteTool {
+    /// Synchronous critical section (workspace file lock, fingerprint/ledger
+    /// check, write and ledger update). Runs on a blocking thread via
+    /// `spawn_blocking`, so lock waits and file IO never stall a Tokio worker.
+    fn run_blocking(&self, call: &ToolCall, ctx: &ToolCtx) -> ToolResult {
         let Some(path_str) = arg_str(&call.arguments, "path") else {
             return missing_arg_error(&call.id, "write", "path");
         };
         let Some(content) = arg_str(&call.arguments, "content") else {
             return missing_arg_error(&call.id, "write", "content");
+        };
+        let requested = match arg_str(&call.arguments, "encoding").map(|name| Encoding::named(&name)).transpose() {
+            Ok(requested) => requested,
+            Err(e) => return ToolResult::error(&call.id, format!("write failed: {path_str}: {e}")),
         };
         let path = ctx.resolve(&path_str);
         if let Err(e) = ctx.reject_unsafe_write_path(&path) {
@@ -40,16 +59,31 @@ impl Tool for WriteTool {
         }
         // Cross-process workspace lock: held from before the fingerprint/ledger
         // check until after the write and ledger update (closes the TOCTOU window).
-        let owner = format!("{}:{}", std::process::id(), call.id);
-        let _lock = match acquire_workspace_lock(&ctx.cwd, &path, &owner, "write", default_lock_timeout()) {
-            Ok(guard) => guard,
+        let _lock = match ctx.lock_for_change(std::slice::from_ref(&path), "write", &call.id) {
+            Ok(lock) => lock,
             Err(e) => return ToolResult::error(&call.id, e),
         };
-        let current_fp = FileFingerprint::read(&path);
-        let pre_image: Option<String> = if current_fp.exists {
-            std::fs::read_to_string(&path).ok().and_then(|old| ArtifactStore::new(&ctx.artifact_dir).save_for_path(&old, &path).ok())
-        } else {
-            None
+        let old = match std::fs::read(&path) {
+            Ok(old) => Some(old),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return ToolResult::error(&call.id, format!("read failed: {path_str}: {e}")),
+        };
+        let current_fp = FileFingerprint::from_bytes(&path, old.as_deref().unwrap_or_default());
+        let encoding = match (requested, old.as_deref()) {
+            (Some(encoding), _) => encoding,
+            (None, Some(bytes)) => match decode(bytes, ctx.named_encoding(&path)) {
+                Ok((_, encoding)) => encoding,
+                Err(e) => return ToolResult::error(&call.id, format!("write failed: {path_str}: {e}. Specify encoding to replace the file.")),
+            },
+            (None, None) => Encoding::default(),
+        };
+        let bytes = match encoding.encode(&content) {
+            Ok(bytes) => bytes,
+            Err(e) => return ToolResult::error(&call.id, format!("write failed: {path_str}: {e}")),
+        };
+        let pre_image = match old.map(|old| ctx.save_pre_image(&old, &path)).transpose() {
+            Ok(handle) => handle,
+            Err(e) => return ToolResult::error(&call.id, format!("write failed: cannot save pre-image of {path_str}: {e}")),
         };
         {
             let mut ledger = match ctx.ledger.lock() {
@@ -69,19 +103,29 @@ impl Tool for WriteTool {
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent).map_err(|e| format!("create dir failed: {e}"))?;
             }
-            std::fs::write(&path, &content).map_err(|e| format!("write failed: {path_str}: {e}"))
+            std::fs::write(&path, &bytes).map_err(|e| format!("write failed: {path_str}: {e}"))
         })();
 
         match write_result {
             Ok(()) => {
-                let new_fp = FileFingerprint::from_bytes(&path, content.as_bytes());
+                let new_fp = FileFingerprint::from_bytes(&path, &bytes);
                 if let Ok(mut ledger) = ctx.ledger.lock() {
                     ledger.release(&path, &call.id);
                     ledger.record_written(&path, new_fp);
+                    match requested {
+                        Some(requested) => ledger.name_encoding(&path, requested),
+                        None if !current_fp.exists => ledger.forget_encoding(&path),
+                        None => {}
+                    }
                 }
                 let lines = content.lines().count();
                 let existed = current_fp.exists;
-                let mut out = format!("wrote {} bytes ({} lines) to {path_str}", content.len(), lines);
+                let mut out = format!("wrote {} bytes ({} lines) to {path_str}", bytes.len(), lines);
+                if requested.is_some() {
+                    out.push_str(&format!(" in {}", encoding.name()));
+                } else if !encoding.is_utf8() {
+                    out.push_str(&format!(" in {}, the encoding that it had", encoding.name()));
+                }
                 let mut result = ToolResult::ok(&call.id, String::new());
                 if let Some(h) = pre_image {
                     out.push_str(&format!("\n[pre-image: {h}; use revert(path=\"{path_str}\", handle=\"{h}\") to undo]"));
@@ -108,6 +152,8 @@ impl Tool for WriteTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::artifact::ArtifactStore;
+    use crate::lock::acquire_workspace_lock;
     use crate::read::ReadTool;
 
     fn setup(name: &str, content: &str) -> (ToolCtx, std::path::PathBuf) {

@@ -1,10 +1,10 @@
 use crate::protocol::{encode_message, parse_publish_diagnostics, path_to_uri, read_message, Diagnostic};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{mpsc, oneshot};
@@ -44,58 +44,79 @@ pub fn detect_lsp_specs(root: &Path) -> Vec<LspSpec> {
     }
 }
 
+/// Rust projects choose the programs that rust-analyzer starts, in
+/// `rust-toolchain.toml`, `.cargo/config.toml` and `rust-project.json`. It is
+/// only for trusted workspaces, as in its own editor extension.
+pub fn needs_trust(spec: &LspSpec) -> bool {
+    spec.language == "rust"
+}
+
+/// By default rust-analyzer runs `build.rs`, procedural macros and `cargo check`
+/// without asking. The agent may write those files without an approval, so this
+/// would run code that nobody approved. `verify` runs the same checks with one.
+fn rust_options() -> Value {
+    json!({"cargo": {"buildScripts": {"enable": false}}, "procMacro": {"enable": false}, "checkOnSave": false})
+}
+
+/// Reports about what [`rust_options`] switches off, not about the code.
+pub(crate) fn is_about_options(d: &Diagnostic) -> bool {
+    d.message.contains("proc-macro expansion is disabled") || d.message.contains("`OUT_DIR` not set")
+}
+
+/// What a server reports on its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServerEvent {
+    /// `publishDiagnostics`. The URI is kept even when the list is empty: a
+    /// publish with `[]` *clears* the diagnostics for that document and must
+    /// still wake a waiting caller.
+    Published { uri: String, version: Option<i64>, items: Vec<Diagnostic> },
+    /// rust-analyzer: false while the project is loading. Its diagnostics are
+    /// empty until then.
+    Ready(bool),
+}
+
+fn server_event(message: &Value) -> Option<ServerEvent> {
+    let params = message.get("params")?;
+    match message.get("method")?.as_str()? {
+        "textDocument/publishDiagnostics" => Some(ServerEvent::Published {
+            uri: params.get("uri").and_then(|u| u.as_str()).unwrap_or("").to_string(),
+            version: params.get("version").and_then(|v| v.as_i64()),
+            items: parse_publish_diagnostics(params),
+        }),
+        "experimental/serverStatus" => Some(ServerEvent::Ready(params.get("quiescent")?.as_bool()?)),
+        _ => None,
+    }
+}
+
 /// Diagnostics-only LSP client over a spawned language server's stdio.
 pub struct LspClient {
     child: Child,
     stdin: ChildStdin,
+    /// Messages that are not yet written. A pass can be cancelled halfway
+    /// through one; the rest goes out first next time, so that the next message
+    /// does not start in the middle of it.
+    unsent: VecDeque<u8>,
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
-    /// Batches of `(uri, diagnostics)` from `publishDiagnostics`. The URI is
-    /// kept even when the list is empty: a publish with `[]` *clears* the
-    /// diagnostics for that document and must still wake a waiting caller.
-    diagnostics_rx: mpsc::UnboundedReceiver<(String, Vec<Diagnostic>)>,
+    events: mpsc::UnboundedReceiver<ServerEvent>,
     next_id: u64,
+    language: String,
+    ready: bool,
+    reports_status: bool,
+    pulls: bool,
 }
 
-/// Quote one argument for a `cmd /C` command line (only when needed).
-#[cfg(windows)]
-fn cmd_quote(arg: &str) -> String {
-    if !arg.is_empty() && arg.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | ':' | '=' | '@' | '+' | ',')) {
-        arg.to_string()
-    } else {
-        format!("\"{}\"", arg.replace('"', "\\\""))
-    }
-}
-
-/// Build the tokio command for a language-server spec. On Windows, npm and
-/// other global installs are `.cmd`/`.bat` shims which CreateProcess cannot
-/// start directly, so they are launched via `cmd /C "<shim>" <args...>`.
+/// The command that starts `spec`, including servers that npm installs as
+/// `.cmd` files on Windows.
 pub fn server_command(spec: &LspSpec) -> Command {
-    #[cfg(windows)]
-    {
-        if let Some(path) = tea_runner::find_on_path(&spec.command) {
-            let ext = path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase());
-            if matches!(ext.as_deref(), Some("cmd") | Some("bat")) {
-                let mut line = format!("\"{}\"", path.display());
-                for a in &spec.args {
-                    line.push(' ');
-                    line.push_str(&cmd_quote(a));
-                }
-                let mut c = Command::new("cmd");
-                c.raw_arg("/C");
-                c.raw_arg(line);
-                return c;
-            }
-        }
-        let mut c = Command::new(&spec.command);
-        c.args(&spec.args);
-        c
-    }
-    #[cfg(not(windows))]
-    {
-        let mut c = Command::new(&spec.command);
-        c.args(&spec.args);
-        c
-    }
+    let mut cmd = Command::new(tea_runner::launch::program(&spec.command));
+    cmd.args(&spec.args);
+    tea_runner::env::restrict(cmd.as_std_mut());
+    tea_runner::launch::search_path_only(cmd.as_std_mut());
+    cmd
+}
+
+pub(crate) fn exited() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::BrokenPipe, "LSP server closed before responding")
 }
 
 impl LspClient {
@@ -108,7 +129,7 @@ impl LspClient {
         let stdout = child.stdout.take().ok_or_else(|| std::io::Error::other("LSP stdout unavailable"))?;
         let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>> = Arc::new(Mutex::new(HashMap::new()));
         let pending_reader = pending.clone();
-        let (diag_tx, diag_rx) = mpsc::unbounded_channel();
+        let (event_tx, events) = mpsc::unbounded_channel();
         tokio::spawn(async move {
             let mut reader = BufReader::new(stdout);
             loop {
@@ -130,11 +151,8 @@ impl LspClient {
                                 continue;
                             }
                         }
-                        if msg.get("method").and_then(|m| m.as_str()) == Some("textDocument/publishDiagnostics") {
-                            if let Some(params) = msg.get("params") {
-                                let uri = params.get("uri").and_then(|u| u.as_str()).unwrap_or("").to_string();
-                                let _ = diag_tx.send((uri, parse_publish_diagnostics(params)));
-                            }
+                        if let Some(event) = server_event(&msg) {
+                            let _ = event_tx.send(event);
                         }
                     }
                     Ok(None) => break,
@@ -145,24 +163,39 @@ impl LspClient {
             // of letting them wait for the full request timeout.
             pending_reader.lock().unwrap().clear();
         });
-        Ok(Self { child, stdin, pending, diagnostics_rx: diag_rx, next_id: 0 })
+        Ok(Self {
+            child,
+            stdin,
+            unsent: VecDeque::new(),
+            pending,
+            events,
+            next_id: 0,
+            language: spec.language.clone(),
+            ready: true,
+            reports_status: false,
+            pulls: false,
+        })
     }
 
     async fn send_raw(&mut self, value: &Value) -> std::io::Result<()> {
-        let bytes = encode_message(value);
-        self.stdin.write_all(&bytes).await?;
+        self.unsent.extend(encode_message(value));
+        self.stdin.write_all_buf(&mut self.unsent).await?;
         self.stdin.flush().await
     }
 
     pub async fn request(&mut self, method: &str, params: Value) -> std::io::Result<Value> {
+        self.request_within(method, params, Duration::from_secs(10)).await
+    }
+
+    pub async fn request_within(&mut self, method: &str, params: Value, limit: Duration) -> std::io::Result<Value> {
         self.next_id += 1;
         let id = self.next_id;
         let (tx, rx) = oneshot::channel();
         self.pending.lock().unwrap().insert(id, tx);
         self.send_raw(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})).await?;
-        match timeout(Duration::from_secs(10), rx).await {
+        match timeout(limit, rx).await {
             Ok(Ok(v)) => Ok(v),
-            Ok(Err(_)) => Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "LSP server closed before responding")),
+            Ok(Err(_)) => Err(exited()),
             Err(_) => {
                 self.pending.lock().unwrap().remove(&id);
                 Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "LSP request timed out"))
@@ -175,27 +208,53 @@ impl LspClient {
     }
 
     pub async fn initialize(&mut self, root: &Path) -> std::io::Result<()> {
-        let root_uri = path_to_uri(root);
-        let _ = self
-            .request(
-                "initialize",
-                json!({
-                    "processId": null,
-                    "rootUri": root_uri,
-                    "capabilities": {
-                        "textDocument": {
-                            "publishDiagnostics": {"relatedInformation": false}
-                        }
-                    },
-                    "workspaceFolders": null
-                }),
-            )
-            .await?;
+        let mut params = json!({
+            "processId": null,
+            "rootUri": path_to_uri(root),
+            "capabilities": {
+                "textDocument": {
+                    "publishDiagnostics": {"relatedInformation": false},
+                    "diagnostic": {"dynamicRegistration": false, "relatedDocumentSupport": false}
+                },
+                "experimental": {"serverStatusNotification": true}
+            },
+            "workspaceFolders": null
+        });
+        if self.language == "rust" {
+            params["initializationOptions"] = rust_options();
+        }
+        let reply = self.request("initialize", params).await?;
+        if let Some(message) = reply.pointer("/error/message").and_then(|m| m.as_str()) {
+            return Err(std::io::Error::other(message.to_string()));
+        }
+        self.pulls = reply.pointer("/result/capabilities/diagnosticProvider").is_some_and(|p| p.is_object());
+        self.reports_status = reply.pointer("/result/serverInfo/name").and_then(|n| n.as_str()) == Some("rust-analyzer");
+        self.ready = !self.reports_status;
         self.notify("initialized", json!({})).await
     }
 
+    /// Whether the server has loaded the project, as far as it tells.
+    pub fn is_ready(&self) -> bool {
+        self.ready
+    }
+
+    /// Whether the server says when it has loaded the project.
+    pub fn reports_status(&self) -> bool {
+        self.reports_status
+    }
+
+    /// Whether the server answers `textDocument/diagnostic` requests.
+    pub fn answers_pulls(&self) -> bool {
+        self.pulls
+    }
+
+    /// False once the server has closed its output and every report was read.
+    pub fn is_running(&self) -> bool {
+        !(self.events.is_closed() && self.events.is_empty())
+    }
+
     pub async fn did_open(&mut self, path: &Path, language_id: &str) -> std::io::Result<()> {
-        let text = std::fs::read_to_string(path)?;
+        let text = tea_workspace::text_file::TextFile::read(path, None)?.text;
         let uri = path_to_uri(path);
         self.notify(
             "textDocument/didOpen",
@@ -222,7 +281,22 @@ impl LspClient {
     /// `(uri, diagnostics)`. An empty `diagnostics` list is a valid batch: it
     /// clears the diagnostics previously published for that URI.
     pub async fn next_diagnostics(&mut self, timeout_ms: u64) -> Option<(String, Vec<Diagnostic>)> {
-        timeout(Duration::from_millis(timeout_ms), self.diagnostics_rx.recv()).await.unwrap_or_default()
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        loop {
+            if let ServerEvent::Published { uri, items, .. } = self.next_event(deadline.saturating_duration_since(Instant::now())).await? {
+                return Some((uri, items));
+            }
+        }
+    }
+
+    /// The next report of the server. `None` when `wait` passes without one or
+    /// the server has exited.
+    pub async fn next_event(&mut self, wait: Duration) -> Option<ServerEvent> {
+        let event = timeout(wait, self.events.recv()).await.ok()??;
+        if let ServerEvent::Ready(ready) = event {
+            self.ready = ready;
+        }
+        Some(event)
     }
 
     pub async fn shutdown(mut self) {
@@ -304,10 +378,13 @@ mod tests {
         let mut client = LspClient::spawn(&spec, &root).await.expect("spawn rust-analyzer");
         client.initialize(&root).await.expect("initialize");
         client.did_open(&root.join("src/lib.rs"), "rust").await.expect("did_open");
-        let diags = client.next_diagnostics(20_000).await;
-        assert!(diags.is_some(), "rust-analyzer should publish diagnostics");
-        let (uri, _items) = diags.unwrap();
-        assert!(uri.starts_with("file://"), "publish should carry a file URI: {uri}");
+        if client.answers_pulls() {
+            let reply = client.request("textDocument/diagnostic", json!({"textDocument": {"uri": path_to_uri(&root.join("src/lib.rs"))}})).await;
+            assert!(reply.is_ok(), "rust-analyzer should answer: {reply:?}");
+        } else {
+            let (uri, _items) = client.next_diagnostics(20_000).await.expect("rust-analyzer should publish diagnostics");
+            assert!(uri.starts_with("file://"), "publish should carry a file URI: {uri}");
+        }
         client.shutdown().await;
     }
 }

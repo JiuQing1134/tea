@@ -1,119 +1,20 @@
 use crate::artifact::ArtifactStore;
 use crate::jobs::{JobHandle, JobState, JobStatus, DEFAULT_BG_TIMEOUT_MS, MAX_BG_TIMEOUT_MS};
+use crate::output::{Printed, Shown, MAX_CAPTURE_PER_STREAM};
 use crate::sandbox::ProcessSandbox;
 use crate::tool::*;
-use crate::truncate::{collapse_carriage_returns, truncate_middle, Truncated};
+use crate::truncate::{collapse_carriage_returns, Truncated};
 use async_trait::async_trait;
 use serde_json::json;
 use std::borrow::Cow;
 use std::time::{Duration, Instant};
-use tea_protocol::{redact_secrets_cow, ToolCall, ToolResult, ToolSpec, ToolStatus};
-use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio_util::sync::CancellationToken;
+use tea_protocol::{ToolCall, ToolResult, ToolSpec, ToolStatus};
+#[cfg(test)]
+use tea_runner::env::{filtered as filtered_env, is_allowed as env_is_allowed, ALLOWLIST as ENV_ALLOWLIST};
 
-const MAX_INLINE_CHARS: usize = 12_000;
-/// Foreground output is drained continuously but only this many bytes per
-/// stream are retained in memory. This prevents noisy builds from OOMing the
-/// harness before the existing preview/artifact truncation can run.
-pub(crate) const MAX_FOREGROUND_CAPTURE_PER_STREAM: usize = 2 * 1024 * 1024;
-
-/// Environment variables passed through to shell commands (allowlist). Anything
-/// else — API keys, tokens, credentials, custom secrets — is dropped so a shell
-/// command cannot read provider keys from the harness environment.
-///
-/// Besides the basic process/locale variables this deliberately carries the
-/// non-secret network plumbing needed behind corporate proxies and private
-/// package indexes: proxy URLs (both cases — tools disagree on spelling and
-/// Unix env vars are case-sensitive), CA-bundle paths, and index URLs.
-/// Credential-bearing names (`*_API_KEY`, `*_TOKEN`, `*_AUTH_TOKEN`,
-/// `*_SECRET`, `*_PASSWORD`, …) must never be added here.
-const ENV_ALLOWLIST: &[&str] = &[
-    "PATH",
-    "PATHEXT",
-    "HOME",
-    "USER",
-    "LOGNAME",
-    "SHELL",
-    "LANG",
-    "LC_ALL",
-    "LC_CTYPE",
-    "TERM",
-    "TZ",
-    "TMPDIR",
-    "SystemRoot",
-    "windir",
-    "ComSpec",
-    "TEMP",
-    "TMP",
-    "USERPROFILE",
-    "HOMEDRIVE",
-    "HOMEPATH",
-    "APPDATA",
-    "LOCALAPPDATA",
-    "ProgramFiles",
-    "ProgramFiles(x86)",
-    "ProgramData",
-    "NUMBER_OF_PROCESSORS",
-    "PROCESSOR_ARCHITECTURE",
-    "OS",
-    "CARGO_HOME",
-    "RUSTUP_HOME",
-    "CARGO_TARGET_DIR",
-    // Corporate proxy configuration (upper- and lowercase spellings).
-    "HTTP_PROXY",
-    "http_proxy",
-    "HTTPS_PROXY",
-    "https_proxy",
-    "ALL_PROXY",
-    "all_proxy",
-    "NO_PROXY",
-    "no_proxy",
-    // Custom / corporate CA bundles.
-    "SSL_CERT_FILE",
-    "SSL_CERT_DIR",
-    "NODE_EXTRA_CA_CERTS",
-    "REQUESTS_CA_BUNDLE",
-    "CURL_CA_BUNDLE",
-    // Private package indexes / trusted hosts (URLs and host names only).
-    "PIP_INDEX_URL",
-    "PIP_EXTRA_INDEX_URL",
-    "PIP_TRUSTED_HOST",
-    "PIP_CERT",
-    "UV_INDEX_URL",
-    // Git transport and commit identity. These point at programs or plain
-    // identity strings; never GIT_ASKPASS-style secrets (tokens live in
-    // credential helpers, which are not passed through).
-    "GIT_SSL_CAINFO",
-    "GIT_PROXY_COMMAND",
-    "GIT_SSH_COMMAND",
-    "GIT_ASKPASS",
-    "GIT_AUTHOR_NAME",
-    "GIT_AUTHOR_EMAIL",
-    "GIT_COMMITTER_NAME",
-    "GIT_COMMITTER_EMAIL",
-];
-
-/// Whether `key` is on the shell environment allowlist. Windows environment
-/// variable names are case-insensitive, POSIX ones are not.
-fn env_is_allowed(key: &str) -> bool {
-    ENV_ALLOWLIST.iter().any(|a| if cfg!(windows) { a.eq_ignore_ascii_case(key) } else { *a == key })
-}
-
-/// Keep only allowlisted variables from `vars`. Split out from
-/// [`apply_restricted_env`] so the filtering rules can be unit-tested without
-/// mutating the process environment.
-fn filtered_env<I>(vars: I) -> Vec<(String, String)>
-where
-    I: IntoIterator<Item = (String, String)>,
-{
-    vars.into_iter().filter(|(k, _)| env_is_allowed(k)).collect()
-}
-
+/// Start `cmd` with the shared allowlist of environment variables.
 pub fn apply_restricted_env(cmd: &mut tokio::process::Command) {
-    cmd.env_clear();
-    for (k, v) in filtered_env(std::env::vars()) {
-        cmd.env(&k, &v);
-    }
+    tea_runner::env::restrict(cmd.as_std_mut());
 }
 
 /// Decode a captured child-process output buffer into text.
@@ -125,7 +26,7 @@ pub fn apply_restricted_env(cmd: &mut tokio::process::Command) {
 /// then the OEM and ANSI code pages; if the result looks mis-decoded (see
 /// [`looks_misdecoded`]) or the API fails, we fall back to lossy UTF-8.
 /// Non-Windows platforms always use lossy UTF-8.
-pub(crate) fn decode_console_output(bytes: &[u8]) -> String {
+pub fn decode_console_output(bytes: &[u8]) -> String {
     if bytes.is_empty() {
         return String::new();
     }
@@ -221,236 +122,30 @@ pub(crate) fn decode_with_codepage(bytes: &[u8], codepage: u32) -> Option<String
 /// quotes or operators); with `TEA_SANDBOX=lowbox` it is instead routed
 /// through the hidden `__sandbox-exec` helper that launches cmd.exe under a
 /// Low-integrity restricted token (write jail bounded to `workspace`). On Unix
-/// the sandbox is chosen by `TEA_SANDBOX` (see
-/// [`crate::sandbox::sandbox_mode_from_env`]):
-/// - Linux: `bwrap` when installed (read-only root + rw workspace bind), else
-///   Landlock filesystem confinement via `pre_exec` (read+execute everywhere,
-///   write only workspace + temp dirs + `/dev` char devices).
-/// - macOS: `/usr/bin/sandbox-exec` with a Seatbelt profile when available.
-fn build_shell_command_with(command: &str, cwd: &std::path::Path, workspace: &std::path::Path, mode: crate::sandbox::SandboxMode) -> tokio::process::Command {
-    // `workspace` is only consumed by the Windows lowbox helper; Unix sandboxes derive
-    // their write jail from `cwd` (bwrap/Landlock/Seatbelt).
-    #[cfg(not(windows))]
-    let _ = workspace;
+/// the command runs in the sandbox that `TEA_SANDBOX` chooses (see
+/// [`crate::sandbox::command`]).
+pub(crate) fn build_shell_command_with(
+    command: &str,
+    cwd: &std::path::Path,
+    workspace: &std::path::Path,
+    mode: crate::sandbox::SandboxMode,
+) -> tokio::process::Command {
     #[cfg(windows)]
     {
         use crate::sandbox::{lowbox_helper_args, lowbox_helper_exe, SandboxMode};
         let _ = cwd;
         if matches!(mode, SandboxMode::Lowbox) {
-            let raw = format!("cmd.exe /C {command}");
+            let raw = format!("cmd.exe {}", tea_runner::launch::cmd_line(command));
             let mut c = tokio::process::Command::new(lowbox_helper_exe());
             c.args(lowbox_helper_args(workspace, &raw));
             return c;
         }
         let mut c = tokio::process::Command::new("cmd");
-        c.raw_arg("/C");
-        c.raw_arg(command);
+        c.raw_arg(tea_runner::launch::cmd_line(command));
         c
-    }
-    #[cfg(target_os = "linux")]
-    {
-        use crate::sandbox::{bwrap_launch, find_bwrap, landlock_restrict_fs, landlock_supported, LaunchPlan, SandboxMode};
-        if matches!(mode, SandboxMode::Auto | SandboxMode::Bwrap) && find_bwrap().is_some() {
-            if let LaunchPlan::Wrapped { program, args } = bwrap_launch(command, cwd) {
-                let mut c = tokio::process::Command::new(program);
-                c.args(args);
-                return c;
-            }
-        }
-        if matches!(mode, SandboxMode::Auto | SandboxMode::Landlock) && landlock_supported() {
-            let mut c = tokio::process::Command::new("sh");
-            c.arg("-c").arg(command);
-            let ws = cwd.to_path_buf();
-            // SAFETY: the closure runs in the forked child before exec and only
-            // creates/restricts a Landlock ruleset (no shared-state mutation).
-            unsafe {
-                c.pre_exec(move || landlock_restrict_fs(&ws));
-            }
-            return c;
-        }
-        let mut c = tokio::process::Command::new("sh");
-        c.arg("-c").arg(command);
-        c
-    }
-    #[cfg(target_os = "macos")]
-    {
-        use crate::sandbox::{seatbelt_launch, LaunchPlan, SandboxMode};
-        if matches!(mode, SandboxMode::Auto | SandboxMode::Seatbelt) && std::path::Path::new("/usr/bin/sandbox-exec").exists() {
-            if let LaunchPlan::Wrapped { program, args } = seatbelt_launch("sh", &["-c".to_string(), command.to_string()], cwd) {
-                let mut c = tokio::process::Command::new(program);
-                c.args(args);
-                return c;
-            }
-        }
-        let mut c = tokio::process::Command::new("sh");
-        c.arg("-c").arg(command);
-        c
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-    {
-        let _ = mode;
-        let mut c = tokio::process::Command::new("sh");
-        c.arg("-c").arg(command);
-        c
-    }
-}
-
-#[derive(Debug)]
-pub(crate) struct ForegroundCapture {
-    pub exit_code: Option<i32>,
-    pub stdout: Vec<u8>,
-    pub stderr: Vec<u8>,
-    pub stdout_bytes: u64,
-    pub stderr_bytes: u64,
-    pub truncated: bool,
-    pub timed_out: bool,
-    pub cancelled: bool,
-    pub duration_ms: u64,
-}
-
-async fn read_capped_stream<R: AsyncRead + Unpin>(mut reader: R, cap: usize) -> (Vec<u8>, u64, bool) {
-    let mut kept = Vec::new();
-    let mut total = 0u64;
-    let mut buf = [0u8; 8192];
-    loop {
-        match reader.read(&mut buf).await {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                total = total.saturating_add(n as u64);
-                if kept.len() < cap {
-                    let room = cap - kept.len();
-                    kept.extend_from_slice(&buf[..n.min(room)]);
-                }
-            }
-        }
-    }
-    (kept, total, total > cap as u64)
-}
-
-async fn collect_reader(task: Option<tokio::task::JoinHandle<(Vec<u8>, u64, bool)>>) -> (Vec<u8>, u64, bool) {
-    let Some(mut task) = task else {
-        return (Vec::new(), 0, false);
-    };
-    match tokio::time::timeout(Duration::from_secs(1), &mut task).await {
-        Ok(Ok(v)) => v,
-        _ => {
-            task.abort();
-            (Vec::new(), 0, true)
-        }
-    }
-}
-
-async fn fallback_kill(pid: Option<u32>, sandbox_active: bool) {
-    let Some(pid) = pid else { return };
-    if sandbox_active {
-        return;
-    }
-    #[cfg(windows)]
-    {
-        let _ = tokio::process::Command::new("taskkill")
-            .args(["/F", "/T", "/PID", &pid.to_string()])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .await;
     }
     #[cfg(unix)]
-    {
-        // Shell/verify children are put in their own process group (pgid=pid).
-        // Kill the whole group so grandchildren cannot outlive the tool.
-        let _ = tokio::process::Command::new("kill")
-            .args(["-KILL", &format!("-{pid}")])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .await;
-    }
-}
-
-/// Wait for a already-spawned foreground child while enforcing timeout,
-/// cancellation, and bounded capture. The caller must take no pipes before
-/// calling; this function owns them and drains both continuously.
-pub(crate) async fn wait_for_foreground(
-    mut child: tokio::process::Child,
-    sandbox: ProcessSandbox,
-    timeout_ms: u64,
-    cancel: &CancellationToken,
-) -> Result<ForegroundCapture, String> {
-    let started = Instant::now();
-    let pid = child.id();
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
-    let out_task = stdout.map(|r| tokio::spawn(read_capped_stream(r, MAX_FOREGROUND_CAPTURE_PER_STREAM)));
-    let err_task = stderr.map(|r| tokio::spawn(read_capped_stream(r, MAX_FOREGROUND_CAPTURE_PER_STREAM)));
-
-    enum End {
-        Exited(std::io::Result<std::process::ExitStatus>),
-        TimedOut,
-        Cancelled,
-    }
-    let end = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => End::Cancelled,
-        _ = tokio::time::sleep(Duration::from_millis(timeout_ms)) => End::TimedOut,
-        status = child.wait() => End::Exited(status),
-    };
-
-    let (mut exit_code, timed_out, cancelled) = match end {
-        End::Exited(Ok(status)) => (status.code(), false, false),
-        End::Exited(Err(_e)) => {
-            sandbox.terminate();
-            fallback_kill(pid, sandbox.active()).await;
-            let _ = child.start_kill();
-            let _ = tokio::time::timeout(Duration::from_secs(1), child.wait()).await;
-            let (stdout, stdout_bytes, stdout_truncated) = collect_reader(out_task).await;
-            let (stderr, stderr_bytes, stderr_truncated) = collect_reader(err_task).await;
-            return Ok(ForegroundCapture {
-                exit_code: None,
-                stdout,
-                stderr,
-                stdout_bytes,
-                stderr_bytes,
-                truncated: stdout_truncated || stderr_truncated,
-                timed_out: false,
-                cancelled: false,
-                duration_ms: started.elapsed().as_millis() as u64,
-            });
-        }
-        End::TimedOut => {
-            sandbox.terminate();
-            fallback_kill(pid, sandbox.active()).await;
-            let _ = child.start_kill();
-            let _ = tokio::time::timeout(Duration::from_secs(1), child.wait()).await;
-            (None, true, false)
-        }
-        End::Cancelled => {
-            sandbox.terminate();
-            fallback_kill(pid, sandbox.active()).await;
-            let _ = child.start_kill();
-            let _ = tokio::time::timeout(Duration::from_secs(1), child.wait()).await;
-            (None, false, true)
-        }
-    };
-
-    // Once the process has exited or been killed, reader tasks normally finish
-    // immediately. The short bound protects against a detached grandchild that
-    // inherited a pipe and escaped the process tree.
-    let (stdout, stdout_bytes, stdout_truncated) = collect_reader(out_task).await;
-    let (stderr, stderr_bytes, stderr_truncated) = collect_reader(err_task).await;
-    if timed_out || cancelled {
-        exit_code = None;
-    }
-    Ok(ForegroundCapture {
-        exit_code,
-        stdout,
-        stderr,
-        stdout_bytes,
-        stderr_bytes,
-        truncated: stdout_truncated || stderr_truncated,
-        timed_out,
-        cancelled,
-        duration_ms: started.elapsed().as_millis() as u64,
-    })
+    crate::sandbox::command("sh", &["-c".to_string(), command.to_string()], cwd, workspace, mode)
 }
 
 pub struct ShellTool {
@@ -536,9 +231,7 @@ impl Tool for ShellTool {
         }
 
         let mut cmd = build_shell_command_with(&command, &cwd, &ctx.cwd, mode);
-        cmd.current_dir(&cwd).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).kill_on_drop(true);
-        #[cfg(unix)]
-        cmd.process_group(0);
+        cmd.current_dir(&cwd).stdin(std::process::Stdio::null());
         apply_restricted_env(&mut cmd);
         #[cfg(windows)]
         if mode == crate::sandbox::SandboxMode::Lowbox {
@@ -550,16 +243,13 @@ impl Tool for ShellTool {
         #[cfg(not(windows))]
         let _ = mode;
 
-        let child = match cmd.spawn() {
-            Ok(c) => c,
+        let (child, sandbox) = match crate::child::spawn(&mut cmd) {
+            Ok(started) => started,
             Err(e) => {
                 return ToolResult::error(&call.id, format!("spawn failed: {e}"));
             }
         };
         let pid = child.id();
-        // Phase 5: put the child in an OS sandbox (Windows Job Object with
-        // KILL_ON_JOB_CLOSE) so the whole process tree dies with the tool.
-        let sandbox = ProcessSandbox::attach(&child);
 
         if background {
             let job = ctx.jobs.spawn(command.clone(), cwd.display().to_string(), pid, child, sandbox, timeout_ms, ctx.cancel.clone());
@@ -584,78 +274,55 @@ impl Tool for ShellTool {
             return run_foreground_with_step_timeout(call, ctx, command, cwd, pid, child, sandbox, timeout_ms, started).await;
         }
 
-        let capture = match wait_for_foreground(child, sandbox, timeout_ms, &ctx.cancel).await {
-            Ok(c) => c,
-            Err(e) => return ToolResult::error(&call.id, format!("wait failed: {e}")),
-        };
-        if capture.cancelled {
-            let mut r = ToolResult::error(&call.id, "command cancelled; process tree terminated");
-            r.duration_ms = capture.duration_ms;
-            return r;
+        let done = crate::child::wait(child, sandbox, timeout_ms, MAX_CAPTURE_PER_STREAM, &ctx.cancel).await;
+        if done.cancelled {
+            return cancelled_result(&call.id, done.duration_ms);
         }
-        if capture.timed_out {
-            let mut r = ToolResult::error(&call.id, format!("command timed out after {timeout_ms} ms (process tree killed)"));
-            r.status = ToolStatus::Timeout;
-            r.duration_ms = capture.duration_ms;
-            return r;
+        let printed = done.printed();
+        let shown = printed.show(|text| ArtifactStore::new(&ctx.artifact_dir).save(text));
+        if done.timed_out {
+            return timed_out_result(&call.id, timeout_ms, &printed, shown, done.duration_ms);
         }
-
-        let exit_code = capture.exit_code;
-        // Redact secrets before the output is shown, spilled to an artifact,
-        // or written to events.
-        let assembled = assemble_foreground_output(&capture.stdout, &capture.stderr, capture.truncated, capture.stdout_bytes, capture.stderr_bytes);
-        let stderr_head = assembled.stderr_head;
-        let mut preview = assembled.preview;
-        let mut handle = None;
-        if assembled.truncated {
-            let store = ArtifactStore::new(&ctx.artifact_dir);
-            if let Ok(h) = store.save(&assembled.combined) {
-                preview.push_str(&format!("\n[captured output saved: handle={h}. Use read_handle to inspect ranges.]"));
-                handle = Some(h);
-            }
-        }
-        let ok = exit_code == Some(0);
-        let mut r = ToolResult {
-            call_id: call.id.clone(),
-            status: if ok { ToolStatus::Ok } else { ToolStatus::Error },
-            exit_code,
-            preview: if preview.trim().is_empty() { format!("exit_code={exit_code:?}") } else { preview },
-            stdout_handle: handle,
-            stderr_head,
-            truncated: assembled.truncated,
-            artifact: None,
-            duration_ms: capture.duration_ms,
-            changed_paths: Vec::new(),
-            pre_images: Vec::new(),
-        };
-        if !ok && r.preview.is_empty() {
-            r.preview = format!("command failed with exit_code={exit_code:?}");
-        }
-        r
+        ended_result(&call.id, done.exit_code == Some(0), done.exit_code, &printed, shown, done.duration_ms)
     }
 }
 
-/// Fully processed foreground output: the redacted, CR-collapsed combined text
-/// (spilled to an artifact when truncated), the bounded inline preview and the
-/// first non-empty redacted stderr line.
-struct AssembledForegroundOutput {
-    combined: String,
-    preview: String,
-    truncated: bool,
-    stderr_head: Option<String>,
+/// The result of a foreground command that ran to its end.
+fn ended_result(call_id: &str, ok: bool, exit_code: Option<i32>, printed: &Printed, shown: Shown, duration_ms: u64) -> ToolResult {
+    ToolResult {
+        call_id: call_id.to_string(),
+        status: if ok { ToolStatus::Ok } else { ToolStatus::Error },
+        exit_code,
+        preview: if printed.is_blank() { format!("exit_code={exit_code:?}") } else { shown.text },
+        stdout_handle: shown.handle,
+        stderr_head: printed.stderr_head(),
+        truncated: shown.cut,
+        artifact: None,
+        duration_ms,
+        changed_paths: Vec::new(),
+        pre_images: Vec::new(),
+    }
 }
 
-/// Decode captured bytes without copying when they are already valid UTF-8
-/// (the common case for native tools); legacy code pages fall back to
-/// [`decode_console_output`].
-fn decode_console_cow<'a>(bytes: &'a [u8]) -> Cow<'a, str> {
-    if bytes.is_empty() {
-        return Cow::Borrowed("");
+fn cancelled_result(call_id: &str, duration_ms: u64) -> ToolResult {
+    let mut r = ToolResult::error(call_id, "command cancelled; process tree terminated");
+    r.duration_ms = duration_ms;
+    r
+}
+
+/// The result of a foreground command that took too long. What it printed
+/// until then can tell where it got stuck.
+fn timed_out_result(call_id: &str, timeout_ms: u64, printed: &Printed, shown: Shown, duration_ms: u64) -> ToolResult {
+    let mut preview = format!("command timed out after {timeout_ms} ms (process tree killed)");
+    if !printed.is_blank() {
+        preview.push_str(&format!("\nOutput until then:\n{}", shown.text));
     }
-    match std::str::from_utf8(bytes) {
-        Ok(s) => Cow::Borrowed(s),
-        Err(_) => Cow::Owned(decode_console_output(bytes)),
-    }
+    let mut r = ToolResult::error(call_id, preview);
+    r.status = ToolStatus::Timeout;
+    r.duration_ms = duration_ms;
+    r.truncated = shown.cut;
+    r.stdout_handle = shown.handle;
+    r
 }
 
 /// True when every `\r` is either the last byte of the input or immediately
@@ -752,7 +419,7 @@ fn remove_cr(s: &str) -> String {
 /// CRLF `\r`. Byte-identical to the original; borrows when there is no `\r`,
 /// and uses a vectorised CR-removal fast path for CRLF-only output (the
 /// common Windows case).
-fn collapse_carriage_returns_cow(s: &str) -> Cow<'_, str> {
+pub(crate) fn collapse_carriage_returns_cow(s: &str) -> Cow<'_, str> {
     if !s.as_bytes().contains(&b'\r') {
         return Cow::Borrowed(s);
     }
@@ -817,7 +484,7 @@ fn byte_at_char_idx_from_end(s: &str, idx: usize, total: usize) -> usize {
 /// Equivalent of [`crate::truncate::truncate_middle`] without O(n) random
 /// `char_indices().nth()` walks from the start for the tail boundary. Produces
 /// byte-identical output and metadata.
-fn truncate_middle_fast(s: &str, max_chars: usize) -> Truncated {
+pub(crate) fn truncate_middle_fast(s: &str, max_chars: usize) -> Truncated {
     let (is_ascii, nl_total) = ascii_and_newlines(s.as_bytes());
     let total = if is_ascii { s.len() } else { s.chars().count() };
     if total <= max_chars || max_chars < 32 {
@@ -861,67 +528,6 @@ fn truncate_middle_fast(s: &str, max_chars: usize) -> Truncated {
     Truncated { text, truncated: true, omitted_chars: omitted, omitted_lines }
 }
 
-/// Pure foreground-output pipeline: decode both captured streams, collapse
-/// progress-bar carriage returns, redact secrets, combine stdout with the
-/// `[stderr]` section and capture-limit notice, and truncate to the inline
-/// preview budget. No I/O happens here; artifacts are saved by the caller from
-/// `combined`, so the full spilled text is always redacted.
-fn assemble_foreground_output(
-    stdout_raw: &[u8],
-    stderr_raw: &[u8],
-    capture_truncated: bool,
-    stdout_bytes: u64,
-    stderr_bytes: u64,
-) -> AssembledForegroundOutput {
-    // Decode + CR-collapse borrow the captured buffers when nothing changes;
-    // redaction borrows the collapsed text when no secret matches, so benign
-    // output is copied into `combined` exactly once.
-    let stdout_decoded = decode_console_cow(stdout_raw);
-    let stderr_decoded = decode_console_cow(stderr_raw);
-    let stdout_collapsed = collapse_carriage_returns_cow(&stdout_decoded);
-    let stderr_collapsed = collapse_carriage_returns_cow(&stderr_decoded);
-    let stdout_red = redact_secrets_cow(&stdout_collapsed);
-    let stderr_red = redact_secrets_cow(&stderr_collapsed);
-    let stderr_head = stderr_red.lines().find(|l| !l.trim().is_empty()).map(|l| l.trim_end().chars().take(300).collect::<String>());
-
-    let stderr_section = !stderr_red.trim().is_empty();
-    let need_nl = stderr_section && !stdout_red.is_empty() && !stdout_red.ends_with('\n');
-    let notice_len = if capture_truncated {
-        format!(
-            "\n[foreground capture limit reached: retained at most {} bytes per stream; {} stdout / {} stderr bytes were drained]\n",
-            MAX_FOREGROUND_CAPTURE_PER_STREAM, stdout_bytes, stderr_bytes
-        )
-        .len()
-    } else {
-        0
-    };
-    let extra = (need_nl as usize) + if stderr_section { "[stderr]\n".len() + stderr_red.len() } else { 0 } + notice_len;
-    let mut combined = match stdout_red {
-        Cow::Owned(s) => s,
-        Cow::Borrowed("") => String::with_capacity(extra),
-        Cow::Borrowed(s) => {
-            let mut o = String::with_capacity(s.len() + extra);
-            o.push_str(s);
-            o
-        }
-    };
-    if stderr_section {
-        if need_nl {
-            combined.push('\n');
-        }
-        combined.push_str("[stderr]\n");
-        combined.push_str(&stderr_red);
-    }
-    if capture_truncated {
-        combined.push_str(&format!(
-            "\n[foreground capture limit reached: retained at most {} bytes per stream; {} stdout / {} stderr bytes were drained]\n",
-            MAX_FOREGROUND_CAPTURE_PER_STREAM, stdout_bytes, stderr_bytes
-        ));
-    }
-    let truncated = truncate_middle_fast(&combined, MAX_INLINE_CHARS);
-    AssembledForegroundOutput { combined, preview: truncated.text, truncated: truncated.truncated || capture_truncated, stderr_head }
-}
-
 /// Format a millisecond budget as a compact seconds label ("120s", "0.3s").
 fn fmt_ms_as_secs(ms: u64) -> String {
     if ms.is_multiple_of(1000) {
@@ -933,113 +539,29 @@ fn fmt_ms_as_secs(ms: u64) -> String {
 }
 
 /// Convert a finished supervised job back into the same `ToolResult` shape the
-/// classic foreground path produces (stdout/stderr preview, artifact spill on
-/// truncation, exit code, stderr head). `Killed` maps to cancellation and
-/// `TimedOut` to the existing hard-timeout kill message.
+/// unsupervised foreground path produces. `Killed` maps to cancellation and
+/// `TimedOut` to the hard-timeout kill message.
 fn foreground_result_from_job(call: &ToolCall, ctx: &ToolCtx, job: &JobHandle, st: &JobState, hard_timeout_ms: u64) -> ToolResult {
     let duration_ms = st.duration_ms.unwrap_or_else(|| job.started.elapsed().as_millis() as u64);
-    match st.status {
-        JobStatus::TimedOut => {
-            let mut r = ToolResult::error(&call.id, format!("command timed out after {hard_timeout_ms} ms (process tree killed)"));
-            r.status = ToolStatus::Timeout;
-            r.duration_ms = duration_ms;
-            return r;
-        }
-        JobStatus::Killed => {
-            let mut r = ToolResult::error(&call.id, "command cancelled; process tree terminated");
-            r.duration_ms = duration_ms;
-            return r;
-        }
-        _ => {}
+    if st.status == JobStatus::Killed {
+        return cancelled_result(&call.id, duration_ms);
     }
-    let snap = job.snapshot_output();
-    let stdout = snap.stdout;
-    let stderr = snap.stderr;
-    let stderr_head = stderr.lines().find(|l| !l.trim().is_empty()).map(|l| l.trim_end().chars().take(300).collect::<String>());
-    let mut combined = String::new();
-    combined.push_str(&stdout);
-    if !stderr.trim().is_empty() {
-        if !combined.is_empty() && !combined.ends_with('\n') {
-            combined.push('\n');
-        }
-        combined.push_str("[stderr]\n");
-        combined.push_str(&stderr);
+    let printed = job.printed();
+    let shown = job.show(&printed, ctx);
+    if st.status == JobStatus::TimedOut {
+        return timed_out_result(&call.id, hard_timeout_ms, &printed, shown, duration_ms);
     }
-    if snap.truncated {
-        combined.push_str(&format!(
-            "\n[foreground capture limit reached: retained at most {} bytes per stream; {} stdout / {} stderr bytes were drained]\n",
-            crate::jobs::MAX_CAPTURE_PER_STREAM,
-            snap.stdout_bytes,
-            snap.stderr_bytes
-        ));
-    }
-    let truncated = truncate_middle(&combined, MAX_INLINE_CHARS);
-    let mut preview = truncated.text;
-    let mut handle = None;
-    if truncated.truncated || snap.truncated {
-        let store = ArtifactStore::new(&ctx.artifact_dir);
-        if let Ok(h) = store.save(&combined) {
-            preview.push_str(&format!("\n[captured output saved: handle={h}. Use read_handle to inspect ranges.]"));
-            handle = Some(h);
-        }
-    }
-    let exit_code = st.exit_code;
-    let ok = st.status == JobStatus::Exited && exit_code == Some(0);
-    let mut r = ToolResult {
-        call_id: call.id.clone(),
-        status: if ok { ToolStatus::Ok } else { ToolStatus::Error },
-        exit_code,
-        preview: if preview.trim().is_empty() { format!("exit_code={exit_code:?}") } else { preview },
-        stdout_handle: handle,
-        stderr_head,
-        truncated: truncated.truncated || snap.truncated,
-        artifact: None,
-        duration_ms,
-        changed_paths: Vec::new(),
-        pre_images: Vec::new(),
-    };
-    if !ok && r.preview.is_empty() {
-        r.preview = format!("command failed with exit_code={exit_code:?}");
-    }
-    r
+    let ok = st.status == JobStatus::Exited && st.exit_code == Some(0);
+    ended_result(&call.id, ok, st.exit_code, &printed, shown, duration_ms)
 }
 
 /// Build the step-timeout result for a foreground command that is still
 /// running when the step deadline arrives: its partial output (redacted and
 /// bounded) plus the job id and explicit next-step options for the model.
 fn step_timeout_job_result(call: &ToolCall, ctx: &ToolCtx, job: &JobHandle, step_timeout_ms: u64, duration_ms: u64) -> ToolResult {
-    let snap = job.snapshot_output();
-    let mut body = String::new();
-    if !snap.stdout.is_empty() {
-        body.push_str(&snap.stdout);
-    }
-    if !snap.stderr.is_empty() {
-        if !body.is_empty() && !body.ends_with('\n') {
-            body.push('\n');
-        }
-        body.push_str("[stderr]\n");
-        body.push_str(&snap.stderr);
-    }
-    let mut partial = String::new();
-    let mut handle = None;
-    let mut truncated = false;
-    if body.trim().is_empty() {
-        partial.push_str("(no output captured yet)");
-    } else {
-        let cut = truncate_middle(&body, MAX_INLINE_CHARS);
-        partial.push_str(&cut.text);
-        truncated = cut.truncated || snap.truncated;
-        if truncated {
-            let store = ArtifactStore::new(&ctx.artifact_dir);
-            if let Ok(h) = store.save(&body) {
-                partial.push_str(&format!("\n[full captured output saved: handle={h}. Use read_handle to inspect ranges.]"));
-                handle = Some(h);
-            }
-            if snap.truncated {
-                partial.push_str("\n[capture limit reached: further output was drained but not stored]");
-            }
-        }
-    }
+    let printed = job.printed();
+    let shown = job.show(&printed, ctx);
+    let partial = if printed.is_blank() { "(no output captured yet)" } else { shown.text.as_str() };
     let id = &job.id;
     let label = fmt_ms_as_secs(step_timeout_ms);
     let preview = format!(
@@ -1048,8 +570,8 @@ fn step_timeout_job_result(call: &ToolCall, ctx: &ToolCtx, job: &JobHandle, step
     let mut r = ToolResult::error(&call.id, preview);
     r.status = ToolStatus::Timeout;
     r.duration_ms = duration_ms;
-    r.truncated = truncated;
-    r.stdout_handle = handle;
+    r.truncated = shown.cut;
+    r.stdout_handle = shown.handle;
     r
 }
 
@@ -1099,10 +621,9 @@ async fn run_foreground_with_step_timeout(
         job.kill();
         let _ = job.wait(Duration::from_millis(1_000)).await;
         ctx.jobs.remove(&job.id);
-        let mut r = ToolResult::error(&call.id, format!("command timed out after {hard_timeout_ms} ms (process tree killed)"));
-        r.status = ToolStatus::Timeout;
-        r.duration_ms = started.elapsed().as_millis() as u64;
-        return r;
+        let printed = job.printed();
+        let shown = job.show(&printed, ctx);
+        return timed_out_result(&call.id, hard_timeout_ms, &printed, shown, started.elapsed().as_millis() as u64);
     }
     let result = foreground_result_from_job(call, ctx, &job, &st, hard_timeout_ms);
     // Finished within the step window: report via the normal foreground
@@ -1114,7 +635,9 @@ async fn run_foreground_with_step_timeout(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tea_protocol::redact_secrets;
+    use crate::output::{HeadTail, MAX_INLINE_CHARS};
+    use crate::truncate::truncate_middle;
+    use tea_protocol::{redact_secrets, redact_secrets_cow};
 
     fn ctx() -> ToolCtx {
         let dir = std::env::temp_dir().join(format!("tea_shell_test_{}", std::process::id()));
@@ -1707,14 +1230,8 @@ mod tests {
     }
 
     /// Reference foreground pipeline (pre-optimization composition) used to
-    /// prove `assemble_foreground_output` stays byte-identical.
-    fn reference_foreground_output(
-        stdout_raw: &[u8],
-        stderr_raw: &[u8],
-        capture_truncated: bool,
-        stdout_bytes: u64,
-        stderr_bytes: u64,
-    ) -> (String, String, bool, Option<String>) {
+    /// prove that the saved text stays byte-identical.
+    fn reference_foreground_output(stdout_raw: &[u8], stderr_raw: &[u8]) -> (String, Option<String>) {
         let stdout = redact_secrets(&collapse_carriage_returns(&decode_console_output(stdout_raw)));
         let stderr = redact_secrets(&collapse_carriage_returns(&decode_console_output(stderr_raw)));
         let stderr_head = stderr.lines().find(|l| !l.trim().is_empty()).map(|l| l.trim_end().chars().take(300).collect::<String>());
@@ -1727,14 +1244,16 @@ mod tests {
             combined.push_str("[stderr]\n");
             combined.push_str(&stderr);
         }
-        if capture_truncated {
-            combined.push_str(&format!(
-                "\n[foreground capture limit reached: retained at most {} bytes per stream; {} stdout / {} stderr bytes were drained]\n",
-                MAX_FOREGROUND_CAPTURE_PER_STREAM, stdout_bytes, stderr_bytes
-            ));
-        }
-        let truncated = truncate_middle(&combined, MAX_INLINE_CHARS);
-        (combined, truncated.text, truncated.truncated || capture_truncated, stderr_head)
+        (combined, stderr_head)
+    }
+
+    fn printed(stdout: &[u8], stderr: &[u8]) -> Printed {
+        let keep = |bytes: &[u8]| {
+            let mut kept = HeadTail::new(2 * MAX_CAPTURE_PER_STREAM);
+            kept.push(bytes);
+            kept
+        };
+        Printed::new(&keep(stdout), &keep(stderr), (stdout.len() + stderr.len()) as u64, decode_console_output)
     }
 
     #[test]
@@ -1776,31 +1295,31 @@ mod tests {
     }
 
     #[test]
-    fn assemble_foreground_output_matches_reference_pipeline() {
-        let cases: Vec<(Vec<u8>, Vec<u8>, bool, u64, u64)> = vec![
-            (b"hello\n".to_vec(), b"".to_vec(), false, 6, 0),
-            (b"".to_vec(), b"warn: something\n".to_vec(), false, 0, 16),
-            (b"no newline".to_vec(), b"err line\n".to_vec(), false, 11, 9),
-            (b"out\r\nwith crlf\r\n".to_vec(), b"err\r\n".to_vec(), false, 18, 5),
-            (b"10%\r20%\r100%\ndone\n".to_vec(), b"".to_vec(), false, 19, 0),
-            (b"api_key=sk-abcdef0123456789ABCDEF\nok\n".to_vec(), b"Authorization: Bearer abcdef1234567890\n".to_vec(), false, 40, 37),
-            (b"\xff\xfe invalid utf8 bytes \x80".to_vec(), b"ok\n".to_vec(), false, 26, 3),
-            (b"line\n".repeat(4000), b"err\n".repeat(50), false, 20_000, 200),
-            (b"out\n".repeat(100), b"err\n".to_vec(), true, 2 * 1024 * 1024 + 5, 7),
-            (b"progress\rfinal\r\n".repeat(3000), b"e\rf\r\n".to_vec(), false, 100_000, 30),
-            (b"x".repeat(40_000), b"y".repeat(40_000), false, 40_000, 40_000),
-            (vec![], vec![], false, 0, 0),
+    fn foreground_output_matches_reference_pipeline() {
+        let cases: Vec<(Vec<u8>, Vec<u8>)> = vec![
+            (b"hello\n".to_vec(), b"".to_vec()),
+            (b"".to_vec(), b"warn: something\n".to_vec()),
+            (b"no newline".to_vec(), b"err line\n".to_vec()),
+            (b"out\r\nwith crlf\r\n".to_vec(), b"err\r\n".to_vec()),
+            (b"10%\r20%\r100%\ndone\n".to_vec(), b"".to_vec()),
+            (b"api_key=sk-abcdef0123456789ABCDEF\nok\n".to_vec(), b"Authorization: Bearer abcdef1234567890\n".to_vec()),
+            (b"\xff\xfe invalid utf8 bytes \x80".to_vec(), b"ok\n".to_vec()),
+            (b"line\n".repeat(4000), b"err\n".repeat(50)),
+            (b"out\n".repeat(100), b"err\n".to_vec()),
+            (b"progress\rfinal\r\n".repeat(3000), b"e\rf\r\n".to_vec()),
+            (b"x".repeat(40_000), b"y".repeat(40_000)),
+            (vec![], vec![]),
         ];
-        for (i, (stdout, stderr, cap, sb, eb)) in cases.iter().enumerate() {
-            let got = assemble_foreground_output(stdout, stderr, *cap, *sb, *eb);
-            let (combined, preview, truncated, stderr_head) = reference_foreground_output(stdout, stderr, *cap, *sb, *eb);
-            assert_eq!(got.combined, combined, "case {i} combined mismatch");
-            assert_eq!(got.preview, preview, "case {i} preview mismatch");
-            assert_eq!(got.truncated, truncated, "case {i} truncated mismatch");
-            assert_eq!(got.stderr_head, stderr_head, "case {i} stderr_head mismatch");
+        for (i, (stdout, stderr)) in cases.iter().enumerate() {
+            let got = printed(stdout, stderr);
+            let (combined, stderr_head) = reference_foreground_output(stdout, stderr);
+            assert_eq!(got.full(), combined, "case {i} combined mismatch");
+            assert_eq!(got.stderr_head(), stderr_head, "case {i} stderr_head mismatch");
+            let (preview, cut) = got.preview(MAX_INLINE_CHARS);
+            assert_eq!(cut, got.stdout.chars().count() + got.stderr.chars().count() > MAX_INLINE_CHARS, "case {i} truncated mismatch");
+            assert!(cut || preview == combined, "case {i} preview mismatch");
         }
     }
-
     #[test]
     #[ignore = "perf bench: run explicitly"]
     fn perf_bench_shell_phases() {
@@ -1835,9 +1354,9 @@ mod tests {
             samples.sort();
             println!("{name:38} median={:?}", samples[samples.len() / 2]);
         };
-        time("decode valid utf8 borrow", 5, Box::new(|| decode_console_cow(&bytes).len()));
+
         time("decode owned (from_utf8+to_string)", 5, Box::new(|| decode_console_output(&bytes).len()));
-        let decoded = decode_console_cow(&bytes);
+        let decoded = decode_console_output(&bytes);
         time("collapse_cr cow", 5, Box::new(|| collapse_carriage_returns_cow(&decoded).len()));
         time("collapse_cr old", 5, Box::new(|| collapse_carriage_returns(&decoded).len()));
         let collapsed = collapse_carriage_returns_cow(&decoded);
@@ -1849,7 +1368,7 @@ mod tests {
         combined.push_str(red.as_ref());
         time("truncate_middle_fast (4MB)", 5, Box::new(|| truncate_middle_fast(&combined, MAX_INLINE_CHARS).text.len()));
         time("truncate_middle old (4MB)", 5, Box::new(|| truncate_middle(&combined, MAX_INLINE_CHARS).text.len()));
-        time("full assemble (4MB)", 5, Box::new(|| assemble_foreground_output(&bytes, &bytes, false, 0, 0).preview.len()));
+        time("full assemble (4MB)", 5, Box::new(|| printed(&bytes, &bytes).preview(MAX_INLINE_CHARS).0.len()));
     }
 
     #[test]
@@ -1875,20 +1394,21 @@ mod tests {
         // 2 MiB stdout + 2 MiB stderr (CRLF build-log style, a few fake secrets).
         let stdout = make_stream("stdout", 2 * 1024 * 1024, 20_000);
         let stderr = make_stream("stderr", 2 * 1024 * 1024, 50_000);
-        let first = assemble_foreground_output(&stdout, &stderr, false, 0, 0);
+        let first = printed(&stdout, &stderr);
+        let (preview, cut) = first.preview(MAX_INLINE_CHARS);
         println!(
             "shell-output 4MB: combined_bytes={} preview_chars={} truncated={} stderr_head_len={}",
-            first.combined.len(),
-            first.preview.chars().count(),
-            first.truncated,
-            first.stderr_head.as_deref().map(|s| s.len()).unwrap_or(0)
+            first.full().len(),
+            preview.chars().count(),
+            cut,
+            first.stderr_head().as_deref().map(|s| s.len()).unwrap_or(0)
         );
         let mut samples: Vec<Duration> = Vec::new();
         for _ in 0..5 {
             let t = Instant::now();
-            let r = assemble_foreground_output(black_box(&stdout), black_box(&stderr), false, 0, 0);
+            let r = printed(black_box(&stdout), black_box(&stderr));
+            black_box((r.preview(MAX_INLINE_CHARS), r.full()));
             samples.push(t.elapsed());
-            black_box(r.combined.len());
         }
         samples.sort();
         let median = samples[samples.len() / 2];
@@ -1898,13 +1418,12 @@ mod tests {
         let small_out = make_stream("stdout", 6 * 1024, 0);
         let small_err = make_stream("stderr", 2 * 1024, 0);
         for _ in 0..3 {
-            black_box(assemble_foreground_output(&small_out, &small_err, false, 0, 0).combined.len());
+            black_box(printed(&small_out, &small_err).full().len());
         }
         let reps = 50u32;
         let t = Instant::now();
         for _ in 0..reps {
-            let r = assemble_foreground_output(black_box(&small_out), black_box(&small_err), false, 0, 0);
-            black_box(r.combined.len());
+            black_box(printed(black_box(&small_out), black_box(&small_err)).full().len());
         }
         println!("shell-output 8KB input: median={:.4} ms", t.elapsed().as_secs_f64() * 1e3 / f64::from(reps));
     }

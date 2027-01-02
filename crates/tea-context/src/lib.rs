@@ -2,9 +2,13 @@
 //! - `tokens`: cheap token estimation + calibration from provider-reported usage
 //! - `prompt`: cache-stable system prompt assembly (prefix ABI, §8.2)
 //! - `compact`: evidence-preserving deterministic compaction (§13.5)
+//! - `text_file`: text files in UTF-8 and in older encodings
 
+mod code_page;
 pub mod compact;
 pub mod prompt;
+mod seven_bit;
+pub mod text_file;
 pub mod tokens;
 
 pub use compact::{compact, Checkpoint, CompactionResult, EvidenceRecord};

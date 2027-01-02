@@ -3,6 +3,7 @@
 //! Skills and Plugins catalogs (search / install / remove / enable).
 
 pub mod index;
+pub mod lock;
 pub mod mcp_market;
 pub mod plugins;
 pub mod registry;
@@ -13,6 +14,8 @@ pub mod symbols;
 pub mod symbols_ts;
 
 use std::path::PathBuf;
+
+pub use tea_context::text_file;
 
 /// Persistent registry of skills/plugins removed from Tea's UI without
 /// deleting their source files (`<config_dir>/hidden_config.json`; legacy

@@ -13,9 +13,10 @@
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use tea_llm::provider::ModelRequest;
+use tea_llm::Reply;
 use tea_protocol::{Block, EventLog, FinishReason, Role, Usage};
 
 pub use tea_trace::{CallRole, TraceSource};
@@ -54,6 +55,20 @@ pub struct TraceResponse {
     pub finish_reason: Option<String>,
     pub usage: Option<tea_trace::TraceUsage>,
     pub tool_results: Vec<tea_trace::ToolResultView>,
+}
+
+impl From<&Reply> for TraceResponse {
+    fn from(reply: &Reply) -> Self {
+        Self {
+            text: reply.text(),
+            reasoning: Some(reply.reasoning()).filter(|reasoning| !reasoning.is_empty()),
+            reasoning_signature: reply.signature().map(str::to_string),
+            tool_calls: tool_call_views(&reply.calls()),
+            finish_reason: reply.finish_reason.map(finish_reason_key),
+            usage: reply.usage.as_ref().map(usage_view),
+            tool_results: Vec::new(),
+        }
+    }
 }
 
 /// Convert the request the kernel is about to send into the trace model:
@@ -141,10 +156,18 @@ pub fn record_call(
 
 /// Process-wide per-directory append mutexes.
 fn directory_lock(dir: &Path) -> Arc<Mutex<()>> {
-    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>> = OnceLock::new();
     let locks = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
     let mut map = locks.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    map.entry(dir.to_path_buf()).or_insert_with(|| Arc::new(Mutex::new(()))).clone()
+    if map.len() > 512 {
+        map.retain(|_, weak| weak.strong_count() > 0);
+    }
+    if let Some(existing) = map.get(dir).and_then(Weak::upgrade) {
+        return existing;
+    }
+    let lock = Arc::new(Mutex::new(()));
+    map.insert(dir.to_path_buf(), Arc::downgrade(&lock));
+    lock
 }
 
 /// Record when a target exists and tracing is enabled; never panics and drops
@@ -448,7 +471,7 @@ mod tests {
         let req = rec.request.as_ref().unwrap();
         assert_eq!(req, &request_view(&mock.requests()[0]));
         assert_eq!(req.model, "mock-verifier");
-        assert_eq!(req.params["max_output_tokens"], 800);
+        assert_eq!(req.params["max_output_tokens"], 2048);
         let resp = rec.response.as_ref().unwrap();
         assert_eq!(resp.text, r#"{"pass": true, "failures": [], "evidence": ["ok"]}"#);
         assert_eq!(resp.finish_reason.as_deref(), Some("stop"));

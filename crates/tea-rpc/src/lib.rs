@@ -9,7 +9,9 @@
 //! stdout carries only protocol records; callers should log diagnostics to stderr.
 
 pub mod protocol;
+mod revert;
 pub mod server;
+mod side_question;
 
 pub use protocol::{CommandFrame, RpcCommand, RpcOut};
 pub use server::{RpcConfig, RpcServer};

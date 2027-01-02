@@ -250,13 +250,13 @@ enum TaskCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Cancel a queued/paused task (tasks running in another process must be cancelled from desktop/RPC)
+    /// Cancel a task; an agent that works on it in another process stops within about a second
     Cancel {
         task_id: String,
         #[arg(long)]
         json: bool,
     },
-    /// Pause a queued task (tasks running in another process must be paused from desktop/RPC)
+    /// Pause a task; an agent that works on it in another process stops within about a second
     Pause {
         task_id: String,
         #[arg(long)]

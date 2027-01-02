@@ -34,6 +34,19 @@ fn temp_dir(tag: &str) -> std::path::PathBuf {
     dir
 }
 
+/// The market configures servers as `npx …`, and npm installs `npx.cmd`.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_server_started_by_a_batch_file_on_path_answers() {
+    let dir = temp_dir("batch file");
+    std::fs::write(dir.join("tea-npx.cmd"), format!("@\"{}\" %*\r\n", env!("CARGO_BIN_EXE_tea-fake-mcp"))).unwrap();
+    let old = std::env::var_os("PATH").unwrap_or_default();
+    std::env::set_var("PATH", std::env::join_paths(std::iter::once(dir).chain(std::env::split_paths(&old))).unwrap());
+    let cfg = McpServerConfig { command: "tea-npx".into(), args: vec!["-y".into(), "demo server".into()], ..fake_cfg("npx", 5000) };
+    let session = McpSession::connect(&cfg).await.expect("connect");
+    assert_eq!(session.client.call_tool("echo", json!({"text": "hi"})).await.unwrap(), "echo: hi");
+}
+
 #[tokio::test]
 async fn fake_server_handshake_pagination_calls_and_adapter() {
     let session = McpSession::connect(&fake_cfg("fake", 5000)).await.expect("connect");

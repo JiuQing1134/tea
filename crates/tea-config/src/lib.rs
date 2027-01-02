@@ -17,10 +17,14 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub mod cua;
+mod lock;
 pub mod mcp_config;
 pub mod secret;
+
+pub use lock::ConfigLock;
 
 pub use mcp_config::{
     configured_servers, delete_mcp_server, get_mcp_server, load_project_mcp_config, load_user_mcp_config, save_user_mcp_config, set_mcp_server_enabled,
@@ -46,8 +50,11 @@ pub fn write_private_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent)?;
     let stem = path.file_name().and_then(|s| s.to_str()).unwrap_or("state");
+    // The counter keeps threads apart; the clock keeps apart what a crashed
+    // process with a recycled id left behind.
+    static WRITES: AtomicU64 = AtomicU64::new(0);
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-    let tmp = parent.join(format!(".{stem}.{}.{}.tmp", std::process::id(), nanos));
+    let tmp = parent.join(format!(".{stem}.{}.{nanos}.{}.tmp", std::process::id(), WRITES.fetch_add(1, Ordering::Relaxed)));
     let mut opts = std::fs::OpenOptions::new();
     opts.create_new(true).write(true);
     #[cfg(unix)]
@@ -1171,6 +1178,7 @@ pub fn is_trusted(workspace: &Path, config_dir: &Path) -> bool {
 }
 
 pub fn allow_workspace(workspace: &Path, config_dir: &Path) -> std::io::Result<()> {
+    let _lock = lock::ConfigLock::acquire(config_dir)?;
     std::fs::create_dir_all(config_dir)?;
     let path = user_config_path(config_dir);
     let mut cfg = read_user_config_for_write(config_dir)?;
@@ -1183,6 +1191,7 @@ pub fn allow_workspace(workspace: &Path, config_dir: &Path) -> std::io::Result<(
 }
 
 pub fn revoke_workspace(workspace: &Path, config_dir: &Path) -> std::io::Result<bool> {
+    let _lock = lock::ConfigLock::acquire(config_dir)?;
     let path = user_config_path(config_dir);
     let mut cfg = read_user_config_for_write(config_dir)?;
     let norm = normalize_workspace(workspace);
@@ -1455,6 +1464,7 @@ fn write_grants(config_dir: &Path, grants: &[GrantRecord]) -> std::io::Result<()
 /// Persist an "always allow" grant for `grant.workspace` (normalized here).
 /// Returns `Ok(true)` when a new grant was added, `Ok(false)` for a duplicate.
 pub fn add_grant(config_dir: &Path, grant: &GrantRecord) -> std::io::Result<bool> {
+    let _lock = lock::ConfigLock::acquire(config_dir)?;
     let norm = normalize_workspace(Path::new(&grant.workspace));
     let record = GrantRecord { workspace: norm, ..grant.clone() };
     let mut grants = load_grants_checked(config_dir)?;
@@ -1475,6 +1485,7 @@ pub fn grants_for_workspace(config_dir: &Path, workspace: &Path) -> Vec<GrantRec
 
 /// Remove every persisted grant for `workspace`. Returns how many were removed.
 pub fn revoke_grants_for_workspace(config_dir: &Path, workspace: &Path) -> std::io::Result<usize> {
+    let _lock = lock::ConfigLock::acquire(config_dir)?;
     let norm = normalize_workspace(workspace);
     let grants = load_grants_checked(config_dir)?;
     let before = grants.len();
@@ -1491,6 +1502,7 @@ pub fn revoke_grants_for_workspace(config_dir: &Path, workspace: &Path) -> std::
 /// list`). Returns the removed record, or `None` when the index is out of
 /// range. Grants of other workspaces are untouched.
 pub fn revoke_grant_at(config_dir: &Path, workspace: &Path, index: usize) -> std::io::Result<Option<GrantRecord>> {
+    let _lock = lock::ConfigLock::acquire(config_dir)?;
     if index == 0 {
         return Ok(None);
     }

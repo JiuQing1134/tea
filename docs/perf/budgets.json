@@ -1,20 +1,20 @@
 {
   "schema": 1,
   "budgets": {
-    "agents_page": { "max_median_ms": 4.0, "max_p90_ms": 10.0 },
-    "control_empty_chat": { "max_median_ms": 4.0, "max_p90_ms": 6.0 },
-    "diff_tab": { "max_median_ms": 4.0, "max_p90_ms": 6.0 },
-    "editor_200kb_idle": { "max_median_ms": 4.0, "max_p90_ms": 25.0 },
-    "editor_200kb_typing": { "max_median_ms": 200.0, "max_p90_ms": 300.0 },
-    "editor_500kb_idle": { "max_median_ms": 4.0, "max_p90_ms": 200.0 },
-    "markdown_chat": { "max_median_ms": 10.0, "max_p90_ms": 15.0 },
-    "tool_card_code_json_8kb": { "max_median_ms": 4.0, "max_p90_ms": 6.0 },
-    "tool_card_code_rust_16kb": { "max_median_ms": 4.0, "max_p90_ms": 15.0 },
-    "tool_card_diff_9kb": { "max_median_ms": 4.0, "max_p90_ms": 6.0 },
-    "tool_card_markdown_10kb": { "max_median_ms": 4.0, "max_p90_ms": 8.0 },
-    "tool_card_text_11kb": { "max_median_ms": 4.0, "max_p90_ms": 6.0 },
-    "tool_cards": { "max_median_ms": 8.0, "max_p90_ms": 10.0 },
-    "trace_search": { "max_median_ms": 4.0, "max_p90_ms": 40.0 },
-    "trace_view": { "max_median_ms": 4.0, "max_p90_ms": 40.0 }
+    "agents_page": { "max_median_ms": 2.0, "max_p90_ms": 4.0 },
+    "control_empty_chat": { "max_median_ms": 0.75, "max_p90_ms": 1.0 },
+    "diff_tab": { "max_median_ms": 0.75, "max_p90_ms": 1.0 },
+    "editor_200kb_idle": { "max_median_ms": 1.0, "max_p90_ms": 10.5 },
+    "editor_200kb_typing": { "max_median_ms": 100.0, "max_p90_ms": 120.0 },
+    "editor_500kb_idle": { "max_median_ms": 1.5, "max_p90_ms": 75.0 },
+    "markdown_chat": { "max_median_ms": 6.0, "max_p90_ms": 6.5 },
+    "tool_card_code_json_8kb": { "max_median_ms": 0.75, "max_p90_ms": 1.0 },
+    "tool_card_code_rust_16kb": { "max_median_ms": 0.75, "max_p90_ms": 6.0 },
+    "tool_card_diff_9kb": { "max_median_ms": 0.75, "max_p90_ms": 1.0 },
+    "tool_card_markdown_10kb": { "max_median_ms": 2.5, "max_p90_ms": 3.0 },
+    "tool_card_text_11kb": { "max_median_ms": 0.75, "max_p90_ms": 1.0 },
+    "tool_cards": { "max_median_ms": 4.0, "max_p90_ms": 4.0 },
+    "trace_search": { "max_median_ms": 2.0, "max_p90_ms": 16.0 },
+    "trace_view": { "max_median_ms": 2.0, "max_p90_ms": 16.5 }
   }
 }

@@ -78,7 +78,7 @@ diagnostic and ignored by the budget gate.
 | `editor_500kb_idle` | Idle editor on a generated ~500 KiB (512,082 B) Rust source file — near the 512 KiB read cap |
 | `editor_200kb_typing` | Per-keystroke frames on the focused ~200 KiB editor: 3 warm-up + 30 timed frames, each fed a synthetic `egui::Event::Text` character (33 characters total, asserts every event reaches the buffer) |
 | `trace_view` | Agent Trace viewer with 200 synthetic records (one large + 199 medium) |
-| `trace_search` | Agent Trace viewer with 200 records and query `needle` |
+| `trace_search` | Agent Trace viewer with 200 records and query `needle` (**filter cache pre-warmed**: measures cached-filter frame drawing, NOT cold search latency) |
 
 ### 3. `budgets.json` and the `perf-check` gate
 
@@ -105,43 +105,46 @@ parses the `PERF` lines with `parse_perf_line` (labels may contain spaces; lines
 or malformed.
 
 Budget formula (measured values from the two release baseline runs, taking the higher of the
-two for each statistic):
+two for each statistic, tightened on 2026-12-31 after the audit found the old 4 ms/6 ms floors
+permitted 20–60x regressions on sub-millisecond scenarios):
 
-- `max_median_ms` = round **up** to a friendly number of `max(4.0, measured_median * 5.0)`.
-- `max_p90_ms` = round **up** to a friendly number of `max(6.0, measured_p90 * 6.0)`.
-- Friendly numbers: `1, 1.5, 2, 2.5, 3, 4, 5, 6, 8` × 10^n (e.g. 4, 6, 8, 10, 15, 25, 40,
-  200, 300).
+- `max_median_ms` ≈ round **up** to a simple human value of `max(0.75, measured_median * 3.0)`.
+- `max_p90_ms` ≈ round **up** to a simple human value of `max(1.0, measured_p90 * 2.5)`.
+- Simple human values use 0.25–0.5 ms steps below 1 ms, 0.5 ms steps up to 10 ms, 5–10 ms
+  steps for larger budgets, rather than a 4 ms/6 ms hard floor.
+- `trace_search` remains a cached-filter frame scenario. Cold trace search (`TraceSearchQuery`)
+  is guarded by deterministic unit/behavior tests rather than an uncalibrated wall-clock SLA.
 
 Baseline at the time the budgets were written (max of two release runs, milliseconds):
 
 | Label | measured median | measured p90 | `max_median_ms` | `max_p90_ms` |
 | --- | ---: | ---: | ---: | ---: |
-| `agents_page` | 0.550 | 1.556 | 4.0 | 10.0 |
-| `control_empty_chat` | 0.236 | 0.249 | 4.0 | 6.0 |
-| `diff_tab` | 0.205 | 0.217 | 4.0 | 6.0 |
-| `editor_200kb_idle` | 0.304 | 4.132 | 4.0 | 25.0 |
-| `editor_200kb_typing` | 32.017 | 44.202 | 200.0 | 300.0 |
-| `editor_500kb_idle` | 0.411 | 29.323 | 4.0 | 200.0 |
-| `markdown_chat` | 1.899 | 2.405 | 10.0 | 15.0 |
-| `tool_card_code_json_8kb` | 0.227 | 0.272 | 4.0 | 6.0 |
-| `tool_card_code_rust_16kb` | 0.248 | 2.202 | 4.0 | 15.0 |
-| `tool_card_diff_9kb` | 0.224 | 0.249 | 4.0 | 6.0 |
-| `tool_card_markdown_10kb` | 0.676 | 1.017 | 4.0 | 8.0 |
-| `tool_card_text_11kb` | 0.187 | 0.214 | 4.0 | 6.0 |
-| `tool_cards` | 1.277 | 1.417 | 8.0 | 10.0 |
-| `trace_search` | 0.665 | 6.399 | 4.0 | 40.0 |
-| `trace_view` | 0.585 | 6.470 | 4.0 | 40.0 |
+| `agents_page` | 0.550 | 1.556 | 2.0 | 4.0 |
+| `control_empty_chat` | 0.236 | 0.249 | 0.75 | 1.0 |
+| `diff_tab` | 0.205 | 0.217 | 0.75 | 1.0 |
+| `editor_200kb_idle` | 0.304 | 4.132 | 1.0 | 10.5 |
+| `editor_200kb_typing` | 32.017 | 44.202 | 100.0 | 120.0 |
+| `editor_500kb_idle` | 0.411 | 29.323 | 1.5 | 75.0 |
+| `markdown_chat` | 1.899 | 2.405 | 6.0 | 6.5 |
+| `tool_card_code_json_8kb` | 0.227 | 0.272 | 0.75 | 1.0 |
+| `tool_card_code_rust_16kb` | 0.248 | 2.202 | 0.75 | 6.0 |
+| `tool_card_diff_9kb` | 0.224 | 0.249 | 0.75 | 1.0 |
+| `tool_card_markdown_10kb` | 0.676 | 1.017 | 2.5 | 3.0 |
+| `tool_card_text_11kb` | 0.187 | 0.214 | 0.75 | 1.0 |
+| `tool_cards` | 1.277 | 1.417 | 4.0 | 4.0 |
+| `trace_search` | 0.665 | 6.399 | 2.0 | 16.0 |
+| `trace_view` | 0.585 | 6.470 | 2.0 | 16.5 |
 
 Cargo runs the ignored benchmark tests in parallel, so `p90` on the sub-millisecond idle
-scenarios reflects occasional CPU contention with the heavy scenarios running at the same
-time (the 6x p90 headroom absorbs it).
+scenarios still reflects occasional CPU contention with the heavy scenarios running at the
+same time (the 2.5x p90 headroom absorbs ordinary CI noise; manual diagnostic runs can pass
+`--test-threads=1`).
 
 ### 4. CI
 
-`.github/workflows/perf.yml` runs weekly (`cron: "17 3 * * 1"`) and on manual
-`workflow_dispatch` on `windows-latest` with Rust 1.101.0: `cargo fetch --locked` followed by
-`cargo xtask perf-check`. There is no PR-blocking perf job; the gate runs on the weekly
-schedule so machine variance cannot break ordinary PRs.
+`.github/workflows/perf.yml` runs on pull requests targeting `main`, weekly
+(`cron: "17 3 * * 1"`) and on manual `workflow_dispatch` on `windows-latest` with Rust
+1.101.0: `cargo fetch --locked` followed by `cargo xtask perf-check`.
 
 ### 5. Other benchmarks in the workspace (not gated by `budgets.json`)
 

@@ -130,17 +130,14 @@ fn plugin_mcp_env_and_cwd_reach_the_server_and_never_leak_values() {
     // plugin-side directory exists (`ws/server_dir` does NOT), so a successful
     // connect in `mcp list` proves the resolved cwd was applied to the child.
     std::fs::create_dir_all(cfg.join("plugins").join("wired").join("server_dir")).unwrap();
-    let mcp_entry = match &fake {
-        Some(p) => serde_json::json!({
-            "name": "penv",
-            "command": p.display().to_string(),
-            "args": ["--env-tool"],
-            "timeout_ms": 5000,
-            "env": {"TEA_PLUGIN_TEST": "s3cret-value", "TEA_PLUGIN_MODE": "ro"},
-            "cwd": "server_dir"
-        }),
-        None => serde_json::json!({"name": "penv", "command": "tea-fake-mcp-not-built", "args": []}),
-    };
+    let mcp_entry = serde_json::json!({
+        "name": "penv",
+        "command": fake.as_ref().map_or("tea-fake-mcp-not-built".into(), |p| p.display().to_string()),
+        "args": ["--env-tool"],
+        "timeout_ms": 5000,
+        "env": {"TEA_PLUGIN_TEST": "s3cret-value", "TEA_PLUGIN_MODE": "ro"},
+        "cwd": "server_dir"
+    });
     let manifest = serde_json::json!({
         "name": "wired",
         "version": "1.0.0",

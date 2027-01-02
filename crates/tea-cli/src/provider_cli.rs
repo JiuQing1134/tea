@@ -288,8 +288,7 @@ fn remove_profile(config_dir: &Path, id_or_name: &str, json: bool, out: &mut dyn
         return Err(format!("provider profile `{target}` not found"));
     }
     let removed: Vec<ProviderProfile> = profiles.iter().filter(|p| targets.contains(&p.id)).cloned().collect();
-    let remaining: Vec<ProviderProfile> = profiles.iter().filter(|p| !targets.contains(&p.id)).cloned().collect();
-    providers::save_profiles(config_dir, &remaining)?;
+    let remaining = providers::delete_all(config_dir, &targets)?;
     let path = providers::providers_path(config_dir);
     if json {
         let protection = providers::stored_key_protection(config_dir);

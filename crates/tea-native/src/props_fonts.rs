@@ -226,3 +226,19 @@ fn prop_bug_093_mono_fallback_offset_matches_documented_windows_geometry() {
     assert_eq!(mono_fallback_y_offset_factor(None, Some(fallback)), 0.0);
     assert_eq!(mono_fallback_y_offset_factor(Some(primary), None), 0.0);
 }
+
+#[test]
+fn the_wordmark_can_be_drawn_without_any_system_font() {
+    let ctx = egui::Context::default();
+    ctx.set_fonts(definitions([&[]; 4]));
+    let mut width = 0.0;
+    let _ = ctx.run(egui::RawInput::default(), |ctx| width = crate::icons::brand_wordmark_size(&ctx.debug_painter(), 20.0).x);
+    assert!(width > 0.0);
+}
+
+#[test]
+fn fonts_are_found_when_windows_is_on_another_drive() {
+    assert_eq!(on_system_drive("C:/Windows/Fonts/msyh.ttc", Some(r"D:\Windows")), r"D:\Windows/Fonts/msyh.ttc");
+    assert_eq!(on_system_drive("C:/Windows/Fonts/msyh.ttc", None), "C:/Windows/Fonts/msyh.ttc");
+    assert_eq!(on_system_drive("/usr/share/fonts/a.ttf", Some(r"D:\Windows")), "/usr/share/fonts/a.ttf");
+}

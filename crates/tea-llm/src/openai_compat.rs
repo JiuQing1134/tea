@@ -1,11 +1,12 @@
 use crate::provider::*;
+use crate::refused::Refusals;
 use crate::sse::{strict_tool_arguments, SseReader};
 use crate::utf8::Utf8Stream;
 use async_trait::async_trait;
 use futures_util::StreamExt;
+use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::HashMap;
-use std::time::Duration;
+use std::borrow::Cow;
 use tea_protocol::{Block, FinishReason, Message, Role, Usage};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -137,6 +138,11 @@ pub fn build_request_with_caps(req: &ModelRequest, caps: &ModelCaps) -> Value {
                 } else {
                     String::new()
                 };
+                // Nothing may be left of a reply that was stopped while the
+                // model was thinking. Providers refuse such a message.
+                if calls.is_empty() && text.trim().is_empty() {
+                    continue;
+                }
                 let mut msg = if calls.is_empty() {
                     json!({"role": "assistant", "content": text})
                 } else {
@@ -196,18 +202,66 @@ pub fn build_request_with_caps(req: &ModelRequest, caps: &ModelCaps) -> Value {
     body
 }
 
-#[derive(Default)]
 struct PendingCall {
+    index: u64,
     id: String,
     name: String,
     args: String,
     started: bool,
 }
 
+#[derive(Deserialize)]
+struct WireChunk<'a> {
+    #[serde(default)]
+    usage: Option<Value>,
+    #[serde(default)]
+    error: Option<Value>,
+    #[serde(default, borrow)]
+    choices: Option<Vec<WireChoice<'a>>>,
+}
+
+#[derive(Deserialize)]
+struct WireChoice<'a> {
+    #[serde(default, borrow)]
+    delta: Option<WireDelta<'a>>,
+    #[serde(default, borrow)]
+    finish_reason: Option<Cow<'a, str>>,
+}
+
+#[derive(Deserialize)]
+struct WireDelta<'a> {
+    #[serde(default, borrow)]
+    content: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    reasoning_content: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    reasoning: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    tool_calls: Option<Vec<WireToolCall<'a>>>,
+}
+
+#[derive(Deserialize)]
+struct WireToolCall<'a> {
+    #[serde(default)]
+    index: Option<u64>,
+    #[serde(default, borrow)]
+    id: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    function: Option<WireFunction<'a>>,
+}
+
+#[derive(Deserialize)]
+struct WireFunction<'a> {
+    #[serde(default, borrow)]
+    name: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    arguments: Option<Cow<'a, str>>,
+}
+
 /// Accumulates OpenAI stream chunks into canonical events (unit-testable without HTTP).
 #[derive(Default)]
 pub struct OpenAiStreamState {
-    pending: HashMap<u64, PendingCall>,
+    pending: Vec<PendingCall>,
     finished: bool,
 }
 
@@ -221,9 +275,16 @@ impl OpenAiStreamState {
     }
 
     pub fn feed_chunk(&mut self, data: &str) -> Vec<StreamEvent> {
+        self.feed_event("", data)
+    }
+
+    fn feed_event(&mut self, name: &str, data: &str) -> Vec<StreamEvent> {
         let mut out = Vec::new();
         let t = data.trim();
-        if t.is_empty() {
+        if name == "error" {
+            return self.fail("error");
+        }
+        if t.is_empty() || matches!(name, "ping" | "keepalive") {
             return out;
         }
         if t == "[DONE]" {
@@ -235,93 +296,118 @@ impl OpenAiStreamState {
             self.finished = true;
             return out;
         }
-        let Ok(v) = serde_json::from_str::<Value>(t) else { return out };
-        if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
+        let Ok(v) = serde_json::from_str::<WireChunk<'_>>(t) else { return self.fail("invalid_chunk") };
+        if let Some(u) = v.usage.as_ref().filter(|u| u.is_object()) {
             out.push(StreamEvent::Usage { usage: parse_usage(u) });
         }
-        if let Some(choices) = v.get("choices").and_then(|c| c.as_array()) {
-            for ch in choices {
-                if let Some(d) = ch.get("delta") {
-                    if let Some(s) = d.get("content").and_then(|x| x.as_str()) {
-                        if !s.is_empty() {
-                            out.push(StreamEvent::text(s));
-                        }
-                    }
-                    if let Some(s) = d.get("reasoning_content").and_then(|x| x.as_str()).or_else(|| d.get("reasoning").and_then(|x| x.as_str())) {
-                        if !s.is_empty() {
-                            out.push(StreamEvent::ReasoningDelta { text: s.to_string() });
-                        }
-                    }
-                    if let Some(calls) = d.get("tool_calls").and_then(|x| x.as_array()) {
-                        for tc in calls {
-                            let idx = tc.get("index").and_then(|x| x.as_u64()).unwrap_or(0);
-                            let entry = self.pending.entry(idx).or_insert_with(|| PendingCall {
-                                id: format!("call_{idx}"),
-                                name: String::new(),
-                                args: String::new(),
-                                started: false,
-                            });
-                            if let Some(id) = tc.get("id").and_then(|x| x.as_str()) {
-                                if !id.is_empty() {
-                                    entry.id = id.to_string();
-                                }
-                            }
-                            if let Some(f) = tc.get("function") {
-                                if let Some(n) = f.get("name").and_then(|x| x.as_str()) {
-                                    if !n.is_empty() {
-                                        entry.name = n.to_string();
-                                    }
-                                }
-                                if let Some(a) = f.get("arguments").and_then(|x| x.as_str()) {
-                                    entry.args.push_str(a);
-                                }
-                            }
-                            if !entry.started && !entry.name.is_empty() {
-                                entry.started = true;
-                                out.push(StreamEvent::ToolCallStart { id: entry.id.clone(), name: entry.name.clone() });
-                            }
-                        }
+        // A relay can report an upstream failure inside a successful HTTP
+        // response. Process it before any choice can release pending calls.
+        if v.error.is_some() {
+            out.extend(self.fail("error"));
+            return out;
+        }
+        if self.finished {
+            return out; // A usage-only chunk may follow finish_reason.
+        }
+        for ch in v.choices.unwrap_or_default() {
+            if let Some(d) = ch.delta {
+                if let Some(s) = d.content {
+                    if !s.is_empty() {
+                        out.push(StreamEvent::text(s.into_owned()));
                     }
                 }
-                if let Some(fr) = ch.get("finish_reason").and_then(|x| x.as_str()) {
-                    if !fr.is_empty() {
-                        // A `length`/filter termination is not permission to
-                        // execute a partially generated tool call.
-                        let allow_calls = !matches!(fr, "length" | "content_filter");
-                        out.extend(self.flush_calls(allow_calls));
-                        out.push(StreamEvent::Finish { reason: map_finish(fr), raw: Some(fr.to_string()) });
-                        self.finished = true;
+                if let Some(s) = d.reasoning_content.or(d.reasoning) {
+                    if !s.is_empty() {
+                        out.push(StreamEvent::ReasoningDelta { text: s.into_owned() });
                     }
+                }
+                for tc in d.tool_calls.unwrap_or_default() {
+                    let entry = self.call_of(&tc);
+                    if let Some(id) = tc.id {
+                        if !id.is_empty() {
+                            entry.id = id.into_owned();
+                        }
+                    }
+                    if let Some(f) = tc.function {
+                        if let Some(n) = f.name {
+                            if !n.is_empty() {
+                                entry.name = n.into_owned();
+                            }
+                        }
+                        if let Some(a) = f.arguments {
+                            entry.args.push_str(a.as_ref());
+                        }
+                    }
+                    if !entry.started && !entry.name.is_empty() {
+                        entry.started = true;
+                        out.push(StreamEvent::ToolCallStart { id: entry.id.clone(), name: entry.name.clone() });
+                    }
+                }
+            }
+            if let Some(fr) = ch.finish_reason {
+                if !fr.is_empty() {
+                    let reason = map_finish(fr.as_ref());
+                    out.extend(self.flush_calls(matches!(reason, FinishReason::Stop | FinishReason::ToolCalls)));
+                    out.push(StreamEvent::Finish { reason, raw: Some(fr.into_owned()) });
+                    self.finished = true;
+                    break;
                 }
             }
         }
         out
     }
 
-    /// Called at stream end: flush remaining calls + synthesize a Finish if needed.
+    /// The call that a piece belongs to. The index tells. But some providers
+    /// leave it out, and some count every call as the first: then another id
+    /// begins another call.
+    fn call_of(&mut self, piece: &WireToolCall<'_>) -> &mut PendingCall {
+        let id = piece.id.as_deref().filter(|id| !id.is_empty());
+        let named = piece.function.as_ref().and_then(|function| function.name.as_deref()).is_some_and(|name| !name.is_empty());
+        let found = match (piece.index, id) {
+            (Some(index), _) => self.pending.iter().rposition(|call| call.index == index),
+            (None, Some(id)) => self.pending.iter().rposition(|call| call.id == id),
+            (None, None) => self.pending.len().checked_sub(1),
+        };
+        // An id alone proves nothing, there are providers with a new one for
+        // every piece. But no call gets its name twice.
+        let another = |call: &PendingCall| named && !call.name.is_empty() && id != Some(call.id.as_str()) && (id.is_some() || piece.index.is_none());
+        let at = found.filter(|&at| !another(&self.pending[at])).unwrap_or_else(|| {
+            let index = piece.index.unwrap_or_else(|| self.pending.iter().map(|call| call.index + 1).max().unwrap_or(0));
+            self.pending.push(PendingCall { index, id: format!("call_{index}"), name: String::new(), args: String::new(), started: false });
+            self.pending.len() - 1
+        });
+        &mut self.pending[at]
+    }
+
+    fn fail(&mut self, reason: &str) -> Vec<StreamEvent> {
+        self.pending.clear();
+        self.finished = true;
+        vec![StreamEvent::Finish { reason: FinishReason::Error, raw: Some(reason.to_string()) }]
+    }
+
+    /// An EOF without an explicit terminal frame cannot complete a tool call.
     pub fn finish(&mut self) -> Vec<StreamEvent> {
         if self.finished {
             return Vec::new();
         }
-        let mut out = self.flush_calls(true);
-        out.push(StreamEvent::Finish { reason: FinishReason::Stop, raw: None });
-        self.finished = true;
-        out
+        self.fail("unexpected_eof")
+    }
+
+    async fn publish_frame(&mut self, name: &str, data: &str, tx: &mpsc::Sender<Result<StreamEvent, LlmError>>) -> bool {
+        for event in self.feed_event(name, data) {
+            let failed = matches!(event, StreamEvent::Finish { reason: FinishReason::Error, .. });
+            if tx.send(Ok(event)).await.is_err() || failed {
+                return false;
+            }
+        }
+        data.trim() != "[DONE]"
     }
 
     fn flush_calls(&mut self, allow_calls: bool) -> Vec<StreamEvent> {
-        let mut keys: Vec<u64> = self.pending.keys().copied().collect();
-        keys.sort_unstable();
-        let mut out = Vec::new();
-        for k in keys {
-            if let Some(p) = self.pending.remove(&k) {
-                if allow_calls {
-                    let arguments = strict_tool_arguments(&p.args);
-                    out.push(StreamEvent::tool_call_done(p.id, p.name, arguments));
-                }
-            }
-        }
-        out
+        let mut calls = std::mem::take(&mut self.pending);
+        calls.sort_by_key(|call| call.index);
+        calls.retain(|_| allow_calls);
+        calls.into_iter().map(|call| StreamEvent::tool_call_done(call.id, call.name, strict_tool_arguments(&call.args))).collect()
     }
 }
 
@@ -331,7 +417,7 @@ fn map_finish(raw: &str) -> FinishReason {
         "length" => FinishReason::Length,
         "tool_calls" | "function_call" => FinishReason::ToolCalls,
         "content_filter" => FinishReason::ContentFilter,
-        _ => FinishReason::Stop,
+        _ => FinishReason::Error,
     }
 }
 
@@ -367,27 +453,16 @@ pub struct OpenAiCompatProvider {
     /// `CommandCode-Session-Id` value: `Some` only for the Command Code gateway,
     /// which rejects requests without a stable per-conversation session id.
     commandcode_session: Option<String>,
+    refusals: Refusals,
     client: reqwest::Client,
 }
 
 impl OpenAiCompatProvider {
     pub fn new(base_url: impl Into<String>, api_key: impl Into<String>) -> Self {
         let base_url = base_url.into().trim_end_matches('/').to_string();
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(600))
-            .connect_timeout(Duration::from_secs(20))
-            // Drop pooled keep-alive connections that may have been closed by
-            // a relay/NAT while idle instead of reusing a dead socket.
-            .pool_idle_timeout(Some(Duration::from_secs(10)))
-            .tcp_keepalive(Some(Duration::from_secs(30)))
-            // Never let a redirect downgrade HTTPS to plaintext or move the
-            // bearer credential to another origin implicitly.
-            .redirect(reqwest::redirect::Policy::none())
-            .user_agent(concat!("tea/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .unwrap_or_default();
+        let client = streaming_client(LONGEST_SILENCE);
         let commandcode_session = crate::provider::commandcode_session_id_for(&base_url);
-        Self { base_url, api_key: api_key.into(), commandcode_session, client }
+        Self { base_url, api_key: api_key.into(), commandcode_session, refusals: Refusals::default(), client }
     }
 
     /// Override the `CommandCode-Session-Id` header value (`None` disables it).
@@ -409,39 +484,28 @@ impl Provider for OpenAiCompatProvider {
         crate::models::validate_base_url(&self.base_url).map_err(LlmError::BadRequest)?;
         let url = format!("{}/chat/completions", self.base_url);
         let caps = self.capabilities(&req.model);
-        let body = build_request_with_caps(&req, &caps);
+        let mut body = build_request_with_caps(&req, &caps);
         if cancel.is_cancelled() {
             return Err(crate::cancelled_error());
         }
-        // Race the HTTP connect/response wait against cancellation so Stop
-        // takes effect immediately instead of waiting for the response or the
-        // client timeout.
-        let mut http = self.client.post(&url).bearer_auth(&self.api_key).header("content-type", "application/json").header("accept", "text/event-stream");
-        if let Some(session) = &self.commandcode_session {
-            http = http.header(crate::provider::COMMANDCODE_SESSION_HEADER, session);
-        }
-        let send = http.json(&body).send();
-        let resp = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Err(crate::cancelled_error()),
-            r = send => r.map_err(|e| transport_or_timeout(&e))?,
+        let resp = loop {
+            self.refusals.apply(&mut body);
+            let mut http = self.client.post(&url).bearer_auth(&self.api_key).header("content-type", "application/json").header("accept", "text/event-stream");
+            if let Some(session) = &self.commandcode_session {
+                http = http.header(crate::provider::COMMANDCODE_SESSION_HEADER, session);
+            }
+            match send(http.json(&body), &cancel).await? {
+                Ok(resp) => break resp,
+                Err((400, error)) if self.refusals.learn(&body, &error) => {}
+                Err((status, error)) => return Err(classify_http_status(status, &error)),
+            }
         };
-        let status = resp.status();
-        if !status.is_success() {
-            let text = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => return Err(crate::cancelled_error()),
-                t = resp.text() => t.unwrap_or_default(),
-            };
-            return Err(classify_http_status(status.as_u16(), &text));
-        }
         let (tx, rx) = mpsc::channel::<Result<StreamEvent, LlmError>>(256);
         tokio::spawn(async move {
             let mut stream = resp.bytes_stream();
             let mut reader = SseReader::new();
             let mut state = OpenAiStreamState::new();
             let mut utf8 = Utf8Stream::new();
-            let mut done = false;
             loop {
                 tokio::select! {
                     biased;
@@ -449,6 +513,7 @@ impl Provider for OpenAiCompatProvider {
                         let _ = tx.send(Err(crate::cancelled_error())).await;
                         return;
                     }
+                    _ = tx.closed() => return,
                     chunk = stream.next() => {
                         match chunk {
                             None => break,
@@ -458,19 +523,10 @@ impl Provider for OpenAiCompatProvider {
                             }
                             Some(Ok(bytes)) => {
                                 let s = utf8.push(&bytes);
-                                for (_name, data) in reader.feed(&s) {
-                                    for ev in state.feed_chunk(&data) {
-                                        if tx.send(Ok(ev)).await.is_err() {
-                                            return;
-                                        }
+                                for (name, data) in reader.feed(&s) {
+                                    if !state.publish_frame(&name, &data, &tx).await {
+                                        return;
                                     }
-                                    if data.trim() == "[DONE]" {
-                                        done = true;
-                                        break;
-                                    }
-                                }
-                                if done {
-                                    break;
                                 }
                             }
                         }
@@ -484,22 +540,14 @@ impl Provider for OpenAiCompatProvider {
             if let Some(frame) = reader.flush() {
                 frames.push(frame);
             }
-            for (_name, data) in frames {
-                for ev in state.feed_chunk(&data) {
-                    let _ = tx.send(Ok(ev)).await;
-                }
-                if data.trim() == "[DONE]" {
-                    done = true;
+            for (name, data) in frames {
+                if !state.publish_frame(&name, &data, &tx).await {
+                    return;
                 }
             }
-            if !done && !state.is_finished() {
+            // Some relays omit [DONE] after a complete finish_reason.
+            if !state.is_finished() {
                 let _ = tx.send(Err(LlmError::Transport("provider stream ended before finish_reason or [DONE]".into()))).await;
-                return;
-            }
-            if !done && state.is_finished() {
-                // Some OpenAI-compatible relays omit [DONE] after a complete
-                // finish_reason. In that case state.feed_chunk already flushed
-                // the calls and emitted Finish; nothing else is synthesized.
             }
         });
         Ok(stream_from_receiver(rx))

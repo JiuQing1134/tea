@@ -223,15 +223,13 @@ fn inv_r_02_anthropic_split_usage_events_and_stop_reason_mapping() {
     assert!(evs.iter().any(|e| matches!(e, StreamEvent::ToolCallDone { name, .. } if name == "write")));
     assert!(evs.iter().any(|e| matches!(e, StreamEvent::Finish { reason: FinishReason::Length, .. })));
 
-    // Unknown stop reasons fail OPEN to Stop (documented INV-R-22 caveat): a
-    // provider signaling failure via a non-standard stop_reason would be
-    // treated as a completed answer.
+    // Only documented completion markers may turn a partial reply into a success.
     let mut unknown = AnthropicStreamState::new();
     let out = unknown.feed_event("message_delta", r#"{"type":"message_delta","delta":{"stop_reason":"error"},"usage":{"output_tokens":1}}"#);
-    assert!(out.iter().any(|e| matches!(e, StreamEvent::Finish { reason: FinishReason::Stop, .. })), "{out:?}");
+    assert!(out.iter().any(|e| matches!(e, StreamEvent::Finish { reason: FinishReason::Error, .. })), "{out:?}");
     let mut oa = OpenAiStreamState::new();
     let out = oa.feed_chunk(r#"{"choices":[{"delta":{},"finish_reason":"insufficient_system_resource"}]}"#);
-    assert!(out.iter().any(|e| matches!(e, StreamEvent::Finish { reason: FinishReason::Stop, .. })), "{out:?}");
+    assert!(out.iter().any(|e| matches!(e, StreamEvent::Finish { reason: FinishReason::Error, .. })), "{out:?}");
 }
 
 #[test]

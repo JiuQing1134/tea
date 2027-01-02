@@ -99,7 +99,7 @@ pub(crate) fn replay(bytes: &[u8]) -> Result<BoardState, TeamError> {
     Ok(state)
 }
 
-fn apply(state: &mut BoardState, env: Envelope, line_no: usize) -> Result<(), TeamError> {
+pub(crate) fn apply(state: &mut BoardState, env: Envelope, line_no: usize) -> Result<(), TeamError> {
     let expected = state.last_seq + 1;
     if env.seq != expected {
         return Err(TeamError::Json(format!("board.jsonl line {line_no}: expected seq {expected}, found {}", env.seq)));

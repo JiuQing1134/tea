@@ -293,6 +293,21 @@ fn temp_dir(tag: &str) -> std::path::PathBuf {
     d
 }
 
+/// What the app sends to its sidecar while `act` runs.
+fn sent(h: &mut Headless, act: impl FnOnce(&mut Headless)) -> Vec<serde_json::Value> {
+    let notes = temp_dir("sent").join("sent.jsonl");
+    let (shell, args) = if cfg!(windows) { ("cmd", ["/C", "more"]) } else { ("sh", ["-c", "cat"]) };
+    let mut child =
+        std::process::Command::new(shell).args(args).stdin(std::process::Stdio::piped()).stdout(std::fs::File::create(&notes).unwrap()).spawn().unwrap();
+    h.app.rpc = Some(crate::rpc::RpcHandle { pid: child.id(), stdin: child.stdin.take() });
+    act(h);
+    h.app.rpc = None;
+    child.wait().unwrap();
+    let lines = std::fs::read_to_string(&notes).unwrap();
+    let _ = std::fs::remove_dir_all(notes.parent().unwrap());
+    lines.lines().filter(|line| !line.trim().is_empty()).map(|line| serde_json::from_str(line).unwrap()).collect()
+}
+
 /// Recursively find the first painted text shape whose galley contains `needle` and return
 /// its screen rect (used to drag-select real chat text in the headless selection tests).
 fn find_text_rect(shapes: &[egui::epaint::ClippedShape], needle: &str) -> Option<Rect> {
@@ -336,5 +351,7 @@ mod files;
 mod misc;
 mod overlays;
 mod perf;
+mod revert;
 mod settings;
 mod sidebar;
+mod tasks;

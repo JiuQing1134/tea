@@ -636,12 +636,9 @@ pub async fn obtain_token_with_opener(cfg: &McpServerConfig, server_url: &str, o
 /// platform browser. Failure to launch is ignored (the user can open the URL).
 pub fn open_browser(url: &str) {
     eprintln!("oauth: open this URL in your browser to authorize: {url}");
-    #[cfg(target_os = "windows")]
-    let _ = std::process::Command::new("cmd").args(["/C", "start", "", url]).spawn();
-    #[cfg(target_os = "macos")]
-    let _ = std::process::Command::new("open").arg(url).spawn();
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    if let Err(e) = tea_runner::launch::open_url(url) {
+        eprintln!("oauth: {e}");
+    }
 }
 
 #[cfg(test)]

@@ -1,6 +1,6 @@
 //! Deterministic in-memory [`CuaBackend`] for tests and tool-layer development.
 
-use crate::png::test_pattern_rgba;
+use crate::png::{encode_client_png, test_pattern_rgba};
 use crate::{
     canonical_key, encode_rgba_png, exe_stem, normalize_app_id, normalize_click_count, unknown_element_error, validate_scroll_delta, AppInfo, AxNode, AxTree,
     CuaBackend, CuaError, KeyModifier, KeyPress, MouseButton, Screenshot, TreeOpts, WindowInfo,
@@ -47,7 +47,7 @@ use std::sync::{Mutex, MutexGuard};
 /// * [`FakeBackend::read_tree`] returns the tree from [`FakeBackend::set_tree`] verbatim (with
 ///   `window_id` set to the requested window); `opts` is only recorded, never applied.
 /// * [`FakeBackend::screenshot`] returns the PNG built by
-///   [`FakeBackend::with_screenshot_png`] (default 4x4) and the window's `rect`.
+///   [`FakeBackend::with_screenshot_png`] (default 4x4) and the client size at the window's origin.
 /// * [`FakeBackend::launch`] returns a matching configured app, or synthesises and remembers an
 ///   [`AppInfo`] for the target (file stem as `name`, empty `stamp`, `pid: None`).
 ///
@@ -119,11 +119,11 @@ impl FakeBackend {
     }
 
     /// Generate the PNG returned by [`CuaBackend::screenshot`] as a deterministic opaque pattern
-    /// of `width x height` pixels (builder style; dimensions are clamped to at least 1x1).
+    /// of `width x height` client pixels, subject to the same downscaling as a real capture.
     pub fn with_screenshot_png(mut self, width: u32, height: u32) -> Self {
         let w = width.max(1);
         let h = height.max(1);
-        let png = encode_rgba_png(&test_pattern_rgba(w, h), w, h).unwrap_or_default();
+        let (png, w, h) = encode_client_png(test_pattern_rgba(w, h), w, h).expect("valid screenshot fixture");
         let state = self.state_mut();
         state.png = png;
         state.png_size = (w, h);
@@ -216,6 +216,10 @@ impl CuaBackend for FakeBackend {
         })
     }
 
+    fn client_size(&self, window_id: &str) -> Result<[u32; 2], CuaError> {
+        self.record_and(format!("client_size({window_id})"), |state| Ok(window(state, window_id)?.client_size))
+    }
+
     fn screenshot(&self, window_id: &str) -> Result<Screenshot, CuaError> {
         self.record_and(format!("screenshot({window_id})"), |state| {
             let win = window(state, window_id)?;
@@ -224,7 +228,7 @@ impl CuaBackend for FakeBackend {
                 width: state.png_size.0,
                 height: state.png_size.1,
                 window_id: window_id.to_string(),
-                window_rect: win.rect,
+                window_rect: [win.rect[0], win.rect[1], win.rect[0] + win.client_size[0] as i32, win.rect[1] + win.client_size[1] as i32],
             })
         })
     }

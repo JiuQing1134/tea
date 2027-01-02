@@ -7,6 +7,7 @@
 //! `tests/properties_kernel_flow.rs`.
 
 use super::*;
+use crate::tool_policy::*;
 use proptest::prelude::*;
 use tea_llm::provider::{EventStream, ModelCaps};
 use tea_policy::{Rule, Scope};
@@ -344,7 +345,7 @@ proptest! {
     fn prop_bug_022_approval_request_matches_policy_grant_roundtrip(call in call_strategy(), mode in mode_strategy()) {
         let dir = TempDir::new("approval");
         let policy = PolicyEngine::new(dir.path(), mode, vec![]);
-        let req = approval_request_for(&call, &policy);
+        let req = approval_request_for(&call, &policy, &ToolCtx::new(dir.path(), dir.path().join("artifacts")));
         let base = evaluate_call_base(&policy, &call);
         let (action, resource) = policy_action_resource(&call, &policy);
         prop_assert_eq!(&req.action, &action);
@@ -410,7 +411,9 @@ fn side_effect_name() -> impl Strategy<Value = String> {
             "debug",
             "job",
             "verify",
-            "subagent"
+            "subagent",
+            "plugin_market",
+            "computer_act"
         ])
         .prop_map(String::from),
         prop::sample::select(vec!["mcp__srv__read", "mcp__", "mcp.srv.write", "mcp.a"]).prop_map(String::from),
@@ -441,9 +444,9 @@ fn args_for() -> impl Strategy<Value = serde_json::Value> {
 }
 
 fn ref_taint_side_effect(name: &str) -> bool {
-    matches!(name, "shell" | "write" | "edit" | "apply_patch" | "revert" | "office_create" | "office_edit" | "memory" | "debug" | "job" | "verify" | "subagent")
-        || name.starts_with("mcp__")
-        || name.starts_with("mcp.")
+    let files = ["write", "edit", "apply_patch", "revert", "office_create", "office_edit", "memory"];
+    let programs = ["shell", "debug", "job", "verify", "subagent", "plugin_market", "computer_act"];
+    files.contains(&name) || programs.contains(&name) || name.starts_with("mcp__") || name.starts_with("mcp.")
 }
 
 proptest! {
@@ -519,12 +522,14 @@ proptest! {
     #![proptest_config(prop_cfg())]
 
     /// BUG-024: `is_no_verify_plan` recognizes exactly the verify tool's
-    /// "no verify plan" marker (substring match, case-sensitive).
+    /// "no verify plan" marker (case-sensitive prefix).
     #[test]
     fn prop_bug_024_is_no_verify_plan_matches_marker(text in any::<String>()) {
-        prop_assert_eq!(is_no_verify_plan(&text), text.contains("no verify plan"));
-        let with_marker = format!("{text} verify: no verify plan detected for this project {text}");
-        prop_assert!(is_no_verify_plan(&with_marker));
+        prop_assert_eq!(is_no_verify_plan(&text), text.starts_with("no verify plan"));
+        let missing = format!("no verify plan: no supported project detected {text}");
+        let failed = format!("verify FAILED: test output says no verify plan {text}");
+        prop_assert!(is_no_verify_plan(&missing));
+        prop_assert!(!is_no_verify_plan(&failed));
     }
 }
 
@@ -552,6 +557,10 @@ fn ref_model_window(model: &str) -> Option<u64> {
         Some(32_000)
     } else if m.starts_with("deepseek") {
         Some(128_000)
+    } else if m.starts_with("claude-haiku-4-5") {
+        Some(200_000)
+    } else if m.starts_with("claude-") {
+        Some(1_000_000)
     } else {
         None
     }
@@ -561,7 +570,7 @@ proptest! {
     #![proptest_config(prop_cfg())]
 
     /// BUG-049: context window resolution follows explicit config (>0) > model
-    /// default (deepseek 128k, mock 32k) > provider capabilities (>0) > None,
+    /// default (deepseek 128k, claude 1M or 200k, mock 32k) > provider capabilities (>0) > None,
     /// and never resolves to zero.
     #[test]
     fn prop_bug_049_resolve_context_window_precedence(
@@ -573,7 +582,8 @@ proptest! {
             Just("mock-agent".to_string()),
             Just("MOCK-x".to_string()),
             Just("gpt-4o".to_string()),
-            Just("claude-test".to_string()),
+            Just("claude-sonnet-5-6".to_string()),
+            Just("claude-haiku-4-5".to_string()),
             Just("  ".to_string()),
             Just(String::new()),
             "[A-Za-z0-9.-]{0,10}".prop_map(|s| format!("other-{s}")),

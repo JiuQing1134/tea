@@ -7,11 +7,10 @@
 //! ```
 //!
 //! Each chunk is a batch of docs plus their postings:
-//! `{ cursor_after, docs: [{seq, field, kind, char_len, truncated}], postings: { term: [Posting] } }`
-//! where `Posting = { doc, pos, off }`: `doc` is the session-global doc id
-//! (index into the concatenation of all chunks' docs in file order), `pos` is
-//! the lexeme ordinal and `off` is the char offset of the occurrence in the
-//! doc text.
+//! `{ cursor_after, docs: [{seq, field, kind, char_len, truncated}], postings: { term: [doc_id] } }`
+//! where each posting list is a sorted, deduplicated list of `u32` session-global
+//! doc ids (index into the concatenation of all chunks' docs in file order).
+//! Phrase/proximity scoring and snippets are computed from verified source text.
 //!
 //! Readers stop at the first short, CRC-mismatched or unparsable frame and
 //! return everything before it, so a torn trailing chunk (crash mid-append) is
@@ -26,17 +25,6 @@ use std::path::Path;
 
 /// Bytes of the per-frame header: payload length (`u32`) + CRC-32 (`u32`).
 pub(crate) const FRAME_HEADER_BYTES: usize = 8;
-
-/// One posting: a term occurrence inside a doc.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Posting {
-    /// Session-global doc id (index into the concatenated docs of all chunks).
-    pub doc: u32,
-    /// 0-based lexeme index inside the doc.
-    pub pos: u32,
-    /// Char offset of the occurrence start inside the doc text.
-    pub off: u32,
-}
 
 /// Metadata of one indexed doc (the text itself is never stored).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,7 +44,7 @@ pub(crate) struct Chunk {
     /// Session cursor (byte offset in the event log) after this batch.
     pub cursor_after: u64,
     pub docs: Vec<ChunkDoc>,
-    pub postings: BTreeMap<String, Vec<Posting>>,
+    pub postings: BTreeMap<String, Vec<u32>>,
 }
 
 /// Result of reading a segment file from start up to the first invalid frame.
@@ -158,8 +146,8 @@ mod tests {
 
     fn sample_chunk() -> Chunk {
         let mut postings = BTreeMap::new();
-        postings.insert("w:cache".to_string(), vec![Posting { doc: 0, pos: 0, off: 0 }, Posting { doc: 1, pos: 2, off: 5 }]);
-        postings.insert("t:cac".to_string(), vec![Posting { doc: 0, pos: 0, off: 0 }]);
+        postings.insert("w:cache".to_string(), vec![0, 1]);
+        postings.insert("t:cac".to_string(), vec![0]);
         Chunk {
             cursor_after: 123,
             docs: vec![
@@ -173,21 +161,11 @@ mod tests {
     #[test]
     fn chunk_json_shape_matches_contract() {
         let json = serde_json::to_string(&sample_chunk()).unwrap();
-        for key in [
-            "\"cursor_after\"",
-            "\"docs\"",
-            "\"seq\"",
-            "\"field\"",
-            "\"kind\"",
-            "\"char_len\"",
-            "\"truncated\"",
-            "\"postings\"",
-            "\"doc\"",
-            "\"pos\"",
-            "\"off\"",
-        ] {
+        for key in ["\"cursor_after\"", "\"docs\"", "\"seq\"", "\"field\"", "\"kind\"", "\"char_len\"", "\"truncated\"", "\"postings\""] {
             assert!(json.contains(key), "missing {key} in {json}");
         }
+        assert!(json.contains("\"w:cache\":[0,1]"), "postings store doc-id arrays: {json}");
+        assert!(!json.contains("\"doc\"") && !json.contains("\"pos\"") && !json.contains("\"off\""), "v2 omits per-occurrence fields: {json}");
         assert!(json.contains("\"field\":\"user\""), "{json}");
         assert!(json.contains("\"truncated\":true"), "{json}");
         let back: Chunk = serde_json::from_str(&json).unwrap();

@@ -4,6 +4,9 @@
 //! runtimes. Missing toolchains surface as verify failures with a clear
 //! message rather than silent success.
 
+pub mod env;
+pub mod launch;
+
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,21 +89,22 @@ fn python_executable(root: &Path) -> String {
     }
 }
 
+/// The ASCII characters of a project file, which hold all that is looked for.
+/// Windows PowerShell writes UTF-16 (`pip freeze > requirements.txt`), and the
+/// comments may be in GBK.
+fn ascii_text(path: &Path) -> String {
+    let bytes = std::fs::read(path).unwrap_or_default();
+    bytes.into_iter().filter(|b| matches!(b, 1..=127)).map(char::from).collect()
+}
+
 fn py_uses_pytest(root: &Path) -> bool {
-    if root.join("pytest.ini").is_file() {
-        return true;
-    }
-    if let Ok(s) = std::fs::read_to_string(root.join("pyproject.toml")) {
-        if s.contains("pytest") {
-            return true;
-        }
-    }
-    if let Ok(s) = std::fs::read_to_string(root.join("setup.cfg")) {
-        if s.contains("pytest") {
-            return true;
-        }
-    }
-    root.join("tests").is_dir()
+    root.join("pytest.ini").is_file()
+        || ["pyproject.toml", "setup.cfg"].iter().any(|file| ascii_text(&root.join(file)).contains("pytest"))
+        || ascii_text(&root.join("requirements.txt")).lines().any(|line| {
+            let package = line.trim_start().split([' ', '\t', '[', '<', '>', '=', '!', '~', ';', '@', '#']).next().unwrap_or_default();
+            package.eq_ignore_ascii_case("pytest")
+        })
+        || root.join("tests").is_dir()
 }
 
 fn cpp_plan(root: &Path) -> VerifyPlan {
@@ -115,8 +119,8 @@ fn cpp_plan(root: &Path) -> VerifyPlan {
         }
         commands.push(cmd("build", VerifyKind::Build, "cmake", &["--build", build_dir]));
         let ctest_file = root.join(build_dir).join("CTestTestfile.cmake");
-        let enable_testing = std::fs::read_to_string(root.join("CMakeLists.txt")).map(|s| s.contains("enable_testing") || s.contains("CTest")).unwrap_or(false);
-        if ctest_file.is_file() || enable_testing {
+        let lists = ascii_text(&root.join("CMakeLists.txt"));
+        if ctest_file.is_file() || lists.contains("enable_testing") || lists.contains("CTest") {
             commands.push(cmd("test", VerifyKind::Test, "ctest", &["--test-dir", build_dir, "--output-on-failure"]));
         } else {
             notes.push("CMake project has no tests configured (ctest skipped)".into());
@@ -248,6 +252,22 @@ mod tests {
         }
         assert!(plan.commands[0].args.contains(&"pytest".to_string()));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn requirements_select_pytest_only_for_the_package_itself() {
+        let dir = tmp("requirements");
+        let path = dir.join("requirements.txt");
+        for (requirements, command) in [("# pytest\npytest-helper", "unittest"), ("Pytest>=7.4", "pytest"), ("pytest", "pytest")] {
+            std::fs::write(&path, requirements).unwrap();
+            assert_eq!(detect_verify_plan(&dir).commands[0].name, command);
+        }
+        let utf16: Vec<u8> = "\u{feff}pytest==7.4\r\n".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        for requirements in [utf16, b"# \xB2\xE2\xCA\xD4\npytest\n".to_vec()] {
+            std::fs::write(&path, &requirements).unwrap();
+            assert_eq!(detect_verify_plan(&dir).commands[0].name, "pytest", "{requirements:?}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

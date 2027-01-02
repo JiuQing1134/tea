@@ -299,7 +299,7 @@ proptest! {
         prop_assert_eq!(defaulted.provider.as_str(), provider.as_str());
         if env_before.is_none() && env_after.is_none() {
             match provider.as_str() {
-                "anthropic" | "claude" => prop_assert_eq!(defaulted.model.as_str(), "claude-sonnet-4-5"),
+                "anthropic" | "claude" => prop_assert_eq!(defaulted.model.as_str(), "claude-sonnet-5-6"),
                 "mock" => prop_assert_eq!(defaulted.model.as_str(), "mock"),
                 _ => {
                     prop_assert_eq!(defaulted.model.as_str(), "deepseek-flash", "default model for provider {:?}", provider);

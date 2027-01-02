@@ -210,6 +210,8 @@ event = "pre_tool"
 command = "if \"%TEA_TOOL_NAME%\"==\"shell\" (exit /b 2)"
 matcher = "shell*"      # 可选：只对匹配工具名（`*` 通配）的 pre/post_tool 钩子生效；turn_end 忽略
 timeout_ms = 5000
+# 事件也以一个 JSON 对象写入标准输入（字段名同 Claude Code：hook_event_name / cwd / tool_name / tool_input / tool_use_id）。
+# 检查参数的钩子应读标准输入：参数太长时没有 TEA_TOOL_ARGS，用到它的 pre_tool 钩子会阻止调用。
 
 [[hooks]]
 event = "turn_end"
@@ -441,7 +443,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\sign-installer.ps1 -
 - **多语言 UI（第十一轮后）**：翻译为手工词典（6 语言 × 678 键，英文原文为 key），缺失键回退英文；host/mock 返回的数据字符串（会话标题、摘要、配置值、路径等）不翻译；时间/数字格式仍用浏览器 locale 而非 UI 语言；审批提醒写入的 `document.title` 保持英文。
 - **桌面终端面板（第十一轮）**：**不是 PTY**（无 xterm.js、ANSI 颜色、全屏 TUI、Ctrl+C 信号、resize），为 PowerShell/cmd 行式 stdin/stdout 管道；终端以宿主用户身份直接运行（不经 harness 策略/沙箱，等同用户自己的终端）；PowerShell 输出含中文路径的少数场景可能乱码（PowerShell 编码行为）；关闭面板不停止 shell（窗口关闭/host 退出时停止）；仅 Windows host；前端 250ms 轮询而非流式事件；`cmd` 的 UTF-8 依赖 `chcp 65001`（老式 DOS 程序仍可能输出 OEM 编码）。
 - **web_fetch**：已做逐跳 DNS 解析校验 + **地址钉扎**（关闭 rebinding 窗口；`198.18.0.0/15` 因 fake-IP 代理放行）、公网 HTTPS 实测（example.com）；无 JS 渲染/cookie/认证头/egress 规则。
-- **沙箱**：Windows Job Object（杀进程树，不是文件系统/网络沙箱）；Linux bwrap 已在 WSL Ubuntu 24.04 实测；**Linux Landlock 已实现并在 WSL 实测**（ABI 3，仅 FS 限制：`/` 只读+执行、workspace+/tmp+/var/tmp 读写，无 pid/网络隔离；ABI<3 BestEffort 降级）；**macOS Seatbelt** 为 SBPL profile + `sandbox-exec` 包装的纯函数/单测，**未在 macOS 真机编译运行**；**Windows lowbox 写沙箱（第十轮，opt-in `TEA_SANDBOX=lowbox`）**：受限令牌（`DISABLE_MAX_PRIVILEGE`）+ Low 完整性级别 + `CreateProcessAsUserW`，无需管理员；只限制**写入**（工作区 + 沙箱临时目录），**读与网络不受限**（不是读隔离/网络沙箱）；默认仍是 Job Object（opt-in；`TEA_SANDBOX=off|none` 显式关闭）；工作区（含 `.git`）内可写属设计内；`.tea` 被标回 Medium 不可从沙箱写；首次对工作区递归 `icacls /T` 有一次性开销（大仓库较慢，之后由 `.tea/sandbox/lowbox.ok` 跳过）；后台任务经同一 helper 且仍受 Job Object 约束；helper 模式依赖 `te` 可执行文件自身（`__sandbox-exec`；测试用 `tea-sandbox-helper`/`TEA_SANDBOX_HELPER`）；`verify` 与 `shell` 共用该写沙箱与 env 白名单；本机以普通（非提权）用户实测，未在域账号/受限 ACL 目录/网络盘上验证；hooks 不走沙箱。
+- **沙箱**：Windows Job Object（杀进程树，不是文件系统/网络沙箱）；Linux bwrap 已在 WSL Ubuntu 24.04 实测；**Linux Landlock 已实现并在 WSL 实测**（ABI 3，仅 FS 限制：`/` 只读+执行，读写限于工作区（在 git 仓库里时是整个仓库）、`TMPDIR`、`CARGO_TARGET_DIR`、/tmp、/var/tmp、/dev/shm，无 pid/网络隔离；ABI 2 BestEffort 降级；**ABI 1（Linux 5.13–5.18）不许文件跨目录移动，`cargo` 无法编译，所以默认不启用**，可装 `bubblewrap` 或显式设 `TEA_SANDBOX=landlock`）；**macOS Seatbelt** 为 SBPL profile + `sandbox-exec` 包装的纯函数/单测，**未在 macOS 真机编译运行**；**Windows lowbox 写沙箱（第十轮，opt-in `TEA_SANDBOX=lowbox`）**：受限令牌（`DISABLE_MAX_PRIVILEGE`）+ Low 完整性级别 + `CreateProcessAsUserW`，无需管理员；只限制**写入**（工作区 + 沙箱临时目录），**读与网络不受限**（不是读隔离/网络沙箱）；默认仍是 Job Object（opt-in；`TEA_SANDBOX=off|none` 显式关闭）；工作区（含 `.git`）内可写属设计内；`.tea` 被标回 Medium 不可从沙箱写；首次对工作区递归 `icacls /T` 有一次性开销（大仓库较慢，之后由 `.tea/sandbox/lowbox.ok` 跳过）；后台任务经同一 helper 且仍受 Job Object 约束；helper 模式依赖 `te` 可执行文件自身（`__sandbox-exec`；测试用 `tea-sandbox-helper`/`TEA_SANDBOX_HELPER`）；`verify` 与 `shell` 共用该写沙箱与 env 白名单；本机以普通（非提权）用户实测，未在域账号/受限 ACL 目录/网络盘上验证；hooks 不走沙箱。
 - **taint** 会话内持久（事件日志派生）；**第十轮**：可用 `te taint status|clear` 解除（向 `events.jsonl` 追加 `taint/cleared`，内核按最后一条 `taint/raised`|`taint/cleared` 决定；**下一次 resume/run 生效**，正在运行的 TUI/RPC 进程内存态不即时更新，也无 TUI 内清除命令）；**文件内容注入 taint** 仍是启发式：14 条英文覆盖式短语 + 结构化信号（bidi 控制符、Unicode 标签字符、零宽混淆/夹字、base64 编码短语），不覆盖同义改写/多语言/其他编码混淆，仍可能误报正常技术文档中的 "ignore previous instructions" 字样；同批混合读写现在按顺序执行并在每个结果后立即重评 taint（不再有并行兄弟绕过），非混合批（纯读并行）与已 tainted 批仍并行；清除只影响后续判定，不删除历史消息里的 untrusted 信封；**后台任务**仅会话内存态、不跨进程持久化；**memory** 仅项目级（`.tea/MEMORY.md`），无自动记忆。
 - **approvals**：支持单条撤销与 `approval_grant_ttl_days` 过期；无每工作区独立 TTL 配置。
 - **hooks**：支持 `matcher` 工具名通配过滤；串行执行、继承父环境变量。
@@ -470,7 +472,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\sign-installer.ps1 -
 | DeepSeek 返回模型不存在 | 当前模型 ID 为 `deepseek-flash` / `deepseek-v4-pro`（旧 `deepseek-chat` 不在 `/models` 列表）；默认已改为 `deepseek-flash` |
 | 项目配置没生效 | 工作区未信任：`te trust allow`；`te trust status` / `doctor` 查看 |
 | 工具调用被 `[policy: denied]` | 当前 policy mode（workspace-write 默认对 shell/未知工具 Ask，headless 无审批 fail-closed）；加 `[[permissions]]` 规则或在桌面端审批 |
-| `[taint]` 导致写入需要一次性审批 | 会话中出现过外部内容（web_fetch/MCP/命中注入的文件读取）；确认内容可信后审批，或开新会话；也可 `te taint status` 查看、`te taint clear [--session <id>]` 追加 `taint/cleared`（下次 resume/run 生效，运行中的进程不即时更新） |
+| `[taint]` 导致写入需要一次性审批 | 会话中出现过外部内容（web_fetch、MCP，或含疑似指令的文件、搜索结果、命令输出、子代理回答）；确认内容可信后审批，或开新会话；也可 `te taint status` 查看、`te taint clear [--session <id>]` 追加 `taint/cleared`（下次 resume/run 生效，运行中的进程不即时更新） |
 | `[auto-verify] … FAILED` 或结束状态 `verified: failed/missing` | 第十轮起 harness 会在改动文件后自动运行 `verify`（最多 2 次/轮）并回灌失败输出；按输出修到通过即可。无支持的项目（`no verify plan`）会跳过并保留一次 `[verify gate]` 拦截；完全关闭自动验证用 `--no-verify` 或配置 `no_verify = true`（同时关闭 verify 门禁）；事件 `verify/auto`、`verify/result`（`auto: true`） |
 | MCP 服务器读不到自定义环境变量 | 第十轮起 stdio server 默认只拿到最小基线（PATH/HOME/TEMP 等），不再继承 `DEEPSEEK_API_KEY` 等；在 `[[mcp.servers]]` 或插件 MCP 条目加 `pass_env = ["NAME"]`（按名转发父进程变量）或 `env = { NAME = "..." }`；确需全量继承才设 `inherit_env = true`（等于信任该 server） |
 | Windows 写沙箱（`TEA_SANDBOX=lowbox`）问题 | 只限制写入：写工作区外（含 `%USERPROFILE%`、其它目录）会被拒属预期，读/网络不受限；首次运行会对工作区递归 `icacls /T` 打 Low 标签（大仓库较慢，之后由 `.tea/sandbox/lowbox.ok` 跳过）；`.tea` 保持 Medium 不可从沙箱写；需要恢复旧行为设 `TEA_SANDBOX=off`（仍受 Job Object 约束）；helper 模式由 `te.exe __sandbox-exec` 提供，测试用 `TEA_SANDBOX_HELPER` 指向 `tea-sandbox-helper` |
@@ -478,7 +480,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\sign-installer.ps1 -
 | 调试快捷键 F5/F10/F11 无效或触发刷新 | 需有活动调试会话（F5 无会话时会 Launch 当前 Program；F10/F11 需处于 Paused）；设置弹层打开时不触发；F5 在 Running 时不做任何事且阻止 webview 刷新；Shift+F5 终止活动会话；条件断点语法错误由适配器拒绝（verified=false） |
 | 多会话/条件断点不同步 | 断点在会话存在时经 `debug_set_breakpoints` 实时发给活动会话（清空旧文件 + 重发含条件）；切换会话会自动恢复该会话缓存的 frames/locals；`verified` 按 `path + line` 合并，相对/绝对路径写法不一致时不匹配（显示 ○）；`select` 会话后若 UI 断点列表为空不会自动导入历史断点（正常 UI 流程中列表是全局的） |
 | A/B 报告里 `paired` / 配对统计怎么读 | `--repeat N` 时按 `(task, run)` 配对：`baseline_only`/`tea_only` 为不一致对，`mcnemar_p` 为精确双侧 McNemar p（b+c=0 → 1.0），`diff` 为通过率差，`ci95_low/high` 为 2000 次确定性配对 bootstrap 百分位区间；n=任务数×repeat 通常很小（如 14/42），配对同任务间相关，只作参考不作优越性证明 |
-| `[hook: blocked]` | pre_tool hook 退出码 2 或返回 `{"decision":"block"}`；检查 `[[hooks]]` 配置（`doctor` 列出）；不匹配 `matcher` 的钩子不会运行 |
+| `[hook: blocked]` | pre_tool hook 退出码 2，或返回 `{"decision":"block"}`、`permissionDecision` 为 `deny` / `ask`；检查 `[[hooks]]` 配置（`doctor` 列出）；不匹配 `matcher` 的钩子不会运行。原因提到 `TEA_TOOL_ARGS` 时，说明参数太长、放不进环境变量，让钩子改读标准输入 |
+| `lsp diagnostics: off`（`te doctor`） | rust-analyzer 会运行项目指定的程序，只在受信任的工作区启动：确认项目可信后运行 `te trust allow` |
+| 以前「总是允许」过的 `web_fetch` / `plugin_market` 又开始询问 | 授权改为按站点（`web_fetch`）或按动作（`plugin_market`）记住，旧的整工具授权不再生效；要一次放行全部站点，在 `[[permissions]]` 写 `action = "tool.web_fetch"`、`resource = "*"`、`effect = "allow"` |
 | MCP 服务器 `FAILED` / `circuit open` | `te mcp list` 看具体错误；stdio 服务器崩溃会自动重启一次；连续 3 次超时/传输失败后熔断 30s，稍后重试或检查服务器；HTTP 服务器 404/410（会话过期）会自动 re-init 一次，未配 `oauth` 的 401 会直接报错（`WWW-Authenticate`） |
 | MCP HTTP 配置 | `[[mcp.servers]]` 用 `url` 而非 `command`（二者互斥）；需要 OAuth 时加 `[mcp.servers.oauth]`（可选 `authorization_server`/`client_id`/`client_secret_env`/`scopes`/`redirect_port`/`token_file`）；首次连接会打开浏览器授权并缓存 token 到 `<config dir>/mcp-oauth-<server>.json`，过期自动 refresh；删除该文件可重授权 |
 | TUI 显示异常/需要纯文本 | 非 TTY（管道/重定向）自动回退行式；`TEA_TUI_PLAIN=1 te tui` 强制行式；Windows 伪终端（winpty）下可用；GNU 链接报 `cannot find -lwinapi_advapi32` 时见 §5.1 ratatui 构建注意（复制 winapi lib 到 `C:/rust-dlltool/winapi-libs` 并保留 `.cargo/config.toml` 的 `-L`） |
@@ -489,7 +493,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\sign-installer.ps1 -
 | 搜索/索引结果陈旧 | 文件索引 watcher 250ms 防抖增量（`notify`）+ 5 秒 TTL 兜底；符号索引同样有 watcher 增量；稍等或重启/刷新即可；内容搜索跳过二进制与 >2 MiB 文件，最多 200 条（`max_results` 可调至 1000） |
 | Skills/Plugins 安装 | 内置 catalog 用 `--name`；本地 path 需含 `SKILL.md`/`plugin.json`；git URL 用 `git clone --depth 1`（需本机 git+网络，未对真实远端端到端实测）；项目技能（`.tea/skills`）不能在全局移除；插件 hooks/mcp 已接入执行（见下方两行） |
 | 插件 hooks 不生效 / 插件 MCP 未连接 | 检查 `te doctor` 的 `plugin hook ... (plugin:<name>)` / `plugin mcp server ...` 行与 `plugin warning:`；插件需在 `<config_dir>/plugins/<name>/plugin.json` 且未被 `plugins/state.json` 禁用；MCP 与用户/项目配置重名会被跳过（用户优先）；hook event 仅 `pre_tool|post_tool|turn_end`；`env`/`cwd` 在 `doctor` 只显示 `env keys: ...` 与 cwd（不显示值）；插件 `cwd` 相对路径基于插件目录，配置 `cwd` 相对路径基于配置文件所在目录 |
-| 沙箱模式 | `TEA_SANDBOX=bwrap|landlock|seatbelt|none`（默认 auto：Linux 有 bwrap 用 bwrap，否则 Landlock 可用则 Landlock；macOS 有 sandbox-exec 用 Seatbelt）；`doctor` 显示当前 backend；Landlock 仅限文件系统（ABI 3），Windows 仍只有 Job Object |
+| 沙箱模式 | `TEA_SANDBOX=bwrap|landlock|seatbelt|none`（默认 auto：Linux 上 bwrap 能运行就用 bwrap，否则内核 ≥ 5.19 用 Landlock，都没有则不限制写入；macOS 有 sandbox-exec 用 Seatbelt）；`doctor` 显示当前 backend；Landlock 仅限文件系统（ABI 3），Windows 仍只有 Job Object |
 | 弱模型 A/B | 用 `--provider weak-mock --full-guard` 做离线机制回归；真实弱模型需 OpenAI-compatible 端点（llama.cpp/Ollama）+ 任一 key 环境变量（可 dummy），Qwen2.5-Coder GGUF 需经 `scripts/weak-model-proxy.py` 修复工具调用格式 |
 | DAP 调试报 adapter 不可用 | Python：`python -m pip install debugpy`（`.py` 自动用 `python -m debugpy.adapter`）；Rust/C/C++：`lldb-dap` 在 PATH 或 `/usr/lib/llvm-*/bin`（Ubuntu 24.04 包只给 `lldb-dap-18`，代码已兼容；WSL lldb-18 实测）；可用 `--adapter "cmd args"` 或 `TEA_DAP_ADAPTER` 覆盖；`debug` 工具在 workspace-write 默认需审批（read-only 拒绝）；lldb-dap `evaluate` 返回 `(int) $0 = 5` 已归一化为 `5` |
 | tree-sitter / 符号构建报缺 `gcc.exe` 或 `__ubsan_handle_*` | 本机 C 编译器用 `C:/rust-zig/bin/zigcc.exe`（见 §5.1 构建注意），`.cargo/config.toml [env]` 已配置；若手动覆盖 `CC_*` 需同时设 `AR_x86_64_pc_windows_gnu=C:/rust-zig/bin/zigar.exe`；wrapper 已带 `-fno-sanitize=all` 避免 zig -O0 的 UBSan 符号 |
@@ -843,7 +847,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\sign-installer.ps1 -
 详见 `TEA-PLAN.md` §31、`HARNESS-ANALYSIS.md` §29 与 `crates/tea-agents/README.md`。
 
 - **自动 worktree 隔离**（`crates/tea-agents/src/worktree.rs`、`hub.rs`）：git 仓库（有提交）中 `te agents spawn` / 桌面 New agent 默认创建 `.tea/worktrees/agents/<id>` + 分支 `tea/agent-<id>`（`--no-isolate` / `TEA_AGENT_ISOLATE=0` 关闭）；失败回滚；`te agents diff / apply / cleanup [--force]`；安全 `git branch -d` 保留未合并分支；`.tea/` 写入 `.git/info/exclude`；Claude 启动前对主 checkout 根登记 `~/.claude.json` workspace trust（`${config}.lock`，`TEA_CLAUDE_AUTO_TRUST=0` 关闭）。
-- **跨进程文件锁**（`crates/tea-tools/src/lock.rs` + write/edit/apply_patch/office/revert）：`<workspace>/.tea/locks/<hash>.lock`，进程内 claim + `fs2` 独占锁，读前获取并持有至写入 + ledger 更新；`apply_patch` 多路径排序加锁；`TEA_FILE_LOCK_TIMEOUT_MS` 默认 3000ms；超时错误含持有者 owner/pid/tool。
+- **跨进程文件锁**（`crates/tea-workspace/src/lock.rs` + write/edit/apply_patch/office/revert）：`<workspace>/.tea/locks/<hash>.lock`，进程内 claim + `fs2` 独占锁，读前获取并持有至写入 + ledger 更新；`apply_patch` 多路径排序加锁；`TEA_FILE_LOCK_TIMEOUT_MS` 默认 3000ms；超时错误含持有者 owner/pid/tool。
 - **合并协调**（Orca worktree/PR+CI 工作流的本地等价）：worktree 改同一相对路径 → `merge_risk`（不暂停，后续用三方 merge 自动合并或报冲突）；共享工作区活跃 agent 改同一路径 → `shared_write` **默认仅警告、不暂停不阻断**（`te agents send` 两边都可用）；严格模式设 `TEA_AGENT_CONFLICT_POLICY=pause` 才暂停/中断后写者并阻断 send/队列/自动指导，`te agents resume <key>` 恢复；`HubSnapshot.conflicts` + `AgentSummary.paused/conflict_note`；桌面端警告横幅（严格模式暂停时带 Resume 按钮）、侧栏 Paused 标记。
 - **CI 合并**：`te agents merge <key> [--check CMD]… [--no-detect] [--no-commit]` 先把 worktree 改动提交到 `tea/agent-<id>` 分支，在临时 detached integration worktree 做 **三方 `git merge --no-ff`** 并运行检查（CLI 默认用 `tea-runner` 自动探测项目 build/test），全部通过且主工作区仍干净才落地；默认在主分支生成真实 merge commit（`--no-commit` 改为未暂存改动；`--commit` 兼容参数）；冲突/失败不改主工作区；`te agents sync <key> [--abort]` 把 main 合入 agent 分支/worktree 以暴露并解决冲突；`base_moved` 报告 HEAD 前进后仍成功三方合并。
 - **验证**：`tea-agents` 52 lib + 14 ACP + 6 hub_fakes（含 worktree 隔离/merge_risk/CI 合并/失败清理/共享写冲突暂停与恢复）；`tea-tools` 116（+8 lock 单测 + 2 工具级锁等待）；CLI 端到端与真实 Claude worktree 会话验证通过；`cargo xtask release-check` → **RELEASE CHECK PASSED**（workspace **841** / eval **22/22** / native **141**）；`cargo fmt --all -- --check`、`clippy -D warnings`（tea-agents / tea-tools / tea-cli / tea-native）通过。
@@ -1033,3 +1037,78 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\sign-installer.ps1 -
 - **测试**：`installer_license` 3 项单测（六语种顺序 / 每节保留 SPDX、MITNC-1.0、Anthropic、Claude、50%、30、2019/790、URL 与 1–4 条编号且未截断 / UTF-8 BOM 写入）；`props_xtask` 的 NSIS 属性测试新增断言：占位符全部替换、许可页位于 Welcome 与 Directory 之间、`MUI_LICENSEPAGE_CHECKBOX` 先于许可页宏定义、`TeaLicenseCheckbox` 双语言 LangString。`cargo test -p tea-xtask --offline` 41 passed / 0 failed；`cargo fmt --all -- --check` 与 `cargo clippy -p tea-xtask --all-targets --offline -- -D warnings` 通过。
 - **界面实测**（UI Automation：`D:/tea-scratch/verify-installer/license-ui-check.ps1`，截图 `D:/tea-scratch/verify-installer/installer-0{1,2,3}-*.png`）：欢迎页 → 下一步 → 许可协议页（标题「许可证协议」；RichEdit 文本 41,514 字符，含全部六语种并按 简体中文 → English → Deutsch → Français → 한국어 → 日本語 排序；复选框「我已阅读并同意以上许可协议的全部条款」初始未勾选；此时「下一步」禁用 `IsWindowEnabled=false`）；勾选后「下一步」启用。全部断言 0 失败。
 - **本地验证构建**（工作树含未提交改动 —— 本次许可页 + 同期其它会话的 `tea-native` 改动；`git_commit=3a6dcb3`、`git_dirty=true`）：`release/Tea_0.1.0_x64-setup.exe` 35,149,084 B sha256 `7ce78a9e16d45c2be297ab16b9ce8bd07f662a4d4e15e754b24c4900c5804109`（同期 `tea-native` 仍有未提交改动，再次构建哈希会随其变化）；未上传 GitHub Release。
+
+
+## 性能与正确性审计修复轮（2026-12-31）：会话租约 / 辅助用量合并 / 工具并行 / 搜索与 Trace / 文档同步
+
+完整逐项记录、中间失败与暂缓项见 [docs/audits/2026-12-31-performance-and-correctness-remediation.md](docs/audits/2026-12-31-performance-and-correctness-remediation.md)。本轮为纯修复：**未运行** perf-check / cargo bench / 任何前后性能对比 / 真实付费模型 A/B。
+
+- **会话与持久化**：按日志文件隔离的非阻塞执行租约 `<log>.session.lock`（Runner 在任何恢复 / Team / Bus / 模型 / 工具副作用前获取，同 session 第二个 Runner 直接拒绝）；`EventLog::replay` 先抢租约再读/修撕裂尾（忙返回 `WouldBlock`），只读路径改用 `read_snapshot`（`sessions list/show/export`、只读 taint、fork 源）；`EventLog::emit` 默认逐事件 `sync_data`，Runner 非 PTC 回合用延迟 `sync_data` + 显式 `sync_pending` 屏障（审批 / hooks / 副作用前、`turn/ended` 后、Team/Bus 发布前）；`.deleting.json` 阻止新租约与 replay，`sessions delete` 在同一超时内取 `.writer.lock` + 全部 `*.session.lock` 并持至目录删除；子代理日志改用 `EventLog::with_file_in_shared_dir`（不占目录 `.writer.lock`）；事件日志复用句柄 + 路径身份校验（外部 rename 不写旧 inode）、`VecDeque` 反向尾行扫描、弱引用锁表与上限清理。
+- **Bus / Team**：锁内增量投影缓存（offset/长度/mtime 校验、撕裂尾修复、失败回退全量 replay）；`Bus::observe_peer` 单事务一次 fsync。
+- **LLM 流与辅助角色**：OpenAI / Anthropic SSE producer 监听 `tx.closed()`（接收端 drop 立刻关闭上游连接）；keep-alive 10s→90s、reqwest 开启 `http2`；SSE 游标消除 O(n²)、处理无尾换行；OpenAI 流解析改 `Cow`。planner / verifier / summarizer 的用量经 `UsageAccumulator`（`Usage::merge_max` + RAII flush）在**每次请求内合并为一条**带 `role` 的 `usage/reported`（流结束 / 取消 / 超时 / 解析失败都不丢已观察部分），并写 `aux_model/started`；`Verifier::verify_with_cancel` 区分基础设施失败与内容拒绝，基础设施失败发 `verifier/unavailable` 并以 `turn/ended` `reason=verifier_unavailable` 一次返回 `RunOutcome::Error`；planner / verifier 输出预算 700/800→2048；`plan_first` 产品默认改为关闭；A/B 按 pair 交替 AB/BA 并新增 `AbArmResult.aux_model_calls` / `ArmSummary.avg_aux_model_calls`；新增 `tea_core::MeteredProvider` 装饰器。
+- **工具与 LSP**：`ToolRegistry` 缓存排序后的 spec 快照与 token 估算（`spec_bundle` / `is_parallel_safe`）；连续 parallel-safe 工具用 `Semaphore(2..16)` + `tokio::spawn` 真并发并按原顺序收结果；`read` / `glob` / `grep` / `apply_patch` 与 `write` / `edit` / `revert` / `office_create` / `office_edit` 的完整临界区（锁 + 读 + 账本 + 写）都在 `spawn_blocking`（删除 `acquire_workspace_lock_async`）；`ignore` walker 尊重 `.gitignore`；`grep` ≤8 线程确定性合并；`read` 64KiB 流式 SHA-256 / UTF-8 校验 / 窗口行；LSP 保留 `publishDiagnostics.version`（版本匹配 clean 批次 ≤`min(quiet,200ms)` 快速 settle）、探测缓存 60s、Runner 代际后台 worker 与下一模型请求重叠。
+- **搜索 / Trace / RPC / UI / 门禁**：`tea-search` postings 改 `Vec<u32>` 去重排序、manifest v1→v2 自动重建、`SegmentStamp` 指纹缓存、候选为空跳过 `flatten_docs`、单字符 token 在全部选中源已索引且新鲜时走索引候选（`w:<c>` + 含该字符的 `b:` bigram，不触发 sync），否则回退 `scan_search`；RPC 长驻 `SessionSearch` + 后台 `spawn_blocking` 搜索；`tea-trace` 导出 `TraceSearchQuery`（零分配 + memchr 锚点）；native 按 `(path,len,mtime_ms)` 跳过未变化 trace 重读、编辑器缓存改 16 项按文件 LRU 池；`docs/perf/budgets.json` 收紧为 `max(0.75, 3×median)` / `max(1, 2.5×p90)` 且 `perf.yml` 增加 PR 触发。
+- **验证**：`cargo check --offline --locked --workspace --all-targets` exit 0；`cargo clippy --workspace --all-targets --offline --locked -- -D warnings` exit 0；改动文件 `rustfmt --check` exit 0；`cargo test --all-targets --no-fail-fast` 四批合计 **2261 passed / 0 failed / 18 ignored**（核心批 1236 / CLI 136 / native 317+13 ignored / 其余 crate 572+1 ignored）；`cargo xtask docs-check` PASS 7/7；`cargo xtask license-check` PASS。**未运行** perf-check / release 基准对比 / 付费模型 A/B；剩余暂缓项见审计记录 §9、§12.4。
+
+## 两轮审计的修复（2026-12-31）
+
+只改 Rust 代码。每个问题先有能复现的测试，再修复。
+
+### 第一批：安全
+
+- **Windows 命令审批**（`tea-policy`）：命令同时按 `cmd.exe` 与 POSIX shell 两种规则拆分，任何一种读法有风险就询问。此前 `rg 'x & del …'`、工作区里的 `git.bat`、`%VAR%` 等可以零询问执行。只读命令改为参数白名单，`cargo --config …`、`git diff --no-index`、`git log -L…:.env`、指向密钥文件的链接、8.3 短名、`D:file` 都会询问。
+- **递归搜索**：`rg` / `grep -r` 用 `ignore`（rg 自身的库）算出实际会读的文件，其中有密钥文件就询问；内置 `grep` 工具跳过这些文件并列出名字。
+- **授权时长**：会运行仓库代码的命令最多允许到本会话结束。`approval_request` 与 `get_state.pending_approvals` 新增 `persistable`（缺省 `true`）；事件 `policy/decision`、`approval/decided` 带同名字段。
+- **启动程序**（`tea_runner::launch`）：shell、verify、hooks、MCP、LSP、DAP、worktree 检查与审计插件统一从这里启动。Windows 上带引号的命令行不再丢引号，`npx` 等 `.cmd` 可以用裸名启动，打开网址不再经过 `cmd /C start`。
+- **并发写配置**（`tea_config::ConfigLock`）：授权、工作区信任、MCP、电脑操作与插件启用状态的「读—改—写」加跨进程锁，撤销的授权不会被另一个会话写回来。
+
+### 第二批：自动执行与注入防护
+
+- **语言服务器**（`tea-lsp`）：rust-analyzer 只在受信任的工作区启动，并关闭 `build.rs`、过程宏与 `cargo check`；写 `rust-toolchain.toml`、`.cargo/config.toml`、`rust-project.json` 前先询问。诊断改为逐个文件拉取，不再把项目加载期间的空结果当作「没有错误」，修好后也不再重报旧错误。
+- **子进程环境**（`tea_runner::env`）：调试适配器与被调试程序只拿到基线环境变量，看不到 API Key。钩子与 npm 的 `.cmd` 先在 `PATH` 中找程序，不会先运行工作区里的同名文件。
+- **钩子**（`tea-core::hooks`）：事件以 JSON 写入标准输入，字段名同 Claude Code，从 Claude Code 导入的钩子可以读到参数。Windows 上，工具参数与网页内容不能再通过 `%TEA_TOOL_ARGS%`、`%TEA_TOOL_PREVIEW%` 变成命令。参数超过环境变量上限时，此前钩子会启动失败并放行；现在用到该变量的 `pre_tool` 钩子会阻止调用。
+- **超时**（`tea_tools::child`）：shell、verify 与钩子超时或取消时，连同它们启动的子进程一起结束；命令留下后台进程时，已有的输出不再丢失。
+- **不可信内容**（`tea-core::taint`）：命令、后台任务、验证与调试的输出也检查疑似指令，失败的结果同样检查；子代理读过不可信内容后，父会话一并进入 taint 状态。`plugin_market` 与 `computer_act` 归入有副作用的工具。
+- **子代理改动的文件**：传回父会话，因此会触发验证，也能撤销。
+- **授权范围**（`tea-core::tool_policy`）：`web_fetch` 按站点授权，跳转到其他站点时不自动跟随；`plugin_market` 的授权只覆盖浏览，安装、启用、移除每次都询问。此前记住的整工具授权不再生效。
+
+### 第三批：结果可信
+
+- **程序改动的文件**（`tea-core`）：此前 `shell`、后台任务与 MCP 工具改的文件不会触发验证。现在调用前后对比工作区，发 `workspace/changed`（`call_id`、`tool`、`files[{path, change, after?}]` 最多 200 个、`total`、`from_git`），源码改动与 `write`/`edit` 一样需要验证。锁文件、数据输出和 git 切换版本带来的改动（`from_git: true`）不算；遍历工作区超过 1 秒时跳过这项检测。
+- **验证结果**（`tea-core`）：此前模型自选命令的 `verify(commands=[...])` 可以顶替项目自带的检查。现在 `verify/result` 带 `project` 字段（true 表示跑了项目自带的检查），只有它决定 `turn/ended.verified`。检查通过后又改了文件，结果作废，回合末重新检查。自动验证超时后不再启动第二次。
+- **循环保护**（`tea-core`）：完全相同的调用从第 3 次起返回提醒，第 5 次起拦截。只在没有任何变化时累计：编辑、改了文件的程序或新的结果都会重新计数。`computer_act` 与 `job wait` 不计。
+- **压缩**（`tea-context`）：一个会话只有一个 checkpoint，之后的压缩更新它，不再新增；正在处理的请求原样保留，记录的失败保留到解决为止。服务商以请求过长拒绝时，同一请求最多压缩重试 3 次，必要时截短最近消息中过长的工具结果（`context/compacted` 用 `shortened_results` 报告条数）。自动压缩的结果不会变小时跳过。压缩后或模型用 `context` 删掉消息后，重读文件返回正文，不再是 `[unchanged]`。
+- **命令输出**（`tea-tools`）：此前只保留开头 128 KiB。现在 `shell`、后台任务与 `verify` 的每个输出流保留开头和结尾（每流 2 MiB，给模型 12,000 字符）。超时的命令或检查仍显示已打印的内容；`verify` 把失败的检查排在前面；`te agents merge` 的检查输出同样保留两端。
+- **撤销 AI 改动**（`tea-rpc`/`tea-native`，`change_revert`）：撤销回到本会话 AI 第一次改该文件之前的状态，改过多次也一样；AI 改动列表把同一文件的多次编辑显示为一项。文件里还有不是 AI 做的改动时拒绝撤销（错误数据 `code: "other_changes"`），`force: true` 强制撤销；桌面端会先询问，编辑器里该文件有未保存文字时也会询问。被替换的版本总是在 `.tea/artifacts/` 留一份（响应字段 `existed`、`new_artifact`、`other_changes`）。`file/changed` 新增 `after` 与 `original: {handle, existed}`（撤销要恢复的内容）。
+- **隔离任务与 Agent**（`tea-orchestrator`/`tea-agents`）：Diff 与 Apply 包含新文件、二进制文件和 agent 的提交；工作区是仓库子文件夹时 Apply 也能用，任务与 `te agents spawn` 的 Agent 在 worktree 的同一子文件夹中工作。查看 Diff 不再改动 agent 的 git index。清理任务时，worktree 有未提交文件或其他分支没有的提交就拒绝，`--force` 强制清理（桌面端按钮变为「放弃更改」）；清理 Agent 时仍保留未合并的分支，只有提交不在任何分支上才拒绝。在另一窗口或终端暂停、取消或 `cleanup --force`，约 1 秒内停掉运行中的 agent；`te task cancel` / `pause` 对运行中的任务同样有效。第二个窗口不再改动第一个窗口中运行任务的状态，暂停的任务保留输入。只有本机派发的任务会自动启动，随克隆仓库带来的 `.tea/orchestrator.json` 排队任务保持 queued 并在 `error` 中说明。任务的 `session/created` 带 `prompt`，任务报告也列出程序改动的文件。
+- **服务商档案**（`tea-host`）：保存一个档案只改它自己。本账户解不开的密钥和新版本写入的条目留在 `providers_config.json`；同时保存不再互相丢失（`ConfigLock`）。
+- **文档**：`docs/HELP.md` 中步骤超时的默认值更正为 300 秒（桌面端与 CLI 相同）。
+
+### 第四批：模型接口、文件编码与新建文件
+
+- **Anthropic**（`tea-llm`）：默认模型改为 `claude-sonnet-5-6`（`claude-sonnet-4-5` 已于 2026-11-30 停用）。按模型名判断是哪一代，再决定 `thinking`、`temperature`、输出上限与上下文窗口；Claude 4.6 及以后的窗口按 1M 计算（此前 200K），自动压缩因此更晚触发。每段思考（含加密的）单独保存并按原顺序传回。压缩后服务商拒绝旧的思考段时，去掉它们重发一次。停在思考阶段的回复（被停止或截断）不再让之后的每次请求都被拒绝。
+- **OpenAI 兼容接口**（`tea-llm`）：没有 `index` 或 `index` 重复的并行工具调用不再拼成一个。服务商拒绝 `temperature` 或 `max_tokens` 时，去掉前者、把后者改名为 `max_completion_tokens` 重发一次，并按模型记住。能认出更多服务商的「内容过长」报错。
+- **超时**：连续 10 分钟没有收到数据才算模型请求超时，不再限制总时长。`compaction_llm = true` 时，写摘要超时不再结束回合。对话用过工具后，「旁问」在 Anthropic 接口也能用。
+- **文件编码**（`tea-context::text_file`）：Tea 新建的文件是 UTF-8。GBK、GB18030、UTF-16 和 UTF-32（有无 BOM 都行）、Big5、Shift_JIS、EBCDIC 等已有文件自动识别，能读、能搜、能改，保存时保持原编码和 BOM。`read` / `write` 新增可选参数 `encoding`，可以点名约 200 种编码，包括 DOS 代码页和各国的 EBCDIC。搜索跳过的文件会列出来。桌面端编辑器、搜索、审批预览、撤销、Diff 与语言服务器同样支持。新依赖：`encoding_rs`、`chardetng`。
+- **规则、技能与记忆文件的编码**：不是 UTF-8 的 `AGENTS.md`、`CLAUDE.md`、`SKILL.md`、`.tea/MEMORY.md`（如 Windows PowerShell 用 `>` 写出的 UTF-16）此前被忽略且没有提示，现在照常生效。`memory` 工具与桌面端的记忆编辑框不再用空内容覆盖读不出来的记忆；写 `.git/info/exclude` 时保留其中原有的内容。
+- **撤销**（`tea-tools`）：`office_create` 覆盖已有的 Word、Excel、PPT 文件时按原始字节备份，可以撤销。`revert` 能恢复被 `apply_patch` 删除或移走的文件（此前在 Windows 上总是失败）。
+- **新建文件的规则**（`tea-layout`，默认仍是 `enforce`）：不再使用固定白名单，改为对照项目现有的文件夹和文件名，见 `docs/HELP.md` §3。你在消息里点名的文件放行；没有 `.tea/layout.toml` 时，模型第二次提交同一调用也放行并注明。`shell`、`verify`、`run_code` 与 MCP 工具新建的文件事后检查；`layout/suspicious` 带 `path`、`rule`、`suggestion`。`te layout show --json` 去掉 `src_fallback`、`declared_root_dirs`、`existing_root_dirs`，新增 `allow_root_dirs` 与 `problem`。`.tea/layout.toml` 写错或工作区未信任时，`te` 启动时警告，桌面端的“工作区信任”设置页会列出，拒绝的理由里也说明原因（此前没有提示）。
+- **电脑操作**（`tea-cua`，仅 Windows）：截图只含窗口内容，大窗口先缩小到模型能原样看到的尺寸，点击时换算回窗口。`te cua` 的坐标与窗口尺寸同样以截图为准。
+
+### 第六批：复审与多个 agent 同时工作
+
+- **写入**（`tea-tools` / `tea-core::dispatch`）：等锁时超时的写入不会在之后落盘；已经开始写的返回真实结果。旧行数超过文件总行数的补丁正常报错，不再影响后续写入。`apply_patch` 移动文件时保留权限和编码。
+- **撤销**（`tea-tools` / `tea-rpc` / `tea-native`）：切换 Git 版本后撤销旧的 AI 编辑会先询问。撤销改编码后能正常读取。点撤销之后输入的文字不会丢失。
+- **验证**（`tea-core` / `tea-policy`）：`verify` 里的命令改了源码，要重新检查。`git mv`、`git rm`、`git clean` 和提交钩子改的文件算作编辑。
+- **桌面编辑器**（`tea-native`）：文件在外部变长、超出显示上限时拒绝保存，不再截断。
+- **其他**：写明完整路径的文件不受命名规则限制；超过 64 MiB 的带 BOM 的 UTF-8 文件可以读取。
+- **多个 agent 同时工作**：`te agents merge` 可以同时运行，同一仓库会自动排队，每个都在前一个的结果上合并和检查；检查期间主分支有新提交时拒绝合并。新增 `te agents merge --all`：依次合并当前仓库所有已完成的 agent，先列出被多个 agent 改过的文件；有冲突的交回该 agent 解决（`--no-hand-back` 只报告），其余继续。给 agent 发消息后如果它在会话副本里继续，worktree 现在跟着副本走。`memory` 工具和桌面编辑器也使用跨进程文件锁；桌面端保存记忆时，不再覆盖 agent 新加的内容。
+
+### 第五批：主循环与桌面端
+
+- **回合**（`tea-core`）：连续三次被截断才终止任务。模型返回空内容时提醒一次，再次为空则报错 `empty_reply`。文件里原有的 `# noqa` 等标记、`127.0.0.1:8080` 这类地址不再触发检查。拒绝自动验证后不再追问。`verify` 指定的 `timeout_secs` 可以超过步骤超时。
+- **`context` 工具**（`tea-tools`）：不能删除或改写正在处理的请求。
+- **立即压缩**（`tea-rpc` / `tea-native`）：在后台执行，期间可以停止，审批和其他命令照常响应。
+- **桌面端**（`tea-native`）：找不到预设的系统字体时不再崩溃，改用自带字体；Windows 不在 C 盘时也能找到系统字体。在技能或插件里搜索后安装一项，列表保持搜索结果。切换会话再切回来，审批框保留风险等级与改动对比。命令改过的文件列入「AI 改动」，注明无法撤销。
+- **钩子**（`tea-core::hooks`）：从 Claude Code 导入的钩子带 `claude_code = true`，收到 Claude Code 的事件名、工具名与参数名（如 `Bash`、`file_path`）。用户自己写的钩子不变。
+- **代码整理**（`tea-core::kernel`）：约 1,500 行的主循环函数拆成开场、模型回复、工具步骤、收尾检查、自动验证与诊断六个模块（`kernel/turn.rs`、`model_reply.rs`、`tool_step.rs`、`finish.rs`、`auto_verify.rs`、`diagnostics.rs`）；事件与行为不变。

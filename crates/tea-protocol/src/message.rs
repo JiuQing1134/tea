@@ -38,6 +38,10 @@ pub enum Block {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         signature: Option<String>,
     },
+    /// Thinking that only the provider can read. It wants it back unchanged.
+    RedactedReasoning {
+        data: String,
+    },
     ToolCall {
         id: String,
         name: String,

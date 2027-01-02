@@ -39,15 +39,40 @@ struct EditorRenderCache {
     galley: Option<Arc<EditorGalleyEntry>>,
 }
 
-fn editor_render_cache(ctx: &egui::Context) -> Arc<Mutex<EditorRenderCache>> {
-    ctx.data_mut(|d| d.get_temp_mut_or_default::<Arc<Mutex<EditorRenderCache>>>(egui::Id::new("tea-editor-render-cache")).clone())
+#[derive(Default, Clone)]
+struct EditorCachePool {
+    /// Bounded LRU list (most recently used last); keeps per-file caches from
+    /// accumulating forever in egui temp data as tabs are opened.
+    entries: Vec<(String, Arc<Mutex<EditorRenderCache>>)>,
+}
+
+const EDITOR_CACHE_POOL_CAP: usize = 16;
+
+fn editor_render_cache(ctx: &egui::Context, path: &str) -> Arc<Mutex<EditorRenderCache>> {
+    // Per-file cache: split panes or tab switches must not evict one another's
+    // highlighted galley and line stats.
+    ctx.data_mut(|d| {
+        let pool = d.get_temp_mut_or_default::<EditorCachePool>(egui::Id::new("tea-editor-render-cache-pool"));
+        if let Some(pos) = pool.entries.iter().position(|(key, _)| key == path) {
+            let entry = pool.entries.remove(pos);
+            let cache = entry.1.clone();
+            pool.entries.push(entry);
+            return cache;
+        }
+        let cache = Arc::new(Mutex::new(EditorRenderCache::default()));
+        pool.entries.push((path.to_string(), cache.clone()));
+        if pool.entries.len() > EDITOR_CACHE_POOL_CAP {
+            pool.entries.remove(0);
+        }
+        cache
+    })
 }
 
 /// `(line_count, max_line_chars)` for `text` with the same semantics as
 /// `text.lines().count().max(1)` / `text.lines().map(chars().count()).max().unwrap_or(0)`,
 /// memoized on exact text equality (byte comparison — no false cache hits on edits).
-fn editor_stats_cached(ctx: &egui::Context, text: &str) -> (usize, usize) {
-    let cache = editor_render_cache(ctx);
+fn editor_stats_cached(ctx: &egui::Context, path: &str, text: &str) -> (usize, usize) {
+    let cache = editor_render_cache(ctx, path);
     if let Ok(guard) = cache.lock() {
         if let Some(hit) = guard.stats.as_ref() {
             if hit.text.as_bytes() == text.as_bytes() {
@@ -285,7 +310,7 @@ pub fn draw_editor_for(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui:
     let font = FontId::monospace(12.5);
     let row_h = body_ui.fonts_mut(|f| f.row_height(&font));
     let scroll = buf.jump.take().map(|(line, _)| ((line.saturating_sub(4)) as f32 * row_h).max(0.0));
-    let (line_count, max_line_chars) = editor_stats_cached(ctx, &buf.content);
+    let (line_count, max_line_chars) = editor_stats_cached(ctx, &path, &buf.content);
     let content_w = (max_line_chars as f32 * 7.6 + 60.0).max(body.width() - 20.0);
     let read_only = buf.truncated;
     let mut changed = false;
@@ -361,7 +386,7 @@ pub fn draw_editor_for(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui:
             let font_clone = font.clone();
             let path_for_syntax = path.clone();
             let editor_pal_hash = crate::ui::palette_hash(pal);
-            let editor_cache = editor_render_cache(ctx);
+            let editor_cache = editor_render_cache(ctx, &path_for_syntax);
             let mut layouter = move |ui: &Ui, s: &dyn egui::TextBuffer, wrap: f32| {
                 editor_layout_cached(ui, &editor_cache, &path_for_syntax, s.as_str(), &font_clone, pal, editor_pal_hash, wrap)
             };
@@ -575,4 +600,24 @@ fn draw_office(ui: &mut Ui, pal: &crate::theme::Palette, rect: Rect, view: &Valu
         });
     });
     let _ = Btn::Ghost;
+}
+
+#[cfg(test)]
+mod editor_cache_tests {
+    use super::*;
+
+    #[test]
+    fn two_file_paths_have_distinct_persistent_editor_caches() {
+        let ctx = egui::Context::default();
+        let a1 = editor_render_cache(&ctx, "src/a.rs");
+        let b1 = editor_render_cache(&ctx, "src/b.rs");
+        let a2 = editor_render_cache(&ctx, "src/a.rs");
+        assert!(Arc::ptr_eq(&a1, &a2), "re-fetching same path must find its own cache");
+        assert!(!Arc::ptr_eq(&a1, &b1), "different files must not share one eviction slot");
+        for i in 0..EDITOR_CACHE_POOL_CAP {
+            let _ = editor_render_cache(&ctx, &format!("src/extra_{i}.rs"));
+        }
+        let a3 = editor_render_cache(&ctx, "src/a.rs");
+        assert!(!Arc::ptr_eq(&a1, &a3), "oldest cache must be evicted once pool exceeds cap");
+    }
 }

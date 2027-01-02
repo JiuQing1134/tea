@@ -99,6 +99,11 @@ impl AgentStatus {
             AgentStatus::Unknown => "Unknown",
         }
     }
+    /// It is at work, or waits for the user in the middle of it.
+    pub fn is_occupied(self) -> bool {
+        self.is_busy() || matches!(self, AgentStatus::WaitingApproval | AgentStatus::WaitingInput)
+    }
+
     pub fn is_busy(self) -> bool {
         matches!(self, AgentStatus::Working)
     }

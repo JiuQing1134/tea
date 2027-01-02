@@ -372,6 +372,49 @@ fn init_git_repo(dir: &Path) {
     assert!(git_ok(dir, &["commit", "-m", "init"]));
 }
 
+/// The user has opened `packages/app`, not the whole repository.
+#[test]
+fn an_isolated_agent_works_in_the_folder_that_was_opened() {
+    let _guard = lock();
+    let (root, repo) = tmp("wt-subfolder");
+    init_git_repo(&repo);
+    let ws = repo.join("packages").join("app");
+    std::fs::create_dir_all(&ws).unwrap();
+    let paths = AgentPaths::for_root(&root).with_bins(Some(fake_claude()), None);
+    std::fs::create_dir_all(&paths.claude_home).unwrap();
+    std::env::set_var("TEA_FAKE_CLAUDE_DIR", &paths.claude_home);
+    std::env::set_var("TEA_FAKE_CLAUDE_TURN_MS", "150");
+    std::env::remove_var("TEA_FAKE_CLAUDE_TOOL_PATH");
+    std::env::remove_var("TEA_AGENT_ISOLATE");
+
+    let mut hub = Hub::new(paths);
+    let spawned = hub
+        .spawn(SpawnRequest {
+            provider: Provider::Claude,
+            agent_id: None,
+            cwd: ws.to_string_lossy().to_string(),
+            prompt: "edit the app".into(),
+            model: None,
+            permission: Some("plan".into()),
+            isolate: None,
+        })
+        .unwrap();
+    let wt = spawned.worktree.clone().expect("a git repo spawn gets an isolated worktree");
+    std::thread::sleep(Duration::from_millis(260));
+    let snap = hub.refresh();
+    let agent = snap.agents.iter().find(|x| x.key == spawned.key).expect("the agent is listed");
+    let works_in = Path::new(agent.workspace.as_deref().unwrap()).canonicalize().unwrap();
+    assert_eq!(works_in, Path::new(&wt.path).join("packages").join("app").canonicalize().unwrap());
+
+    // The worktree is still the whole repository, for the diff as well as for cleaning up.
+    std::fs::write(works_in.join("main.txt"), "app\n").unwrap();
+    let diff = hub.agent_diff(&spawned.key).unwrap();
+    assert!(diff.contains("packages/app/main.txt"), "{diff}");
+    hub.agent_cleanup(&spawned.key, true).unwrap();
+    assert!(!Path::new(&wt.path).exists());
+    std::env::remove_var("TEA_FAKE_CLAUDE_DIR");
+}
+
 #[test]
 fn hub_isolates_agents_in_worktrees_and_merges_with_ci() {
     let _guard = lock();

@@ -243,7 +243,7 @@ impl Default for UiSettings {
             model: String::new(),
             base_url: String::new(),
             policy_mode: "workspace-write".into(),
-            plan_first: true,
+            plan_first: false,
             verify_gate: true,
             ptc: false,
             layout_mode: String::new(),

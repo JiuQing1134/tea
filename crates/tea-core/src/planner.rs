@@ -4,13 +4,13 @@
 //! When the planner call fails or returns invalid JSON the turn continues with
 //! a `plan/fallback` event (never silently blocks).
 
-use crate::trace::{CallRole, TraceResponse, TraceSource, TraceTarget};
-use futures_util::StreamExt;
+use crate::aux_model::Question;
+use crate::trace::{CallRole, TraceTarget};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::Duration;
-use tea_llm::provider::{ModelRequest, Provider, StreamEvent};
-use tea_protocol::{FinishReason, Message, Usage};
+use tea_llm::provider::Provider;
+use tea_protocol::Message;
 use tokio_util::sync::CancellationToken;
 
 pub const PLANNER_SYSTEM_PROMPT: &str = "You are the planner role of a coding/office agent harness. \
@@ -135,71 +135,41 @@ impl Planner {
     /// emits `plan/fallback` — or, for cancellation, ends the turn as
     /// cancelled — and never fails the turn because of the planner).
     pub async fn plan_with_timeout(&self, task: &str, cancel: CancellationToken, timeout: Duration) -> Result<Plan, String> {
-        let req = ModelRequest {
-            model: self.model.clone(),
+        self.plan_with_timeout_metered(task, cancel, timeout, None).await
+    }
+
+    /// Like `plan_with_timeout`, additionally delivering provider-reported
+    /// usage merged per request (Anthropic split input/output reports count as
+    /// ONE model request). Flush happens once via RAII even on parse failure,
+    /// timeout or cancellation so partial billed usage is not lost.
+    pub async fn plan_with_timeout_metered(
+        &self,
+        task: &str,
+        cancel: CancellationToken,
+        timeout: Duration,
+        on_usage: Option<crate::usage::UsageCallback>,
+    ) -> Result<Plan, String> {
+        let question = Question {
+            who: "planner",
+            model: &self.model,
             messages: vec![Message::system(PLANNER_SYSTEM_PROMPT), Message::user(format!("TASK:\n{task}\n\nReturn the JSON plan now."))],
-            tools: Vec::new(),
-            max_output_tokens: Some(700),
-            temperature: Some(0.0),
-            reasoning_effort: None,
+            temperature: 0.0,
+            effort: None,
+            max_tokens: Some(2048),
+            trace: self.trace.as_ref().map(|(target, user_input)| (target, CallRole::Planner, user_input.as_str())),
+            on_usage,
         };
-        let stream_cancel = cancel.clone();
-        let trace = self.trace.clone();
-        let work = async move {
-            let mut stream = self.provider.stream(req.clone(), stream_cancel.clone()).await.map_err(|e| format!("planner model call failed: {e}"))?;
-            let mut text = String::new();
-            let mut reasoning = String::new();
-            let mut reasoning_signature: Option<String> = None;
-            let mut usage: Option<Usage> = None;
-            let mut finish_reason: Option<FinishReason> = None;
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = stream_cancel.cancelled() => return Err("planner cancelled".to_string()),
-                    item = stream.next() => match item {
-                        Some(Ok(StreamEvent::TextDelta { text: t })) => text.push_str(&t),
-                        Some(Ok(StreamEvent::ReasoningDelta { text: t })) => reasoning.push_str(&t),
-                        Some(Ok(StreamEvent::ReasoningSignature { signature })) => match &mut reasoning_signature {
-                            Some(sig) => sig.push_str(&signature),
-                            None => reasoning_signature = Some(signature),
-                        },
-                        Some(Ok(StreamEvent::Usage { usage: u })) => usage = Some(u),
-                        Some(Ok(StreamEvent::Finish { reason, .. })) => finish_reason = Some(reason),
-                        Some(Ok(_)) => {}
-                        Some(Err(e)) => return Err(format!("planner stream failed: {e}")),
-                        None => break,
-                    },
-                }
-            }
-            if let Some((target, user_input)) = &trace {
-                let response = TraceResponse {
-                    text: text.clone(),
-                    reasoning: if reasoning.is_empty() { None } else { Some(reasoning) },
-                    reasoning_signature,
-                    tool_calls: Vec::new(),
-                    finish_reason: finish_reason.map(crate::trace::finish_reason_key),
-                    usage: usage.as_ref().map(crate::trace::usage_view),
-                    tool_results: Vec::new(),
-                };
-                crate::trace::record_if_enabled(Some(target), TraceSource::Tea, CallRole::Planner, None, Some(user_input), &req, &response);
-            }
-            parse_plan(&text)
-        };
-        tokio::select! {
-            biased;
-            _ = cancel.cancelled() => Err("planner cancelled".to_string()),
-            res = tokio::time::timeout(timeout, work) => match res {
-                Ok(r) => r,
-                Err(_) => Err(format!("planner timed out after {:.1}s", timeout.as_secs_f32())),
-            },
-        }
+        parse_plan(&question.ask_within(timeout, self.provider.as_ref(), &cancel).await?)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::StreamExt;
     use tea_llm::mock::MockProvider;
+    use tea_llm::provider::{ModelRequest, StreamEvent};
+    use tea_protocol::FinishReason;
 
     #[test]
     fn parses_plan_and_requires_done_criteria() {
@@ -238,6 +208,50 @@ mod tests {
         let err = planner.plan_with_timeout("do it", CancellationToken::new(), Duration::from_millis(40)).await.unwrap_err();
         assert!(err.contains("timed out"), "{err}");
         assert!(started.elapsed() < Duration::from_secs(2), "timeout must fire promptly");
+    }
+
+    struct UsageThenStallProvider;
+
+    #[async_trait::async_trait]
+    impl Provider for UsageThenStallProvider {
+        async fn stream(&self, _req: ModelRequest, _cancel: CancellationToken) -> Result<tea_llm::provider::EventStream, tea_llm::provider::LlmError> {
+            let first = vec![Ok(StreamEvent::Usage {
+                usage: tea_protocol::Usage { input_tokens: 12, output_tokens: 0, cache_read_tokens: 3, cache_creation_tokens: 1 },
+            })];
+            Ok(Box::pin(futures_util::stream::iter(first).chain(futures_util::stream::pending())))
+        }
+    }
+
+    #[tokio::test]
+    async fn planner_split_usage_merges_to_one_report_and_timeout_keeps_partial() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = seen.clone();
+        let hook: crate::usage::UsageCallback = Arc::new(move |u| sink.lock().unwrap().push(u.clone()));
+        let script = vec![
+            StreamEvent::Usage { usage: tea_protocol::Usage { input_tokens: 12, output_tokens: 0, cache_read_tokens: 3, cache_creation_tokens: 1 } },
+            StreamEvent::Usage { usage: tea_protocol::Usage { input_tokens: 0, output_tokens: 7, cache_read_tokens: 0, cache_creation_tokens: 0 } },
+            StreamEvent::text(r#"{"goal":"g","done_criteria":["tests pass"],"steps":["s1"]}"#),
+            StreamEvent::finish(FinishReason::Stop),
+        ];
+        let provider: Arc<dyn Provider> = Arc::new(MockProvider::new(vec![script]));
+        let planner = Planner::new(provider, "mock");
+        planner.plan_with_timeout_metered("do it", CancellationToken::new(), Duration::from_secs(2), Some(hook.clone())).await.unwrap();
+        assert_eq!(
+            seen.lock().unwrap().as_slice(),
+            &[tea_protocol::Usage { input_tokens: 12, output_tokens: 7, cache_read_tokens: 3, cache_creation_tokens: 1 }],
+            "Anthropic input+output split must emit ONE merged usage report"
+        );
+
+        seen.lock().unwrap().clear();
+        let staller: Arc<dyn Provider> = Arc::new(UsageThenStallProvider);
+        let planner2 = Planner::new(staller, "mock");
+        let err = planner2.plan_with_timeout_metered("do it", CancellationToken::new(), Duration::from_millis(40), Some(hook)).await.unwrap_err();
+        assert!(err.contains("timed out"), "{err}");
+        assert_eq!(
+            seen.lock().unwrap().as_slice(),
+            &[tea_protocol::Usage { input_tokens: 12, output_tokens: 0, cache_read_tokens: 3, cache_creation_tokens: 1 }],
+            "timeout dropping future must flush observed partial usage once"
+        );
     }
 
     #[tokio::test]

@@ -4,36 +4,32 @@
 //!
 //! Design:
 //! - A supervisor task owns the child process, reads stdout/stderr into bounded
-//!   in-memory buffers (128 KiB per stream; the rest is drained and counted),
-//!   enforces the job timeout and cancellation, and publishes state through a
-//!   `watch` channel.
+//!   in-memory buffers (the beginning and the end of each stream, see
+//!   [`crate::output`]), enforces the job timeout and cancellation, and
+//!   publishes state through a `watch` channel.
 //! - The child stays inside its OS sandbox (Windows Job Object); `kill` and
 //!   timeout terminate the whole process tree. Killing is flagged first so the
 //!   final status is `killed`, not `exited`.
 //! - Output is memory-only, redacted (`redact_secrets`) and CR-collapsed when
 //!   read; large `output`/`wait` responses are truncated inline and spilled to
-//!   an artifact handle.
+//!   the job's artifact handle, which always holds the latest output.
 //! - Jobs live in the session's `ToolCtx.jobs` registry (shared across turns
 //!   of one RPC session); they are not persisted across process restarts.
 
 use crate::artifact::ArtifactStore;
+use crate::output::{HeadTail, Printed, Shown, MAX_CAPTURE_PER_STREAM};
 use crate::sandbox::ProcessSandbox;
 use crate::tool::*;
-use crate::truncate::{collapse_carriage_returns, truncate_middle};
 use async_trait::async_trait;
 use serde_json::json;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tea_protocol::{redact_secrets, ToolCall, ToolResult, ToolSpec, ToolStatus};
+use tea_protocol::{ToolCall, ToolResult, ToolSpec, ToolStatus};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::{watch, Notify};
 use tokio_util::sync::CancellationToken;
 
-pub const MAX_INLINE_CHARS: usize = 12_000;
-/// Captured bytes kept per stream (stdout / stderr); further output is drained
-/// and counted but not stored.
-pub const MAX_CAPTURE_PER_STREAM: usize = 128 * 1024;
 pub const DEFAULT_BG_TIMEOUT_MS: u64 = 600_000;
 pub const MAX_BG_TIMEOUT_MS: u64 = 3_600_000;
 const MAX_WAIT_MS: u64 = 300_000;
@@ -70,21 +66,18 @@ pub struct JobState {
     pub duration_ms: Option<u64>,
 }
 
-#[derive(Default)]
+/// Decoded output, and how many bytes it had before decoding.
 struct JobOutput {
-    stdout: String,
-    stderr: String,
+    stdout: HeadTail,
+    stderr: HeadTail,
     stdout_bytes: usize,
     stderr_bytes: usize,
-    truncated: bool,
 }
 
-pub struct OutputSnapshot {
-    pub stdout: String,
-    pub stderr: String,
-    pub truncated: bool,
-    pub stdout_bytes: usize,
-    pub stderr_bytes: usize,
+impl Default for JobOutput {
+    fn default() -> Self {
+        Self { stdout: HeadTail::new(MAX_CAPTURE_PER_STREAM), stderr: HeadTail::new(MAX_CAPTURE_PER_STREAM), stdout_bytes: 0, stderr_bytes: 0 }
+    }
 }
 
 pub struct JobHandle {
@@ -95,6 +88,9 @@ pub struct JobHandle {
     pub started: Instant,
     state_rx: watch::Receiver<JobState>,
     output: Arc<Mutex<JobOutput>>,
+    /// Where output goes that is too long to show. A job can be asked for its
+    /// output many times; each time replaces what was saved before.
+    artifact: String,
     sandbox: Arc<ProcessSandbox>,
     killed: Arc<AtomicBool>,
     kill_notify: Arc<Notify>,
@@ -105,19 +101,18 @@ impl JobHandle {
         self.state_rx.borrow().clone()
     }
 
-    /// Redacted, CR-collapsed snapshot of captured output so far.
-    pub fn snapshot_output(&self) -> OutputSnapshot {
-        let (stdout, stderr, truncated, stdout_bytes, stderr_bytes) = {
+    /// What the job has printed so far.
+    pub fn printed(&self) -> Printed {
+        let (stdout, stderr, bytes) = {
             let o = self.output.lock().unwrap_or_else(|e| e.into_inner());
-            (o.stdout.clone(), o.stderr.clone(), o.truncated, o.stdout_bytes, o.stderr_bytes)
+            (o.stdout.clone(), o.stderr.clone(), (o.stdout_bytes + o.stderr_bytes) as u64)
         };
-        OutputSnapshot {
-            stdout: redact_secrets(&collapse_carriage_returns(&stdout)),
-            stderr: redact_secrets(&collapse_carriage_returns(&stderr)),
-            truncated,
-            stdout_bytes,
-            stderr_bytes,
-        }
+        Printed::new(&stdout, &stderr, bytes, |text| String::from_utf8_lossy(text).into_owned())
+    }
+
+    /// Prepares the output so far for a tool result.
+    pub fn show(&self, printed: &Printed, ctx: &ToolCtx) -> Shown {
+        printed.show(|text| ArtifactStore::new(&ctx.artifact_dir).save_as(&self.artifact, text))
     }
 
     /// Terminate the whole process tree; the supervisor marks the job `killed`.
@@ -178,6 +173,8 @@ impl JobRegistry {
     ) -> Arc<JobHandle> {
         let id = format!("job_{}", self.next_id.fetch_add(1, Ordering::SeqCst) + 1);
         let started = Instant::now();
+        let clock = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+        let artifact = format!("art_{id}_{}_{:x}", std::process::id(), clock.as_nanos());
         let (tx, rx) = watch::channel(JobState { status: JobStatus::Running, exit_code: None, timed_out: false, duration_ms: None });
         let output = Arc::new(Mutex::new(JobOutput::default()));
         let sandbox = Arc::new(sandbox);
@@ -192,6 +189,7 @@ impl JobRegistry {
             started,
             state_rx: rx,
             output: output.clone(),
+            artifact,
             sandbox: sandbox.clone(),
             killed: killed.clone(),
             kill_notify,
@@ -232,7 +230,7 @@ impl JobRegistry {
                 // the direct child.
                 #[cfg(unix)]
                 if let Some(pid) = pid {
-                    kill_process_group(pid);
+                    tea_runner::launch::kill_group(pid);
                 }
                 let _ = child.start_kill();
                 exit_res = Some(child.wait().await);
@@ -280,23 +278,6 @@ impl JobRegistry {
     /// still-running job.
     pub fn remove(&self, id: &str) {
         self.jobs.lock().unwrap_or_else(|e| e.into_inner()).retain(|j| j.id != id);
-    }
-}
-
-/// Send `SIGKILL` to the process group led by `pid` (POSIX). The caller must
-/// ensure the child has not been reaped yet so the pid/pgid cannot have been
-/// recycled.
-#[cfg(unix)]
-fn kill_process_group(pid: u32) {
-    unsafe extern "C" {
-        fn kill(pid: i32, sig: i32) -> i32;
-    }
-    const SIGKILL: i32 = 9;
-    if let Ok(p) = i32::try_from(pid) {
-        // SAFETY: plain libc syscall; killing a non-existent group is a harmless error.
-        unsafe {
-            let _ = kill(-p, SIGKILL);
-        }
     }
 }
 
@@ -675,19 +656,7 @@ fn append_captured(output: &Mutex<JobOutput>, is_stdout: bool, chunk: &str, raw_
         let o = &mut *guard;
         let (text, bytes) = if is_stdout { (&mut o.stdout, &mut o.stdout_bytes) } else { (&mut o.stderr, &mut o.stderr_bytes) };
         *bytes += raw_bytes;
-        if text.len() < MAX_CAPTURE_PER_STREAM {
-            let room = MAX_CAPTURE_PER_STREAM - text.len();
-            let mut take = chunk.len().min(room);
-            while take > 0 && !chunk.is_char_boundary(take) {
-                take -= 1;
-            }
-            text.push_str(&chunk[..take]);
-            if take < chunk.len() {
-                o.truncated = true;
-            }
-        } else {
-            o.truncated = true;
-        }
+        text.push(chunk.as_bytes());
     }
 }
 
@@ -727,43 +696,21 @@ fn truncate_chars(s: &str, max: usize) -> String {
 }
 
 fn render_job(call_id: &str, job: &JobHandle, st: &JobState, note: &str, ctx: &ToolCtx) -> ToolResult {
-    let snap = job.snapshot_output();
     let mut header = format!("{} status={} exit_code={:?} elapsed={}", job.id, st.status.as_str(), st.exit_code, fmt_duration(job.started.elapsed()));
     if !note.is_empty() {
         header.push_str(&format!(" ({note})"));
     }
-    let mut body = String::new();
-    if !snap.stdout.is_empty() {
-        body.push_str(&snap.stdout);
-    }
-    if !snap.stderr.is_empty() {
-        if !body.is_empty() && !body.ends_with('\n') {
-            body.push('\n');
-        }
-        body.push_str("[stderr]\n");
-        body.push_str(&snap.stderr);
-    }
-    if body.trim().is_empty() {
-        body = if st.status.is_running() { "(no output yet)".to_string() } else { "(no output)".to_string() };
-    }
-    let cut = truncate_middle(&body, MAX_INLINE_CHARS);
-    let mut text = cut.text;
-    let mut handle = None;
-    if cut.truncated || snap.truncated {
-        let store = ArtifactStore::new(&ctx.artifact_dir);
-        if let Ok(h) = store.save(&body) {
-            text.push_str(&format!("\n[full captured output saved: handle={h}. Use read_handle to inspect ranges.]"));
-            handle = Some(h);
-        }
-        if snap.truncated {
-            text.push_str("\n[capture limit reached: further output was drained but not stored]");
-        }
-    }
-    let preview = format!("{header}\n{text}");
-    let mut r = ToolResult::ok(call_id, preview);
+    let printed = job.printed();
+    let shown = job.show(&printed, ctx);
+    let text = match printed.is_blank() {
+        true if st.status.is_running() => "(no output yet)",
+        true => "(no output)",
+        false => &shown.text,
+    };
+    let mut r = ToolResult::ok(call_id, format!("{header}\n{text}"));
     r.exit_code = st.exit_code;
-    r.truncated = cut.truncated || snap.truncated;
-    r.stdout_handle = handle;
+    r.truncated = shown.cut;
+    r.stdout_handle = shown.handle;
     match st.status {
         JobStatus::Exited if st.exit_code.is_some() && st.exit_code != Some(0) => {
             r.status = ToolStatus::Error;
@@ -869,6 +816,10 @@ mod tests {
     use std::task::{Context, Poll};
     use tokio::io::ReadBuf;
 
+    pub(super) fn text_of(stream: &HeadTail) -> String {
+        stream.text(|bytes| String::from_utf8(bytes.to_vec()).expect("decoded output is valid UTF-8"))
+    }
+
     /// AsyncRead that yields the preconfigured byte chunks one poll at a time.
     struct ChunkedReader {
         chunks: Vec<Vec<u8>>,
@@ -910,10 +861,9 @@ mod tests {
         let output = Arc::new(Mutex::new(JobOutput::default()));
         read_loop(Some(ChunkedReader::new(chunks)), output.clone(), true).await;
         let o = output.lock().unwrap();
-        assert_eq!(o.stdout, text);
-        assert!(!o.stdout.contains('\u{FFFD}'));
+        assert_eq!(text_of(&o.stdout), text);
         assert_eq!(o.stdout_bytes, text.len());
-        assert!(!o.truncated);
+        assert!(!o.stdout.is_shortened());
     }
 
     #[tokio::test]
@@ -923,7 +873,7 @@ mod tests {
         let output = Arc::new(Mutex::new(JobOutput::default()));
         read_loop(Some(ChunkedReader::new(chunks)), output.clone(), false).await;
         let o = output.lock().unwrap();
-        assert_eq!(o.stderr, "ok中\u{FFFD}");
+        assert_eq!(text_of(&o.stderr), "ok中\u{FFFD}");
         assert_eq!(o.stderr_bytes, "ok中".len() + 2);
     }
 
@@ -935,15 +885,15 @@ mod tests {
         read_loop(Some(ChunkedReader::new(out_chunks)), output.clone(), true).await;
         read_loop(Some(ChunkedReader::new(err_chunks)), output.clone(), false).await;
         let o = output.lock().unwrap();
-        assert_eq!(o.stdout, "标准输出");
-        assert_eq!(o.stderr, "错误输出");
+        assert_eq!(text_of(&o.stdout), "标准输出");
+        assert_eq!(text_of(&o.stderr), "错误输出");
     }
 
     async fn read_stdout_chunks(chunks: Vec<Vec<u8>>) -> (String, usize, bool) {
         let output = Arc::new(Mutex::new(JobOutput::default()));
         read_loop(Some(ChunkedReader::new(chunks)), output.clone(), true).await;
         let o = output.lock().unwrap();
-        (o.stdout.clone(), o.stdout_bytes, o.truncated)
+        (text_of(&o.stdout), o.stdout_bytes, o.stdout.is_shortened())
     }
 
     #[cfg(windows)]
@@ -1008,15 +958,18 @@ mod tests {
     /// raw byte accounting still counts every byte drained.
     #[tokio::test]
     async fn inv_b43_capture_is_bounded_and_byte_accounting_exact() {
-        let data = vec![b'x'; MAX_CAPTURE_PER_STREAM + 1234];
+        let mut data = vec![b'x'; MAX_CAPTURE_PER_STREAM + 1234];
+        data.extend_from_slice(b" the last words");
         let chunks: Vec<Vec<u8>> = data.chunks(4096).map(|c| c.to_vec()).collect();
         let output = Arc::new(Mutex::new(JobOutput::default()));
         read_loop(Some(ChunkedReader::new(chunks)), output.clone(), true).await;
         let o = output.lock().unwrap();
-        assert!(o.truncated, "overflowing the capture buffer must set truncated");
-        assert_eq!(o.stdout.len(), MAX_CAPTURE_PER_STREAM);
+        assert!(o.stdout.is_shortened(), "overflowing the capture buffer must be reported");
+        let text = text_of(&o.stdout);
+        assert!((MAX_CAPTURE_PER_STREAM - 10..MAX_CAPTURE_PER_STREAM + 100).contains(&text.len()), "{}", text.len());
+        assert!(text.ends_with(" the last words"));
         assert_eq!(o.stdout_bytes, data.len(), "raw byte counter counts drained bytes, not retained bytes");
-        assert!(!o.stderr.contains('x'));
+        assert_eq!(text_of(&o.stderr), "");
     }
 
     /// INV-B-43: incremental UTF-8 decoding is split-invariant — feeding any

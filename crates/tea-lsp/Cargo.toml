@@ -6,6 +6,7 @@ license-file.workspace = true
 
 [dependencies]
 tea-runner = { path = "../tea-runner" }
+tea-workspace = { path = "../tea-workspace" }
 tea-protocol = { path = "../tea-protocol" }
 tokio.workspace = true
 serde.workspace = true

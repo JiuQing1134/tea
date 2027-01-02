@@ -53,13 +53,15 @@ pub fn draw(app: &mut NativeApp, ctx: &egui::Context) {
 }
 
 /// Blocking modals, drawn together above every other overlay (after the command palette)
-/// in priority order, lowest → highest: delete-chat confirmation, unsaved-changes
-/// confirmation, then the fail-closed pending prompts (approval / question / consent).
+/// in priority order, lowest → highest: delete-chat confirmation, undo confirmation,
+/// unsaved-changes confirmation, then the fail-closed pending prompts (approval / question
+/// / consent).
 /// All of them live on the top-most `Order::Foreground` layers and are moved to the top
 /// every frame, so nothing (including the palette, menus and the search dropdown) can
 /// cover them.
 pub fn draw_blocking_modals(app: &mut NativeApp, ctx: &egui::Context) {
     draw_delete_session_confirm(app, ctx);
+    super::revert_confirm::draw(app, ctx);
     draw_close_confirm(app, ctx);
     draw_approval_modal(app, ctx);
 }
@@ -268,7 +270,7 @@ fn draw_question(app: &mut NativeApp, ctx: &egui::Context) {
     }
 }
 
-fn overlay_frame(pal: &Palette) -> egui::Frame {
+pub(super) fn overlay_frame(pal: &Palette) -> egui::Frame {
     egui::Frame::new()
         .fill(pal.surface)
         .stroke(Stroke::new(1.0_f32, pal.border))
@@ -353,7 +355,7 @@ fn window_area_id(window_id: &str) -> &str {
 /// clicked.
 pub(crate) fn window_order(window_id: &str) -> egui::Order {
     match window_id {
-        "approval" | "question" | "consent" | "delete-session-confirm" | "close-confirm" => egui::Order::Foreground,
+        "approval" | "question" | "consent" | "delete-session-confirm" | "revert-confirm" | "close-confirm" => egui::Order::Foreground,
         _ => egui::Order::Middle,
     }
 }
@@ -421,7 +423,7 @@ pub(crate) fn window_is_front(app: &NativeApp, ctx: &egui::Context, window_id: &
 
 /// Draggable title row of floating window `id`: title on the left, optional × on the right.
 /// Returns true when the close button was clicked.
-fn window_header(ui: &mut egui::Ui, pal: &Palette, id: &str, title: &str, close_button: bool) -> bool {
+pub(super) fn window_header(ui: &mut egui::Ui, pal: &Palette, id: &str, title: &str, close_button: bool) -> bool {
     let width = ui.available_width().max(40.0);
     let top_left = ui.cursor().min;
     // Register the drag handle BEFORE the row content so the close button (drawn later) wins
@@ -734,18 +736,21 @@ fn draw_approval(app: &mut NativeApp, ctx: &egui::Context) {
                                         });
                                 });
                         }
-                        if !req.rememberable {
+                        let limit = if !req.rememberable {
+                            Some(format!(
+                                "{} {} {}",
+                                t("This request is dynamic, unparseable or sensitive — it can only be"),
+                                t("allowed once"),
+                                t("; a session/always grant will not be remembered.")
+                            ))
+                        } else if !req.persistable {
+                            Some(t("This command runs code from the repository — it can be allowed for this session, but not for good."))
+                        } else {
+                            None
+                        };
+                        if let Some(limit) = limit {
                             ui.add_space(4.0);
-                            ui.label(
-                                RichText::new(format!(
-                                    "{} {} {}",
-                                    t("This request is dynamic, unparseable or sensitive — it can only be"),
-                                    t("allowed once"),
-                                    t("; a session/always grant will not be remembered.")
-                                ))
-                                .size(11.0)
-                                .color(pal.warning),
-                            );
+                            ui.label(RichText::new(limit).size(11.0).color(pal.warning));
                         }
                         ui.add_space(6.0);
                         ui.label(RichText::new(t("Feedback (optional)")).size(11.5).color(pal.text_2).strong());
@@ -777,7 +782,7 @@ fn draw_approval(app: &mut NativeApp, ctx: &egui::Context) {
                 let trailing = [
                     crate::ui::RowButton::new(&allow_once_label, Btn::Ghost, !busy),
                     crate::ui::RowButton::new(&allow_session_label, Btn::Soft, !busy && req.rememberable),
-                    crate::ui::RowButton::new(&allow_always_label, Btn::Primary, !busy && req.rememberable),
+                    crate::ui::RowButton::new(&allow_always_label, Btn::Primary, !busy && req.rememberable && req.persistable),
                 ];
                 let decision = crate::ui::split_button_row(ui, pal, &leading, &trailing).map(|i| match i {
                     0 => "deny",
@@ -1278,17 +1283,37 @@ enum CatalogMenuAct {
     IdeExtVerb(&'static str, String),
 }
 
+/// One row of the catalog gear menu. Destructive actions (Uninstall) are painted in the
+/// danger colour, carry the trash glyph and sit in their own section below a hairline
+/// separator so they never read as just another command.
+struct CatalogMenuEntry {
+    key: String,
+    label: String,
+    act: CatalogMenuAct,
+    danger: bool,
+}
+
+impl CatalogMenuEntry {
+    fn action(key: String, label: String, act: CatalogMenuAct) -> Self {
+        Self { key, label, act, danger: false }
+    }
+
+    fn destructive(key: String, label: String, act: CatalogMenuAct) -> Self {
+        Self { key, label, act, danger: true }
+    }
+}
+
 pub(crate) fn draw_catalog_menu(app: &mut NativeApp, ctx: &egui::Context) {
     let Some(menu) = app.catalog_menu.clone() else { return };
     let pal = app.theme.palette();
     let screen = ctx.content_rect();
     let name = menu.item.get("name").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
-    let mut entries: Vec<(String, String, CatalogMenuAct)> = Vec::new();
+    let mut entries: Vec<CatalogMenuEntry> = Vec::new();
     match menu.kind {
         CatalogKind::Skill => {
             let removable = menu.item.get("removable").and_then(|v| v.as_bool()).unwrap_or(false);
             if removable && !name.is_empty() {
-                entries.push((format!("skill_remove:{name}"), t("Uninstall"), CatalogMenuAct::SkillRemove(name.clone())));
+                entries.push(CatalogMenuEntry::destructive(format!("skill_remove:{name}"), t("Uninstall"), CatalogMenuAct::SkillRemove(name.clone())));
             }
         }
         CatalogKind::Plugin => {
@@ -1297,29 +1322,33 @@ pub(crate) fn draw_catalog_menu(app: &mut NativeApp, ctx: &egui::Context) {
             let enabled = live.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
             let removable = live.get("removable").and_then(|v| v.as_bool()).unwrap_or(true);
             if installed {
-                entries.push((
+                entries.push(CatalogMenuEntry::action(
                     format!("plugin_{}:{name}", if enabled { "disable" } else { "enable" }),
                     t(if enabled { "Disable" } else { "Enable" }),
                     CatalogMenuAct::PluginVerb(if enabled { "disable" } else { "enable" }, name.clone()),
                 ));
             }
             if removable {
-                entries.push((format!("plugin_remove:{name}"), t("Uninstall"), CatalogMenuAct::PluginVerb("remove", name.clone())));
+                entries.push(CatalogMenuEntry::destructive(
+                    format!("plugin_remove:{name}"),
+                    t("Uninstall"),
+                    CatalogMenuAct::PluginVerb("remove", name.clone()),
+                ));
             }
         }
         CatalogKind::McpInstalled => {
             if let Some(row) = app.mcp.installed.iter().find(|r| r.name() == name).cloned() {
                 if row.is_user() {
-                    entries.push((
+                    entries.push(CatalogMenuEntry::action(
                         format!("mcp_toggle:{name}"),
                         t(if row.entry.enabled { "Disable" } else { "Enable" }),
                         CatalogMenuAct::McpToggle(name.clone(), !row.entry.enabled),
                     ));
-                    entries.push((format!("mcp_edit:{name}"), t("Edit"), CatalogMenuAct::McpEdit(name.clone())));
+                    entries.push(CatalogMenuEntry::action(format!("mcp_edit:{name}"), t("Edit"), CatalogMenuAct::McpEdit(name.clone())));
                 }
-                entries.push((format!("mcp_test:{name}"), t("Test connection"), CatalogMenuAct::McpTest(name.clone())));
+                entries.push(CatalogMenuEntry::action(format!("mcp_test:{name}"), t("Test connection"), CatalogMenuAct::McpTest(name.clone())));
                 if row.is_user() {
-                    entries.push((format!("mcp_delete:{name}"), t("Uninstall"), CatalogMenuAct::McpDelete(name.clone())));
+                    entries.push(CatalogMenuEntry::destructive(format!("mcp_delete:{name}"), t("Uninstall"), CatalogMenuAct::McpDelete(name.clone())));
                 }
             }
         }
@@ -1330,23 +1359,23 @@ pub(crate) fn draw_catalog_menu(app: &mut NativeApp, ctx: &egui::Context) {
             let installed = live.get("installed").and_then(|v| v.as_bool()).unwrap_or(false);
             if installed && !id.is_empty() {
                 let enabled = live.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
-                entries.push((
+                entries.push(CatalogMenuEntry::action(
                     format!("ide_ext_toggle:{id}"),
                     t(if enabled { "Disable" } else { "Enable" }),
                     CatalogMenuAct::IdeExtVerb(if enabled { "disable" } else { "enable" }, id.clone()),
                 ));
-                entries.push((format!("ide_ext_remove:{id}"), t("Uninstall"), CatalogMenuAct::IdeExtVerb("remove", id.clone())));
+                entries.push(CatalogMenuEntry::destructive(format!("ide_ext_remove:{id}"), t("Uninstall"), CatalogMenuAct::IdeExtVerb("remove", id.clone())));
             }
         }
         CatalogKind::McpMarket => {
             let entry_name = menu.item.get("mcp_name").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
             if let Some(row) = app.mcp.installed.iter().find(|r| r.is_user() && r.name() == entry_name).cloned() {
-                entries.push((
+                entries.push(CatalogMenuEntry::action(
                     format!("mcp_toggle:{entry_name}"),
                     t(if row.entry.enabled { "Disable" } else { "Enable" }),
                     CatalogMenuAct::McpToggle(entry_name.clone(), !row.entry.enabled),
                 ));
-                entries.push((format!("mcp_delete:{entry_name}"), t("Uninstall"), CatalogMenuAct::McpDelete(entry_name.clone())));
+                entries.push(CatalogMenuEntry::destructive(format!("mcp_delete:{entry_name}"), t("Uninstall"), CatalogMenuAct::McpDelete(entry_name.clone())));
             }
         }
     }
@@ -1354,37 +1383,91 @@ pub(crate) fn draw_catalog_menu(app: &mut NativeApp, ctx: &egui::Context) {
         app.catalog_menu = None;
         return;
     }
-    let menu_w = 184.0f32;
-    let row_h = 24.0f32;
-    let menu_h = 8.0 + entries.len() as f32 * row_h + 4.0;
-    let mut pos = pos2(menu.anchor.left(), menu.anchor.bottom() + 2.0);
-    pos.x = pos.x.min(screen.right() - menu_w - 8.0).max(screen.left() + 8.0);
-    if pos.y + menu_h > screen.bottom() - 8.0 {
-        pos.y = (menu.anchor.top() - menu_h - 2.0).max(screen.top() + 8.0);
-    }
+    // Compact popup menu in the same visual language as the title-bar dropdown and the
+    // session menu (R_LG corners, 5 px inset, 28 px rows). The modal `overlay_frame` used
+    // to draw these menus: its 20 px inner margin and 18 px radius turned a single
+    // "Uninstall" row into a huge pill floating over the main pane.
+    let font = FontId::proportional(12.5);
+    let row_h = 28.0f32;
+    let inset = 5.0f32;
+    let icon_size = 13.0f32;
+    let icon_x = 9.0f32;
+    let label_x = icon_x + icon_size + 7.0;
+    let trailing_pad = 12.0f32;
+    let divider_h = 9.0f32; // 4 px above + 1 px hairline + 4 px below
+    let label_w = entries.iter().map(|e| ctx.fonts_mut(|f| f.layout_no_wrap(e.label.clone(), font.clone(), Color32::WHITE).size().x)).fold(0.0f32, f32::max);
+    let content_w = (label_x + label_w + trailing_pad).clamp(132.0, 240.0);
+    let divider_before = |idx: usize| idx > 0 && entries[idx].danger && !entries[..idx].iter().any(|p| p.danger);
+    let divider_count = (0..entries.len()).filter(|&i| divider_before(i)).count();
+    let total_w = content_w + 2.0 * inset;
+    let total_h = 2.0 * inset + entries.len() as f32 * row_h + divider_count as f32 * divider_h;
+    // Open right-aligned under the gear (which sits at the row's right edge) so the menu
+    // drops over the list instead of spilling across the main pane; flip above the gear
+    // when the bottom edge would clip off-screen.
+    let max_x = (screen.right() - total_w - 8.0).max(screen.left() + 8.0);
+    let x = (menu.anchor.right() - total_w).clamp(screen.left() + 8.0, max_x);
+    let y = if menu.anchor.bottom() + 3.0 + total_h <= screen.bottom() - 8.0 {
+        menu.anchor.bottom() + 3.0
+    } else {
+        (menu.anchor.top() - total_h - 3.0).max(screen.top() + 8.0)
+    };
+    let pos = pos2(x, y);
     let mut chosen: Option<usize> = None;
     let mut rects: Vec<(String, Rect)> = Vec::new();
     let area = egui::Area::new(egui::Id::new("catalog-menu")).order(egui::Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
-        overlay_frame(pal).show(ui, |ui| {
-            ui.set_width(menu_w - 8.0);
-            ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-            for (i, (key, label, _)) in entries.iter().enumerate() {
-                let states = crate::ui::row_button_states(pal, pal.text);
-                let resp = crate::ui::state_button(ui, true, pal.muted, states, |ui| {
-                    ui.add(
-                        egui::Button::new(RichText::new(label).size(11.5))
-                            .corner_radius(egui::CornerRadius::same(crate::ui::R_XS))
-                            .min_size(vec2(menu_w - 8.0, row_h))
-                            .frame(false),
-                    )
-                });
-                crate::ui::accessible_button(&resp, label);
-                rects.push((key.clone(), resp.rect));
-                if resp.clicked() {
-                    chosen = Some(i);
+        egui::Frame::new()
+            .fill(pal.surface)
+            .stroke(Stroke::new(1.0_f32, pal.border))
+            .corner_radius(CornerRadius::same(crate::ui::R_LG))
+            .inner_margin(Margin::same(inset as i8))
+            .shadow(egui::Shadow { offset: [0, 8], blur: 24, spread: 0, color: pal.shadow_color() })
+            .show(ui, |ui| {
+                ui.set_width(content_w);
+                ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                for (idx, e) in entries.iter().enumerate() {
+                    if divider_before(idx) {
+                        ui.add_space(4.0);
+                        let (r, _) = ui.allocate_exact_size(vec2(content_w, 1.0), Sense::hover());
+                        ui.painter().rect_filled(r.shrink2(vec2(2.0, 0.0)), 0.0, pal.border);
+                        ui.add_space(4.0);
+                    }
+                    let (rect, resp) = ui.allocate_exact_size(vec2(content_w, row_h), Sense::click());
+                    let hovered = resp.hovered();
+                    let pressed = resp.is_pointer_button_down_on();
+                    let (bg, fg) = if e.danger {
+                        if pressed {
+                            (crate::ui::deepen(pal.danger_soft, pal, 0.12), crate::ui::deepen(pal.danger, pal, 0.2))
+                        } else if hovered {
+                            (pal.danger_soft, crate::ui::deepen(pal.danger, pal, 0.1))
+                        } else {
+                            (Color32::TRANSPARENT, pal.danger)
+                        }
+                    } else if pressed {
+                        (pal.primary_soft_2, pal.text)
+                    } else if hovered {
+                        (pal.selected, pal.text)
+                    } else {
+                        (Color32::TRANSPARENT, pal.text)
+                    };
+                    if bg != Color32::TRANSPARENT {
+                        ui.painter().rect_filled(rect, CornerRadius::same(crate::ui::R_SM), bg);
+                    }
+                    if e.danger {
+                        let icon_rect = Rect::from_center_size(pos2(rect.left() + icon_x + icon_size / 2.0, rect.center().y), vec2(icon_size, icon_size));
+                        icons::draw(ui.painter(), icon_rect, Icon::Trash, fg);
+                    }
+                    let label_max = (content_w - label_x - trailing_pad).max(24.0);
+                    let shown = crate::ui::truncate_width(ui.painter(), &e.label, font.clone(), label_max);
+                    ui.painter().text(pos2(rect.left() + label_x, rect.center().y), Align2::LEFT_CENTER, &shown, font.clone(), fg);
+                    crate::ui::accessible_button(&resp, &e.label);
+                    let resp = if shown != e.label { resp.on_hover_text(&e.label) } else { resp };
+                    crate::ui::hand_cursor(ui, &resp);
+                    if resp.clicked() {
+                        chosen = Some(idx);
+                    }
+                    rects.push((e.key.clone(), rect));
                 }
-            }
-        });
+            });
     });
     app.catalog_action_rects.extend(rects.iter().cloned());
     for (key, rect) in &rects {
@@ -1395,15 +1478,14 @@ pub(crate) fn draw_catalog_menu(app: &mut NativeApp, ctx: &egui::Context) {
     let clicked_outside =
         ctx.input(|i| i.pointer.primary_clicked() && i.pointer.interact_pos().is_some_and(|p| !area.response.rect.contains(p) && !menu.anchor.contains(p)));
     if let Some(i) = chosen {
-        let (_, _, act) = entries.remove(i);
-        match act {
-            CatalogMenuAct::SkillRemove(name) => app.skill_action(Some(&name), None, None, true, ctx),
-            CatalogMenuAct::PluginVerb(verb, name) => app.plugin_action(verb, &name, ctx),
-            CatalogMenuAct::McpToggle(name, enabled) => app.toggle_mcp_server(&name, enabled),
-            CatalogMenuAct::McpEdit(name) => app.start_edit_mcp(&name),
-            CatalogMenuAct::McpTest(name) => app.test_mcp_server(&name, ctx),
-            CatalogMenuAct::McpDelete(name) => app.delete_mcp_server(&name),
-            CatalogMenuAct::IdeExtVerb(verb, id) => app.ide_ext_action(verb, &id, ctx),
+        match &entries[i].act {
+            CatalogMenuAct::SkillRemove(name) => app.skill_action(Some(name.as_str()), None, None, true, ctx),
+            CatalogMenuAct::PluginVerb(verb, name) => app.plugin_action(verb, name, ctx),
+            CatalogMenuAct::McpToggle(name, enabled) => app.toggle_mcp_server(name, *enabled),
+            CatalogMenuAct::McpEdit(name) => app.start_edit_mcp(name),
+            CatalogMenuAct::McpTest(name) => app.test_mcp_server(name, ctx),
+            CatalogMenuAct::McpDelete(name) => app.delete_mcp_server(name),
+            CatalogMenuAct::IdeExtVerb(verb, id) => app.ide_ext_action(verb, id, ctx),
         }
         app.catalog_menu = None;
     } else if clicked_outside {

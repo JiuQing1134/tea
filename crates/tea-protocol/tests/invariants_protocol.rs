@@ -179,7 +179,6 @@ fn build_events(ops: &[EvOp]) -> Vec<Event> {
 /// Reference implementation of the documented `orphan_calls` specification.
 fn reference_orphans(events: &[Event]) -> Vec<String> {
     let mut called: Vec<String> = Vec::new();
-    let mut resulted: HashSet<String> = HashSet::new();
     let push_call = |id: String, called: &mut Vec<String>| {
         if !called.iter().any(|c| c == &id) {
             called.push(id);
@@ -203,19 +202,18 @@ fn reference_orphans(events: &[Event]) -> Vec<String> {
             }
             "tool/result" => {
                 if let Some(id) = e.data.get("call_id").and_then(|v| v.as_str()) {
-                    resulted.insert(id.to_string());
+                    called.retain(|c| c != id);
                 }
             }
             "context/snapshot" => {
                 called.clear();
-                resulted.clear();
                 for m in e.data.get("messages").and_then(|v| v.as_array()).into_iter().flatten() {
                     let Ok(msg) = serde_json::from_value::<Message>(m.clone()) else { continue };
                     for b in msg.content {
                         match b {
                             Block::ToolCall { id, .. } => push_call(id, &mut called),
                             Block::ToolResult { call_id, .. } => {
-                                resulted.insert(call_id);
+                                called.retain(|c| c != &call_id);
                             }
                             _ => {}
                         }
@@ -225,7 +223,7 @@ fn reference_orphans(events: &[Event]) -> Vec<String> {
             _ => {}
         }
     }
-    called.into_iter().filter(|id| !resulted.contains(id)).collect()
+    called
 }
 
 proptest! {

@@ -349,7 +349,8 @@ async fn prop_bug_034_hook_subprocess_env_is_restricted() {
     let keys = parse_env_keys(&dumped);
     assert!(!keys.is_empty(), "env dump was empty / unparsable: {:?}", dumped);
 
-    let tea_keys = ["tea_hook_event", "tea_call_id", "tea_tool_name", "tea_tool_args"];
+    // The last one is only set on Windows: programs come from PATH, not from the workspace.
+    let tea_keys = ["tea_hook_event", "tea_call_id", "tea_tool_name", "tea_tool_args", "nodefaultcurrentdirectoryinexepath"];
     for key in &keys {
         assert!(
             baseline.contains(key) || tea_keys.contains(&key.as_str()),
@@ -360,7 +361,7 @@ async fn prop_bug_034_hook_subprocess_env_is_restricted() {
     // Every parent variable outside the allowlist is absent from the hook env.
     for (key, _) in std::env::vars() {
         let lower = key.to_ascii_lowercase();
-        if !baseline.contains(&lower) {
+        if !baseline.contains(&lower) && !tea_keys.contains(&lower.as_str()) {
             assert!(!keys.contains(&lower), "hook inherited non-allowlisted parent variable `{key}`");
         }
     }

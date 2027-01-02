@@ -378,7 +378,7 @@ proptest! {
             prop_assert_eq!(read_norm(&repo.join("note.txt")), main_note_before.clone(), "main's own files are kept");
             prop_assert!(!repo.join(".tea/worktrees/integration/merge_071").exists(), "integration worktree cleaned up");
         } else {
-            let err = result.expect_err("a failing check must refuse the merge");
+            let err = result.expect_err("a failing check must refuse the merge").message;
             prop_assert!(err.contains("CI check failed"), "{}", err);
             prop_assert_eq!(head(&repo), main_before.clone(), "main HEAD must be unchanged when a check fails");
             prop_assert!(!repo.join(&file).exists(), "no agent file may land on main when a check fails");

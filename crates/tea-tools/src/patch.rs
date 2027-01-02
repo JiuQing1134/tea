@@ -22,7 +22,7 @@
 //! Rules:
 //! - Everything is validated (parse, read-before-edit ledger, hunk matching,
 //!   destination checks) before any file on disk is touched. If a write fails
-//!   mid-way, already-applied files are rolled back.
+//!   mid-way, restore prior contents and permissions and report any rollback errors.
 //! - Updating, moving or deleting an existing file requires a prior full read
 //!   of the unchanged file (same ledger rule as `write`); `Add File` refuses
 //!   to overwrite an existing file.
@@ -41,7 +41,7 @@
 
 use crate::artifact::ArtifactStore;
 use crate::edit::{detect_eol, make_diff};
-use crate::lock::{acquire_workspace_locks, default_lock_timeout};
+use crate::text_file::{Encoding, TextFile};
 use crate::tool::*;
 use async_trait::async_trait;
 use serde_json::json;
@@ -310,13 +310,9 @@ pub fn apply_hunks(original: &str, hunks: &[Hunk]) -> Result<String, String> {
                 }
             }
         }
-        let last_start = lines.len().saturating_sub(old_block.len());
-        let found = if search_from > last_start {
-            None
-        } else {
-            (search_from..=last_start).find(|&i| lines[i..i + old_block.len()].iter().zip(&old_block).all(|(a, b)| a.text.as_str() == *b))
-        };
-        let Some(pos) = found else {
+        let matches = |window: &[FileLine]| window.iter().zip(&old_block).all(|(a, b)| a.text.as_str() == *b);
+        let found = lines[search_from..].windows(old_block.len()).position(matches);
+        let Some(pos) = found.map(|i| search_from + i) else {
             return Err(format!(
                 "hunk {}: context/removed lines not found at or after line {} (the file may have changed; read it again)",
                 hi + 1,
@@ -366,36 +362,91 @@ pub fn apply_hunks(original: &str, hunks: &[Hunk]) -> Result<String, String> {
 enum Action {
     Write {
         path: PathBuf,
-        content: String,
+        content: Vec<u8>,
         /// Previous content when the file already existed (for rollback).
-        previous: Option<String>,
+        previous: Option<Vec<u8>>,
+        /// The file that moves here. Its permissions come along.
+        from: Option<PathBuf>,
     },
     Delete {
         path: PathBuf,
-        old: String,
+        old: Vec<u8>,
     },
 }
 
-enum Applied {
-    Created(PathBuf),
-    Restored { path: PathBuf, old: String },
-    Deleted { path: PathBuf, old: String },
+enum Undo<'a> {
+    Remove(&'a Path),
+    Restore { path: &'a Path, old: &'a [u8], permissions: std::fs::Permissions },
 }
 
-fn rollback(applied: &[Applied]) {
-    for a in applied.iter().rev() {
-        match a {
-            Applied::Created(p) => {
-                let _ = std::fs::remove_file(p);
+fn rollback(applied: Vec<Undo<'_>>) -> Vec<String> {
+    let mut failures = Vec::new();
+    for undo in applied.into_iter().rev() {
+        let (path, result) = match undo {
+            Undo::Remove(path) => (path, std::fs::remove_file(path)),
+            Undo::Restore { path, old, permissions } => {
+                let restore = std::fs::write(path, old).and_then(|()| std::fs::set_permissions(path, permissions));
+                (path, restore)
             }
-            Applied::Restored { path, old } | Applied::Deleted { path, old } => {
-                if let Some(parent) = path.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                let _ = std::fs::write(path, old);
-            }
+        };
+        if let Err(e) = result {
+            failures.push(format!("{}: {e}", path.display()));
         }
     }
+    failures
+}
+
+fn apply_one<'a>(action: &'a Action, applied: &mut Vec<Undo<'a>>) -> std::io::Result<()> {
+    use std::io::Write;
+
+    match action {
+        Action::Write { path, content, previous, from } => {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            // Queue undo only once the file has actually been created or
+            // truncated, and before writing bytes that may only partly land.
+            let mut file = match previous {
+                Some(old) => {
+                    let permissions = std::fs::metadata(path)?.permissions();
+                    let file = std::fs::OpenOptions::new().write(true).truncate(true).open(path)?;
+                    applied.push(Undo::Restore { path, old, permissions });
+                    file
+                }
+                None => {
+                    let file = std::fs::File::create_new(path)?;
+                    applied.push(Undo::Remove(path));
+                    if let Some(from) = from {
+                        file.set_permissions(std::fs::metadata(from)?.permissions())?;
+                    }
+                    file
+                }
+            };
+            file.write_all(content)
+        }
+        Action::Delete { path, old } => {
+            let permissions = std::fs::metadata(path)?.permissions();
+            std::fs::remove_file(path)?;
+            applied.push(Undo::Restore { path, old, permissions });
+            Ok(())
+        }
+    }
+}
+
+fn apply_actions(actions: &[Action]) -> Result<(), String> {
+    let mut applied = Vec::with_capacity(actions.len());
+    for action in actions {
+        if let Err(e) = apply_one(action, &mut applied) {
+            let (verb, path) = match action {
+                Action::Write { path, .. } => ("write", path),
+                Action::Delete { path, .. } => ("delete", path),
+            };
+            let errors = rollback(applied);
+            let status = if errors.is_empty() { "file changes rolled back".to_string() } else { format!("rollback incomplete: {}", errors.join("; ")) };
+            return Err(format!("apply_patch: {verb} failed for {}: {e} ({status})", path.display()));
+        }
+    }
+    Ok(())
 }
 
 /// Lexically collapsed key for duplicate-target detection so `a.txt` and
@@ -451,6 +502,12 @@ fn plan_and_apply(call_id: &str, ops: &[FileOp], ctx: &ToolCtx) -> Result<(Strin
         }
     }
 
+    for key in &seen {
+        if let Some(parent) = key.ancestors().skip(1).find(|p| seen.contains(*p)) {
+            return Err(format!("apply_patch: file target `{}` is also a parent of `{}`", parent.display(), key.display()));
+        }
+    }
+
     // Refuse symlink traversal for every target before taking locks, claims or
     // writing anything. This includes dangling final links that `exists()`
     // reports as absent.
@@ -461,11 +518,10 @@ fn plan_and_apply(call_id: &str, ops: &[FileOp], ctx: &ToolCtx) -> Result<(Strin
     // Cross-process workspace locks for ALL touched paths, acquired before any
     // file is read or hunk validated and held through the write phase,
     // rollback and ledger updates (sorted internally to prevent deadlocks).
-    let owner = format!("{}:{}", std::process::id(), call_id);
-    let _locks = acquire_workspace_locks(&ctx.cwd, &touched, &owner, "apply_patch", default_lock_timeout())?;
+    let _locks = ctx.lock_for_change(&touched, "apply_patch", call_id)?;
 
     {
-        let ledger = ctx.ledger.lock().map_err(|_| "internal ledger error".to_string())?;
+        let mut ledger = ctx.ledger.lock().map_err(|_| "internal ledger error".to_string())?;
         for op in ops {
             match op {
                 FileOp::Add { path, lines } => {
@@ -477,20 +533,21 @@ fn plan_and_apply(call_id: &str, ops: &[FileOp], ctx: &ToolCtx) -> Result<(Strin
                     if !lines.is_empty() {
                         content.push('\n');
                     }
-                    actions.push(Action::Write { path: pb.clone(), content, previous: None });
+                    actions.push(Action::Write { path: pb.clone(), content: content.into_bytes(), previous: None, from: None });
                     changed.push(path.clone());
                     pre_images.push(PreImage { path: path.clone(), handle: None, existed: false });
                     preview_lines.push(format!("A {path} (+{} lines)", lines.len()));
                 }
                 FileOp::Delete { path } => {
                     let pb = ctx.resolve(path);
-                    let old = std::fs::read_to_string(&pb).map_err(|e| format!("apply_patch: Delete File `{path}`: cannot read file: {e}"))?;
-                    let fp = FileFingerprint::read(&pb);
+                    let old = std::fs::read(&pb).map_err(|e| format!("apply_patch: Delete File `{path}`: cannot read file: {e}"))?;
+                    let fp = FileFingerprint::from_bytes(&pb, &old);
                     let d = ledger.decide_write(&pb, &fp, call_id);
                     if !d.is_ok() {
                         return Err(d.message(path, "apply_patch"));
                     }
                     let handle = store.save_for_path(&old, &pb).map_err(|e| format!("apply_patch: save pre-image: {e}"))?;
+                    ledger.note_snapshot(&pb, &handle);
                     actions.push(Action::Delete { path: pb.clone(), old });
                     changed.push(path.clone());
                     preview_lines.push(format!("D {path} (pre-image: {handle}; revert(path=\"{path}\", handle=\"{handle}\"))"));
@@ -498,24 +555,31 @@ fn plan_and_apply(call_id: &str, ops: &[FileOp], ctx: &ToolCtx) -> Result<(Strin
                 }
                 FileOp::Update { path, move_to, hunks } => {
                     let pb = ctx.resolve(path);
-                    let old = std::fs::read_to_string(&pb).map_err(|e| format!("apply_patch: Update File `{path}`: cannot read file: {e}"))?;
-                    let fp = FileFingerprint::read(&pb);
+                    let old =
+                        TextFile::read(&pb, ledger.named_encoding(&pb)).map_err(|e| format!("apply_patch: Update File `{path}`: cannot read file: {e}"))?;
+                    let fp = FileFingerprint::from_bytes(&pb, &old.bytes);
                     let d = ledger.decide_write(&pb, &fp, call_id);
                     if !d.is_ok() {
                         return Err(d.message(path, "apply_patch"));
                     }
-                    let new_content =
-                        if hunks.is_empty() { old.clone() } else { apply_hunks(&old, hunks).map_err(|e| format!("apply_patch: Update File `{path}`: {e}"))? };
+                    let (new_content, new_bytes) = if hunks.is_empty() {
+                        (old.text.clone(), old.bytes.clone())
+                    } else {
+                        apply_hunks(&old.text, hunks)
+                            .and_then(|text| old.with_text(&text).map(|bytes| (text, bytes)).map_err(|e| e.to_string()))
+                            .map_err(|e| format!("apply_patch: Update File `{path}`: {e}"))?
+                    };
                     let removed = hunks.iter().flat_map(|h| h.lines.iter()).filter(|l| matches!(l, PatchLine::Remove(_))).count();
                     let added = hunks.iter().flat_map(|h| h.lines.iter()).filter(|l| matches!(l, PatchLine::Add(_))).count();
-                    let handle = store.save_for_path(&old, &pb).map_err(|e| format!("apply_patch: save pre-image: {e}"))?;
+                    let handle = store.save_for_path(&old.bytes, &pb).map_err(|e| format!("apply_patch: save pre-image: {e}"))?;
+                    ledger.note_snapshot(&pb, &handle);
                     if let Some(m) = move_to {
                         let dest = ctx.resolve(m);
                         if dest.exists() {
                             return Err(format!("apply_patch: Move to `{m}`: destination already exists"));
                         }
-                        actions.push(Action::Write { path: dest.clone(), content: new_content.clone(), previous: None });
-                        actions.push(Action::Delete { path: pb.clone(), old: old.clone() });
+                        actions.push(Action::Write { path: dest.clone(), content: new_bytes, previous: None, from: Some(pb.clone()) });
+                        actions.push(Action::Delete { path: pb.clone(), old: old.bytes });
                         changed.push(path.clone());
                         changed.push(m.clone());
                         preview_lines.push(format!(
@@ -527,13 +591,13 @@ fn plan_and_apply(call_id: &str, ops: &[FileOp], ctx: &ToolCtx) -> Result<(Strin
                         pre_images.push(PreImage { path: path.clone(), handle: Some(handle), existed: true });
                         pre_images.push(PreImage { path: m.clone(), handle: None, existed: false });
                     } else {
-                        actions.push(Action::Write { path: pb.clone(), content: new_content.clone(), previous: Some(old.clone()) });
+                        actions.push(Action::Write { path: pb.clone(), content: new_bytes, previous: Some(old.bytes), from: None });
                         changed.push(path.clone());
                         preview_lines.push(format!("M {path} (-{removed} +{added}) (pre-image: {handle}; revert(path=\"{path}\", handle=\"{handle}\"))"));
                         pre_images.push(PreImage { path: path.clone(), handle: Some(handle), existed: true });
                     }
                     if !hunks.is_empty() {
-                        let mut diff = make_diff(&old, &new_content);
+                        let mut diff = make_diff(&old.text, &new_content);
                         if diff.chars().count() > MAX_DIFF_CHARS_PER_FILE {
                             diff = diff.chars().take(MAX_DIFF_CHARS_PER_FILE).collect::<String>() + "\n...[diff truncated]";
                         }
@@ -559,51 +623,27 @@ fn plan_and_apply(call_id: &str, ops: &[FileOp], ctx: &ToolCtx) -> Result<(Strin
         }
     }
 
-    // Write phase with best-effort rollback on failure.
-    let mut applied: Vec<Applied> = Vec::new();
-    let mut fail: Option<String> = None;
-    'write: for action in &actions {
-        match action {
-            Action::Write { path, content, previous } => {
-                match previous {
-                    Some(old) => applied.push(Applied::Restored { path: path.clone(), old: old.clone() }),
-                    None => applied.push(Applied::Created(path.clone())),
-                }
-                let res: Result<(), String> = (|| {
-                    if let Some(parent) = path.parent() {
-                        std::fs::create_dir_all(parent).map_err(|e| format!("create dir failed: {e}"))?;
-                    }
-                    std::fs::write(path, content).map_err(|e| format!("write failed for {}: {e}", path.display()))
-                })();
-                if let Err(e) = res {
-                    fail = Some(e);
-                    break 'write;
-                }
-            }
-            Action::Delete { path, old } => {
-                if let Err(e) = std::fs::remove_file(path) {
-                    fail = Some(format!("delete failed for {}: {e}", path.display()));
-                    break 'write;
-                }
-                applied.push(Applied::Deleted { path: path.clone(), old: old.clone() });
-            }
-        }
-    }
-    if let Some(e) = fail {
-        rollback(&applied);
-        if let Ok(mut ledger) = ctx.ledger.lock() {
-            for p in &touched {
-                ledger.release(p, call_id);
-            }
-        }
-        return Err(format!("apply_patch: {e} (rolled back; no files changed)"));
-    }
+    let created = actions.iter().filter_map(|action| match action {
+        Action::Write { path, previous: None, from, .. } => Some((path, from.as_ref().and_then(|from| ctx.named_encoding(from)))),
+        _ => None,
+    });
+    let new_files: Vec<(&PathBuf, Option<Encoding>)> = created.collect();
+    let result = apply_actions(&actions);
     if let Ok(mut ledger) = ctx.ledger.lock() {
         for p in &touched {
             ledger.release(p, call_id);
-            ledger.record_written(p, FileFingerprint::read(p));
+            if result.is_ok() {
+                ledger.record_written(p, FileFingerprint::read(p));
+            }
+        }
+        for (path, encoding) in new_files.into_iter().filter(|_| result.is_ok()) {
+            match encoding {
+                Some(encoding) => ledger.name_encoding(path, encoding),
+                None => ledger.forget_encoding(path),
+            }
         }
     }
+    result?;
     let mut preview = format!("apply_patch: {} file(s) changed\n", ops.len());
     preview.push_str(&preview_lines.join("\n"));
     if preview.chars().count() > MAX_TOTAL_PREVIEW_CHARS {
@@ -641,14 +681,19 @@ impl Tool for ApplyPatchTool {
             Ok(o) => o,
             Err(e) => return ToolResult::error(&call.id, format!("apply_patch: {e}")),
         };
-        let mut r = match plan_and_apply(&call.id, &ops, ctx) {
-            Ok((preview, changed, pre_images)) => {
+        let call_id = call.id.clone();
+        let task_id = call_id.clone();
+        let ctx_owned = ctx.clone();
+        let applied = tokio::task::spawn_blocking(move || plan_and_apply(&call_id, &ops, &ctx_owned)).await;
+        let mut r = match applied {
+            Ok(Ok((preview, changed, pre_images))) => {
                 let mut r = ToolResult::ok(&call.id, preview);
                 r.changed_paths = changed;
                 r.pre_images = pre_images;
                 r
             }
-            Err(e) => ToolResult::error(&call.id, e),
+            Ok(Err(e)) => ToolResult::error(&call.id, e),
+            Err(e) => ToolResult::error(&task_id, format!("apply_patch task failed: {e}")),
         };
         r.duration_ms = started.elapsed().as_millis() as u64;
         r
@@ -840,6 +885,57 @@ mod tests {
         assert_eq!(saved, "one\ntwo\n");
         assert_eq!(std::fs::read_to_string(root.join("lib.rs")).unwrap(), "ONE\ntwo\n");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn rejects_parent_child_file_targets_before_writing() {
+        let (ctx, root) = ws("conflicting_paths");
+        std::fs::write(root.join("build"), "original").unwrap();
+        read(&ctx, "r1", "build").await;
+        for (a, b) in [("result", "result/log"), ("result/log", "result")] {
+            let patch = format!("*** Begin Patch\n*** Delete File: build\n*** Add File: {a}\n+summary\n*** Add File: {b}\n+log\n*** End Patch");
+            let r = ApplyPatchTool.execute(&patch_call("p", &patch), &ctx).await;
+            assert_eq!(r.status, tea_protocol::ToolStatus::Error);
+            assert!(r.preview.contains("parent"), "{}", r.preview);
+            assert_eq!(std::fs::read_to_string(root.join("build")).unwrap(), "original");
+            assert!(!root.join("result").exists());
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_write_after_delete_restores_executable_bit_and_data() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_, root) = ws("rollback_mode");
+        let build = root.join("build");
+        std::fs::write(&build, "original").unwrap();
+        std::fs::set_permissions(&build, std::fs::Permissions::from_mode(0o751)).unwrap();
+        let blocker = root.join("blocker");
+        std::fs::write(&blocker, "existing file").unwrap();
+        let result = apply_actions(&[
+            Action::Delete { path: build.clone(), old: "original".into() },
+            Action::Write { path: blocker.join("log"), content: "test".into(), previous: None, from: None },
+        ]);
+        assert!(result.unwrap_err().contains("rolled back"));
+        assert_eq!(std::fs::read_to_string(&build).unwrap(), "original");
+        assert_eq!(std::fs::metadata(build).unwrap().permissions().mode() & 0o777, 0o751);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn incomplete_rollback_reports_path_and_continues_restoring() {
+        let (_, root) = ws("rollback_errors");
+        let created = root.join("created");
+        let blocked = root.join("blocked");
+        std::fs::write(&created, "created").unwrap();
+        std::fs::create_dir(&blocked).unwrap();
+        let permissions = std::fs::metadata(&created).unwrap().permissions();
+        let failures = rollback(vec![Undo::Remove(&created), Undo::Restore { path: &blocked, old: b"original", permissions }]);
+        assert_eq!(failures.len(), 1);
+        assert!(failures[0].contains("blocked"));
+        assert!(!created.exists());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]

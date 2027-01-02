@@ -42,7 +42,7 @@
 - **skill / plugin**：**Skill** 是 `SKILL.md` 按需加载的说明与流程（查找顺序：项目 `.tea/skills` → 全局 `<配置目录>/skills` → 已启用插件技能）；**Plugin** 打包 skills、hooks（以及 MCP 条目），安装后默认停用、显式启用才加载生效。
 - **MCP**：Model Context Protocol 客户端：stdio 与 Streamable HTTP / SSE，OAuth 2.1（PKCE + 动态客户端注册 + token 缓存刷新），配置在 `mcp_config.toml` 的 `[[servers]]`；`te mcp`、`plugin_market` 与 `te mcp add` 受审计门禁约束。
 - **LSP / DAP**：**LSP** 为 rust-analyzer / pyright / clangd 懒启动诊断（改动文件后发布诊断、错误注入模型反馈、finalize 拦截）；**DAP** 为调试适配器协议客户端（`tea-dap`；Python → debugpy、Rust / C / C++ → lldb-dap；`debug` 工具、`te debug`、桌面独立 Debug 窗口）。
-- **Layout convention**：文件布局与命名规范（`tea-layout`）：`.tea/layout.toml` + 内置语言档（Rust / Python / JS·TS / Go / C / C++ / generic）；对 `write` / `apply_patch` Add / `office_create` 新路径做写前门禁（`enforce` / `fix` / `warn` / `off`），新建文件记入 `.tea/agent-files.jsonl`；`te layout show|check|clean`。
+- **Layout convention**：文件布局与命名规范（`tea-layout`）：对照项目现有的文件夹和文件名检查 `write` / `apply_patch` Add / `office_create` 的新路径（`enforce` / `fix` / `warn` / `off`），`.tea/layout.toml` 可指定文件夹与例外；新建文件记入 `.tea/agent-files.jsonl`；`te layout show|check|clean`。
 - **ui_config.json**：桌面端设置文件 `<配置目录>/ui_config.json`（主题、语言、活动栏顺序与隐藏、聊天停靠、断点与监视表达式、`agent_trace_capture` 开关等；旧 `native-ui.json` 自动迁移）；服务商档案单独保存在 `providers_config.json`。
 - **TEA_CONFIG_DIR**：覆盖 Tea 主目录（配置 + 会话记录，默认 `~/.tea`）的环境变量；设置后不再读写 `~/.tea`。相关变量：`TEA_HOME`、`TEA_BIN`、`TEA_TRACE`、`TEA_TEAM_DIR`、`TEA_BUS_DIR`、`TEA_AUDIT_PLUGIN_PATH` / `TEA_AUDIT_PLUGIN_BIN`。
 - **TEA_UI_STATE**：启动时应用桌面 UI 状态（逗号分隔）的环境变量，例如 `TEA_UI_STATE=trace=1` 直接打开调用追踪窗口、`TEA_UI_STATE=settings=agent_trace` 打开设置页；也用于无头 / 截图测试。

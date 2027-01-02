@@ -26,6 +26,8 @@ serde.workspace = true
 serde_json.workspace = true
 tea-config = { path = "../tea-config" }
 tea-context = { path = "../tea-context" }
+tea-runner = { path = "../tea-runner" }
+
 tea-team = { path = "../tea-team" }
 tea-bus = { path = "../tea-bus" }
 tea-workspace = { path = "../tea-workspace" }

@@ -744,6 +744,9 @@ fn bench_trace_view() {
 fn bench_trace_search() {
     let (_cfg, mut b) = trace_bench_app(200);
     b.app.trace_query = "needle".into();
+    // Intentionally pre-populate `filter_cache`: this label budgets cached-filter
+    // frame drawing, NOT cold trace search. Cold matcher semantics and short-
+    // circuit parity are covered by `tea_trace::search` unit tests.
     let filtered = b.app.filtered_trace_records();
     println!("PERF trace_search input: records={} query=needle matches={}", b.app.trace_records.len(), filtered.len());
     b.measure("trace_search", 2, 20);

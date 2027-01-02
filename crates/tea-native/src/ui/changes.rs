@@ -197,6 +197,7 @@ pub fn draw_diff_view(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::
     let painter = ui.painter().with_clip_rect(rect);
 
     let change = app.ai_changes().into_iter().find(|c| c.path == path);
+    let command_only = change.as_ref().is_some_and(|c| c.command_only);
     let decision = app.diff_decisions.get(path).cloned();
     let tool = change.as_ref().map(|c| c.tool.clone()).or_else(|| app.diff_tool.get(path).cloned()).unwrap_or_default();
     let loading = app.diff_loading.contains(path);
@@ -247,13 +248,15 @@ pub fn draw_diff_view(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::
         }
         app.diff_button_rects.push(("close".to_string(), cr));
 
-        // Revert change
-        let revert_label = t("Revert change");
-        let rresp = header_action(ui, pal, &revert_label, Btn::DangerGhost, can_act);
-        buttons_left = buttons_left.min(rresp.rect.left());
-        app.diff_button_rects.push(("revert".to_string(), rresp.rect));
-        if rresp.clicked() {
-            action = Some("revert");
+        if !command_only {
+            // Revert change
+            let revert_label = t("Revert change");
+            let rresp = header_action(ui, pal, &revert_label, Btn::DangerGhost, can_act);
+            buttons_left = buttons_left.min(rresp.rect.left());
+            app.diff_button_rects.push(("revert".to_string(), rresp.rect));
+            if rresp.clicked() {
+                action = Some("revert");
+            }
         }
         // Confirm change
         let confirm_label = t("Confirm change");
@@ -359,7 +362,7 @@ pub fn draw_diff_view(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::
             if total_rows == 0 {
                 painter.text(rows_area.center(), Align2::CENTER_CENTER, t("No changes"), FontId::proportional(12.0), pal.muted);
             } else {
-                let before_note = t("pre-image unavailable");
+                let before_note = if command_only { t("Changed by command, cannot be undone") } else { t("pre-image unavailable") };
                 let trunc_note = t("Diff truncated");
                 ui.scope_builder(UiBuilder::new().max_rect(rows_area), |ui| {
                     ui.set_width(rows_area.width());

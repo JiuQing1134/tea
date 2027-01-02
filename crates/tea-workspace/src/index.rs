@@ -17,6 +17,7 @@
 //!   2 MiB; returns 1-based line/char-column and a trimmed preview.
 
 use crate::normalize_rel_path;
+use crate::text_file::{decode, is_binary};
 use ignore::{WalkBuilder, WalkState};
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
@@ -553,9 +554,10 @@ pub fn search_content(root: &Path, query: &str, case_sensitive: bool, regex: boo
             continue;
         }
         let Ok(data) = std::fs::read(&full) else { continue };
-        if data.iter().take(8192).any(|&b| b == 0) {
-            continue; // binary
+        if is_binary(&data[..data.len().min(8192)]) {
+            continue;
         }
+        let data = decode(&data, None).map(|(text, _)| text.into_owned().into_bytes()).unwrap_or(data);
         out.files_scanned += 1;
         let mut offsets: Vec<usize> = Vec::new();
         let mut lengths: Vec<usize> = Vec::new();
@@ -910,6 +912,19 @@ mod tests {
         idx.refresh();
         assert_eq!(idx.file_count(), 2);
         assert!(idx.search("b.txt", 5).iter().any(|m| m.path == "b.txt"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn content_search_looks_into_other_encodings() {
+        let root = tmp("encodings");
+        std::fs::write(root.join("old.c"), b"int a;\r\n// \xD6\xD0\xCE\xC4 total\r\n").unwrap();
+        for query in ["total", "中文"] {
+            let found = search_content(&root, query, true, false, 10).unwrap().matches;
+            let col = if query == "total" { 7 } else { 4 };
+            assert_eq!(found, vec![ContentMatch { path: "old.c".into(), line: 2, col, preview: "// 中文 total".into() }]);
+        }
+        assert_eq!(crate::symbols::extract_file_symbols(&root, "old.c").len(), crate::symbols::extract_symbols(Path::new("old.c"), "int a;\n").len());
         let _ = std::fs::remove_dir_all(&root);
     }
 

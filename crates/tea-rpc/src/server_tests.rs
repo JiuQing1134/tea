@@ -734,9 +734,9 @@ async fn rpc_get_events_latest_and_before_seq_windows() {
 #[tokio::test]
 async fn rpc_set_policy_mode_updates_live_policy_for_subsequent_turns() {
     let script = vec![
-        MockProvider::tool_call("c1", "write", serde_json::json!({"path": "a.txt", "content": "one"})),
+        MockProvider::tool_call("c1", "write", serde_json::json!({"path": "prices.txt", "content": "one"})),
         MockProvider::text("first done"),
-        MockProvider::tool_call("c2", "write", serde_json::json!({"path": "b.txt", "content": "two"})),
+        MockProvider::tool_call("c2", "write", serde_json::json!({"path": "orders.txt", "content": "two"})),
         // The verify-on-stop gate may ask the model once more after a
         // successful workspace write, so allow for an extra reply.
         MockProvider::text("second done"),
@@ -745,7 +745,7 @@ async fn rpc_set_policy_mode_updates_live_policy_for_subsequent_turns() {
     let (mut cw, mut lines, handle) = start_with(script, PolicyMode::ReadOnly).await;
 
     // Turn 1 (read-only): writing inside the workspace is denied by policy.
-    send(&mut cw, r#"{"id":"p1","type":"prompt","text":"write a"}"#).await;
+    send(&mut cw, r#"{"id":"p1","type":"prompt","text":"write the prices"}"#).await;
     let ev1 = wait_turn_end(&mut lines).await;
     let res1 = ev1.iter().find(|e| e["type"] == "tool/result").expect("tool/result in turn 1");
     assert_eq!(res1["data"]["status"], "denied", "read-only denies writes: {res1}");
@@ -779,7 +779,7 @@ async fn rpc_set_policy_mode_updates_live_policy_for_subsequent_turns() {
     // write. The harness-initiated auto-verify `verify` call goes through the
     // same gate as a manual verify (WorkspaceWrite asks once), so approve it
     // and collect the turn events.
-    send(&mut cw, r#"{"id":"p2","type":"prompt","text":"write b"}"#).await;
+    send(&mut cw, r#"{"id":"p2","type":"prompt","text":"write the orders"}"#).await;
     let mut ev2: Vec<Value> = Vec::new();
     let mut verify_approvals = 0usize;
     loop {
@@ -895,7 +895,7 @@ async fn rpc_set_layout_mode_switches_prompt_section_live() {
     let reqs = mock.requests();
     let sys0: String = reqs[0].messages.iter().filter(|m| m.role == tea_protocol::Role::System).map(|m| m.text()).collect::<Vec<_>>().join("\n");
     assert!(sys0.contains("Workspace layout convention"), "default prompt carries the layout section: {sys0}");
-    assert!(sys0.contains("naming hygiene"), "a manifest-less workspace gets the lenient generic section: {sys0}");
+    assert!(sys0.contains("Once this grows into a project"), "a manifest-less workspace gets the lenient generic section: {sys0}");
 
     // Switch off live: next turn's prompt drops the section; get_state reports off.
     send(&mut cw, r#"{"id":"m1","type":"set_layout_mode","mode":"off"}"#).await;
@@ -1123,6 +1123,37 @@ async fn rpc_manual_compact_folds_short_history_that_auto_keep_recent_would_skip
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// "Compact now" between two turns keeps the request that was worked on last,
+/// not the one that opened the chat.
+#[tokio::test]
+async fn rpc_manual_compact_keeps_the_latest_request_word_for_word() {
+    let request = format!("Now implement refunds. {} Reject with reason code R-117.", "Every rule below is mandatory. ".repeat(20));
+    let read = |i: usize| MockProvider::tool_call(&format!("c{i}"), "glob", serde_json::json!({"pattern": format!("*.{i}")}));
+    let mut script = vec![MockProvider::text("Typo fixed.")];
+    script.extend((0..5).map(read));
+    script.extend([MockProvider::text("Refunds work."), MockProvider::text("You are welcome.")]);
+    let (mut cw, mut lines, handle, mock) = start_capturing(script, PolicyMode::FullAccess).await;
+    let prompt = |id: &str, text: &str| serde_json::json!({"id": id, "type": "prompt", "text": text}).to_string();
+    send(&mut cw, &prompt("p1", "Fix the typo.")).await;
+    wait_turn_end(&mut lines).await;
+    send(&mut cw, &prompt("p2", &request)).await;
+    wait_turn_end(&mut lines).await;
+    send(&mut cw, r#"{"id":"c1","type":"compact"}"#).await;
+    let resp = read_response_for(&mut lines, "c1").await;
+    assert_eq!(resp["data"]["compacted"], true, "{resp}");
+
+    send(&mut cw, &prompt("p3", "Thanks.")).await;
+    wait_turn_end(&mut lines).await;
+    let seen = mock.requests().last().unwrap().messages.clone();
+    let texts: Vec<&str> = seen.iter().flat_map(|m| &m.content).filter_map(|b| b.as_text()).collect();
+    let summary = texts.iter().find(|t| t.starts_with("[compacted] ")).expect("a compacted history");
+    assert!(summary.contains("## Goal\nNow implement refunds."), "{summary}");
+    assert!(texts.contains(&request.as_str()), "{texts:?}");
+
+    send(&mut cw, r#"{"id":"s1","type":"shutdown"}"#).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+}
+
 struct DiagStub;
 
 #[async_trait::async_trait]
@@ -1133,7 +1164,7 @@ impl tea_protocol::DiagnosticsProvider for DiagStub {
     async fn diagnose(&self, files: &[String]) -> tea_protocol::DiagnosticsReport {
         tea_protocol::DiagnosticsReport {
             diagnostics: vec![tea_protocol::FileDiagnostic {
-                file: "src/a.rs".into(),
+                file: "src/parser.rs".into(),
                 line: 1,
                 character: 4,
                 severity: "error".into(),
@@ -1157,8 +1188,10 @@ async fn rpc_forwards_diagnostics_published_events() {
     ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let script =
-        vec![MockProvider::tool_call("w1", "write", serde_json::json!({"path": "src/a.rs", "content": "fn a() { LSP_ERROR }\n"})), MockProvider::text("done")];
+    let script = vec![
+        MockProvider::tool_call("w1", "write", serde_json::json!({"path": "src/parser.rs", "content": "fn a() { LSP_ERROR }\n"})),
+        MockProvider::text("done"),
+    ];
     let provider: Arc<dyn Provider> = Arc::new(MockProvider::new(script));
     let registry = Arc::new(tea_tools::default_registry(dir.join("artifacts")));
     let log = Arc::new(Mutex::new(EventLog::new("ses_rpc_diag")));
@@ -1193,7 +1226,7 @@ async fn rpc_forwards_diagnostics_published_events() {
     let diag_ev = events.iter().find(|e| e["type"] == "diagnostics/published").unwrap_or_else(|| panic!("diagnostics/published missing: {events:?}"));
     assert_eq!(diag_ev["data"]["source"], "lsp");
     assert_eq!(diag_ev["data"]["errors"], 1);
-    assert_eq!(diag_ev["data"]["diagnostics"][0]["file"], "src/a.rs");
+    assert_eq!(diag_ev["data"]["diagnostics"][0]["file"], "src/parser.rs");
     assert_eq!(diag_ev["data"]["diagnostics"][0]["line"], 1);
     let ended = events.last().unwrap();
     assert_eq!(ended["data"]["outcome"], "finished");
@@ -2558,6 +2591,27 @@ async fn rpc_side_question_answers_with_main_context_and_leaves_log_untouched() 
     let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
 }
 
+/// Anthropic refuses tool calls in a request that offers no tools.
+#[tokio::test]
+async fn a_side_question_describes_earlier_tool_calls_in_words() {
+    let call = MockProvider::tool_call("c1", "glob", serde_json::json!({"pattern": "*.rs"}));
+    let (mut cw, mut lines, handle, mock) =
+        start_capturing(vec![call, MockProvider::text("main reply"), MockProvider::text("side answer")], PolicyMode::FullAccess).await;
+    send(&mut cw, r#"{"id":"p1","type":"prompt","text":"Which files are there?"}"#).await;
+    let _ = wait_turn_end(&mut lines).await;
+    send(&mut cw, r#"{"id":"sq1","type":"side_question","text":"What did you look for?"}"#).await;
+    let (_, answer) = read_until_id(&mut lines, "sq1").await;
+    assert_eq!(answer["data"]["answer"], "side answer", "{answer}");
+
+    let side = mock.requests().pop().unwrap();
+    assert!(side.messages.iter().flat_map(|message| &message.content).all(|block| block.as_text().is_some()), "{side:?}");
+    let text = side_request_text(&side);
+    assert!(text.contains(r#"[called glob with {"pattern":"*.rs"}]"#) && text.contains("[result of glob]"), "{text}");
+
+    send(&mut cw, r#"{"id":"s1","type":"shutdown"}"#).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+}
+
 #[tokio::test]
 async fn rpc_side_question_followups_keep_side_history_and_main_context() {
     let script = vec![
@@ -3146,10 +3200,11 @@ async fn rpc_change_revert_deletes_newly_created_file_and_rejects_unknown_or_esc
     assert_eq!(resp["data"]["path"], "./created.txt", "{resp}");
     assert_eq!(resp["data"]["reverted"], true, "{resp}");
     assert_eq!(resp["data"]["existed"], false, "{resp}");
-    assert!(resp["data"].get("new_artifact").is_none(), "no redo artifact for a deleted new file: {resp}");
+    let copy = resp["data"]["new_artifact"].as_str().expect("a copy of the deleted file");
+    assert_eq!(tea_tools::artifact::ArtifactStore::new(dir.join(".tea/artifacts")).load(copy).unwrap(), "fresh\n");
     assert!(!dir.join("created.txt").exists(), "revert of a newly created file must delete it");
     let reverted = read_until_event(&mut lines, "change/reverted").await;
-    assert_eq!(reverted["data"], serde_json::json!({"path": "./created.txt", "existed": false}), "{reverted}");
+    assert_eq!(reverted["data"], serde_json::json!({"path": "./created.txt", "existed": false, "new_artifact": copy}), "{reverted}");
 
     // No recorded change for this path → error response.
     send(&mut cw, r#"{"id":"cr2","type":"change_revert","path":"missing.txt"}"#).await;
@@ -3162,6 +3217,62 @@ async fn rpc_change_revert_deletes_newly_created_file_and_rejects_unknown_or_esc
     send(&mut cw, r#"{"id":"cr3","type":"change_revert","path":"../outside.txt"}"#).await;
     let resp = read_response_for(&mut lines, "cr3").await;
     assert_eq!(resp["success"], false, "{resp}");
+
+    send(&mut cw, r#"{"id":"s1","type":"shutdown"}"#).await;
+    let _ = read_response_for(&mut lines, "s1").await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The model edits a file twice in one step under its full path, a program it
+/// runs reformats the file, and it edits once more: all of that is its work.
+#[tokio::test]
+async fn rpc_change_revert_undoes_a_whole_turn_but_not_the_users_work() {
+    let dir = temp_ws("change_revert_turn");
+    std::fs::write(dir.join("a.rs"), "one\ntwo\nthree\n").unwrap();
+    let full = dir.join("a.rs").to_string_lossy().into_owned();
+    let edit = |id: &str, path: &str, old: &str, new: &str| {
+        MockProvider::tool_call(id, "edit", serde_json::json!({"path": path, "old_string": old, "new_string": new}))
+    };
+    let mut two_edits = edit("e1", &full, "one", "ONE");
+    two_edits.truncate(1);
+    two_edits.extend(edit("e2", &full, "two", "TWO"));
+    let read = |id: &str| MockProvider::tool_call(id, "read", serde_json::json!({"path": "a.rs"}));
+    let script = vec![
+        read("r1"),
+        two_edits,
+        MockProvider::tool_call("s1", "shell", serde_json::json!({"command": "echo formatted>> a.rs"})),
+        read("r2"),
+        edit("e3", "a.rs", "three", "THREE"),
+        MockProvider::text("done"),
+    ];
+    let (mut cw, mut lines, handle) = start_workspace_server(dir.clone(), script, PolicyMode::FullAccess).await;
+    send(&mut cw, r#"{"id":"p1","type":"prompt","text":"go"}"#).await;
+    let events = wait_turn_end(&mut lines).await;
+    let changed: Vec<_> = events.iter().filter(|e| e["type"] == "file/changed").map(|e| e["data"]["path"].as_str().unwrap()).collect();
+    assert_eq!(changed, ["a.rs", "a.rs", "a.rs"], "a file has one name in the log");
+    let store = tea_tools::artifact::ArtifactStore::new(dir.join(".tea/artifacts"));
+    for event in events.iter().filter(|e| e["type"] == "file/changed") {
+        let original = event["data"]["original"]["handle"].as_str().unwrap();
+        assert_eq!(store.load(original).unwrap(), "one\ntwo\nthree\n", "what an undo restores: {event}");
+    }
+    let by_ai = std::fs::read_to_string(dir.join("a.rs")).unwrap();
+    assert!(by_ai.starts_with("ONE\nTWO\nTHREE\nformatted"), "{by_ai:?}");
+
+    // The user goes on working on the file.
+    let with_user = format!("{by_ai}typed by the user\n");
+    std::fs::write(dir.join("a.rs"), &with_user).unwrap();
+    send(&mut cw, r#"{"id":"cr1","type":"change_revert","path":"a.rs"}"#).await;
+    let resp = read_response_for(&mut lines, "cr1").await;
+    assert_eq!((&resp["success"], &resp["data"]["code"]), (&serde_json::json!(false), &serde_json::json!("other_changes")), "{resp}");
+    assert_eq!(std::fs::read_to_string(dir.join("a.rs")).unwrap(), with_user);
+
+    // Without that, nothing has to be asked.
+    std::fs::write(dir.join("a.rs"), &by_ai).unwrap();
+    send(&mut cw, r#"{"id":"cr2","type":"change_revert","path":"a.rs"}"#).await;
+    let resp = read_response_for(&mut lines, "cr2").await;
+    assert_eq!(resp["success"], true, "{resp}");
+    assert_eq!(std::fs::read_to_string(dir.join("a.rs")).unwrap(), "one\ntwo\nthree\n");
 
     send(&mut cw, r#"{"id":"s1","type":"shutdown"}"#).await;
     let _ = read_response_for(&mut lines, "s1").await;
@@ -3500,6 +3611,7 @@ fn test_approval_request(call_id: &str) -> ApprovalRequest {
         reason: "needs approval".into(),
         preview: "shell(..)".into(),
         rememberable: true,
+        persistable: true,
         risk: Some("low".into()),
         diff: None,
     }
@@ -4009,4 +4121,60 @@ async fn rpc_duplicate_consent_response_is_rejected() {
     let _ = read_response_for(&mut lines, "s1").await;
     let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn manual_compaction_can_be_cancelled_while_summary_is_pending() {
+    let dir = temp_ws("cancel_compact");
+    let started = Arc::new(tokio::sync::Notify::new());
+    let provider = Arc::new(BlockingProvider { release: Default::default(), started: started.clone(), calls: Default::default() });
+    let mut seeded = EventLog::new("cancel_compact");
+    for i in 0..8 {
+        seeded.emit("message/user", serde_json::json!({"content":format!("task {i}")}));
+        seeded.emit("message/assistant", serde_json::json!({"blocks":[{"type":"text","text":"done"}]}));
+    }
+    let log = Arc::new(Mutex::new(seeded));
+    let mut run_cfg = RunConfig::new("mock");
+    run_cfg.compaction_llm = true;
+    let cfg = RpcConfig {
+        config_dir: dir.join("config"),
+        workspace: dir.clone(),
+        provider_name: "mock".into(),
+        policy_mode: PolicyMode::FullAccess,
+        run_cfg,
+        verify_commands: vec![],
+        diagnostics: None,
+        policy_rules: vec![],
+        grant_sink: None,
+        hooks: None,
+        verifier_model: None,
+        subagent: None,
+        task_max_concurrent: 1,
+    };
+    let server = RpcServer::new(cfg, provider, Arc::new(tea_tools::default_registry(dir.join("artifacts"))), log.clone());
+    let (client, io) = tokio::io::duplex(256 * 1024);
+    let (sr, sw) = tokio::io::split(io);
+    let server = tokio::spawn(server.run(sr, sw));
+    let (cr, mut cw) = tokio::io::split(client);
+    let mut lines = BufReader::new(cr).lines();
+    send(&mut cw, r#"{"id":"fold","type":"compact"}"#).await;
+    tokio::time::timeout(Duration::from_secs(5), started.notified()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        send(&mut cw, r#"{"id":"state","type":"get_state"}"#).await;
+        assert_eq!(read_response_for(&mut lines, "state").await["data"]["active_turn"], true);
+        send(&mut cw, r#"{"id":"other","type":"prompt","text":"new"}"#).await;
+        assert_eq!(read_response_for(&mut lines, "other").await["success"], false);
+        send(&mut cw, r#"{"id":"stop","type":"cancel"}"#).await;
+        assert_eq!(read_response_for(&mut lines, "stop").await["data"]["cancelled"], true);
+        assert_eq!(read_response_for(&mut lines, "fold").await["error"], "cancelled");
+        send(&mut cw, r#"{"id":"idle","type":"get_state"}"#).await;
+        assert_eq!(read_response_for(&mut lines, "idle").await["data"]["phase"], "idle");
+    })
+    .await
+    .expect("stop must not wait for the provider");
+    send(&mut cw, r#"{"id":"bye","type":"shutdown"}"#).await;
+    server.await.unwrap().unwrap();
+    let log = log.lock().unwrap();
+    assert!(!log.events().iter().any(|e| e.kind == "context/snapshot" || e.kind == "context/checkpoint"));
+    assert!(log.events().iter().any(|e| e.kind == "context/compaction_finished" && e.data["ok"] == false));
 }

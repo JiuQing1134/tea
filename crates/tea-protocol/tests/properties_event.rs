@@ -5,7 +5,6 @@
 //! `tea_protocol::event` API only.
 
 use proptest::prelude::*;
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -127,11 +126,7 @@ fn expand_ops(ops: &[Op]) -> Vec<Event> {
     events
 }
 
-/// Independent reference scan: from the last `context/snapshot` onward (or the
-/// whole log), a call id is orphaned iff it appears as a call
-/// (`message/assistant` tool_call block, `tool/call`, or a snapshot message's
-/// `ToolCall`) and never appears as a `tool/result` (event or snapshot
-/// `ToolResult`); order = first appearance.
+/// Only a result following a call can close that occurrence of its id.
 fn reference_orphans(events: &[Event]) -> Vec<String> {
     let start = events.iter().rposition(|e| e.kind == "context/snapshot");
     let slice = match start {
@@ -139,8 +134,7 @@ fn reference_orphans(events: &[Event]) -> Vec<String> {
         None => events,
     };
     let mut calls: Vec<String> = Vec::new();
-    let mut results: HashSet<String> = HashSet::new();
-    let mut note_call = |id: &str| {
+    let note_call = |calls: &mut Vec<String>, id: &str| {
         if !calls.iter().any(|c| c == id) {
             calls.push(id.to_string());
         }
@@ -151,19 +145,19 @@ fn reference_orphans(events: &[Event]) -> Vec<String> {
                 for b in e.data["blocks"].as_array().into_iter().flatten() {
                     if b["type"] == "tool_call" {
                         if let Some(id) = b["id"].as_str() {
-                            note_call(id);
+                            note_call(&mut calls, id);
                         }
                     }
                 }
             }
             "tool/call" => {
                 if let Some(id) = e.data["call_id"].as_str() {
-                    note_call(id);
+                    note_call(&mut calls, id);
                 }
             }
             "tool/result" => {
                 if let Some(id) = e.data["call_id"].as_str() {
-                    results.insert(id.to_string());
+                    calls.retain(|c| c != id);
                 }
             }
             "context/snapshot" => {
@@ -171,9 +165,9 @@ fn reference_orphans(events: &[Event]) -> Vec<String> {
                     let Ok(msg) = serde_json::from_value::<Message>(m.clone()) else { continue };
                     for b in msg.content {
                         match b {
-                            tea_protocol::Block::ToolCall { id, .. } => note_call(&id),
+                            tea_protocol::Block::ToolCall { id, .. } => note_call(&mut calls, &id),
                             tea_protocol::Block::ToolResult { call_id, .. } => {
-                                results.insert(call_id);
+                                calls.retain(|c| c != &call_id);
                             }
                             _ => {}
                         }
@@ -183,7 +177,7 @@ fn reference_orphans(events: &[Event]) -> Vec<String> {
             _ => {}
         }
     }
-    calls.into_iter().filter(|c| !results.contains(c)).collect()
+    calls
 }
 
 proptest! {
@@ -245,11 +239,8 @@ fn prop_bug_011_mark_orphans_unknown_balances_log() {
             // Seq stays contiguous 1..=len.
             let seqs: Vec<u64> = log.events().iter().map(|e| e.seq).collect();
             prop_assert_eq!(seqs, (1..=log.len() as u64).collect::<Vec<_>>());
-            // Within the scope after the latest snapshot, each previously
-            // orphaned id now has exactly one result event, and it is the
-            // synthetic unknown result. (An older result before a snapshot is
-            // superseded by the snapshot and stays untouched.)
-            let scope_start = log.events().iter().rposition(|e| e.kind == "context/snapshot").unwrap_or(0);
+            // Count only newly synthesized events. Earlier calls can reuse an id.
+            let scope_start = log.len() - marked.len();
             for id in &marked {
                 let results: Vec<&Event> =
                     log.events()[scope_start..].iter().filter(|e| e.kind == "tool/result" && e.data["call_id"].as_str() == Some(id.as_str())).collect();

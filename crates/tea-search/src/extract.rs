@@ -12,8 +12,8 @@
 //! | `message/assistant` tool_call blocks | `ToolName`, `ToolArgs` | names joined with ` `, argument JSON joined with `\n` |
 //! | `tool/call` not covered by an assistant tool_call block | `ToolName`, `ToolArgs` | name, arguments (`arguments` or legacy `args`) |
 //!
-//! `tool/call` events whose `call_id` already appeared as an assistant
-//! `tool_call` block are skipped so a tool call is indexed once. Every text is
+//! `tool/call` events matching a pending assistant `tool_call` block are
+//! skipped so a tool call is indexed once. Every text is
 //! capped at [`DOC_MAX_CHARS`] characters; the remainder is dropped and the
 //! chunk metadata records `truncated = true`.
 //!
@@ -23,7 +23,7 @@
 //! log by `(seq, field)` without storing the text in the index.
 
 use crate::types::Field;
-use std::collections::HashSet;
+use std::collections::BTreeSet;
 use tea_protocol::Event;
 
 /// Maximum characters of a single indexed doc. Longer texts are cut to this
@@ -120,50 +120,35 @@ pub fn extract_docs(events: &[Event]) -> Vec<Doc> {
 
 /// Extraction with truncation flags, title bookkeeping and max seq.
 pub(crate) fn extract_docs_detailed(events: &[Event]) -> Extracted {
+    extract_batch(events, &mut BTreeSet::new())
+}
+
+/// A batch can end between an assistant message and its tool/call events.
+/// Carry just the pending calls through the same cursor as the indexed docs.
+pub(crate) fn extract_batch(events: &[Event], pending_calls: &mut BTreeSet<String>) -> Extracted {
     let mut max_seq = 0u64;
-    let mut covered_calls: HashSet<&str> = HashSet::new();
     let mut explicit_title: Option<(u64, String)> = None;
     let mut first_user_title: Option<(u64, String)> = None;
-
-    // Pass 1: tool call ids already covered by assistant blocks, titles, max seq.
+    let mut event_docs: Vec<(u64, Doc, bool)> = Vec::new();
     for ev in events {
         max_seq = max_seq.max(ev.seq);
         match ev.kind.as_str() {
-            "message/assistant" => {
-                if let Some(blocks) = ev.data.get("blocks").and_then(|b| b.as_array()) {
-                    for b in blocks {
-                        if b.get("type").and_then(|t| t.as_str()) == Some("tool_call") {
-                            if let Some(id) = b.get("id").and_then(|i| i.as_str()).filter(|id| !id.is_empty()) {
-                                covered_calls.insert(id);
-                            }
-                        }
-                    }
-                }
-            }
             "session/created" | "session/titled" => {
                 if let Some(title) = ev.data.get("title").and_then(|t| t.as_str()).and_then(collapse_and_truncate_title) {
                     explicit_title = Some((ev.seq, title));
                 }
             }
-            "message/user" if first_user_title.is_none() => {
-                if let Some(content) = ev.data.get("content").and_then(|c| c.as_str()).and_then(collapse_and_truncate_title) {
-                    first_user_title = Some((ev.seq, content));
-                }
-            }
-            _ => {}
-        }
-    }
-
-    // Pass 2: docs in event order.
-    let mut event_docs: Vec<(u64, Doc, bool)> = Vec::new();
-    for ev in events {
-        match ev.kind.as_str() {
+            "turn/started" | "turn/ended" => pending_calls.clear(),
             "message/user" => {
                 if let Some(content) = ev.data.get("content").and_then(|c| c.as_str()) {
+                    if first_user_title.is_none() {
+                        first_user_title = collapse_and_truncate_title(content).map(|title| (ev.seq, title));
+                    }
                     push_doc(&mut event_docs, ev.seq, Field::User, "user", content);
                 }
             }
             "message/assistant" => {
+                pending_calls.clear();
                 let mut texts: Vec<&str> = Vec::new();
                 let mut reasonings: Vec<&str> = Vec::new();
                 let mut tool_names: Vec<&str> = Vec::new();
@@ -187,6 +172,9 @@ pub(crate) fn extract_docs_detailed(events: &[Event]) -> Extracted {
                                 }
                             }
                             "tool_call" => {
+                                if let Some(id) = b.get("id").and_then(|i| i.as_str()).filter(|id| !id.is_empty()) {
+                                    pending_calls.insert(id.to_owned());
+                                }
                                 if let Some(n) = b.get("name").and_then(|n| n.as_str()) {
                                     if !n.trim().is_empty() {
                                         tool_names.push(n);
@@ -222,7 +210,7 @@ pub(crate) fn extract_docs_detailed(events: &[Event]) -> Extracted {
             }
             "tool/call" => {
                 let call_id = ev.data.get("call_id").and_then(|c| c.as_str()).unwrap_or("");
-                if call_id.is_empty() || !covered_calls.contains(call_id) {
+                if !pending_calls.remove(call_id) {
                     if let Some(name) = ev.data.get("name").and_then(|n| n.as_str()) {
                         push_doc(&mut event_docs, ev.seq, Field::ToolName, "tool", name);
                     }

@@ -1,4 +1,14 @@
+#[path = "kernel/layout_tests.rs"]
+mod layout_tests;
+#[path = "kernel/turn_tests.rs"]
+mod turn_tests;
+use super::compaction::{compaction_threshold, output_reserve_tokens, summarizer_model_and_effort};
+use super::model_reply::MAX_STREAM_RETRIES;
 use super::*;
+use crate::approval::ApprovalRequest;
+use crate::injection::detect_prompt_injection;
+use crate::taint::*;
+use crate::tool_policy::*;
 use std::path::PathBuf;
 use tea_llm::mock::MockProvider;
 
@@ -702,19 +712,22 @@ async fn budget_max_steps() {
     assert!(matches!(out, RunOutcome::MaxSteps { .. }), "{out:?}");
 }
 
+/// A model that reads a long file, another part in every step. A summary is
+/// shorter than that; it would not be for a few words.
+fn reads_a_long_file(dir: &Path) -> Vec<Vec<StreamEvent>> {
+    let text: String = (1..=240).map(|n| format!("line {n}: enough text to make the result of a read worth folding\n")).collect();
+    std::fs::write(dir.join("a.txt"), text).unwrap();
+    let read = |step: usize| MockProvider::tool_call(&format!("c{step}"), "read", serde_json::json!({"path": "a.txt", "offset": step * 40 + 1, "limit": 40}));
+    (0..6).map(read).chain([MockProvider::text("done")]).collect()
+}
+
 #[tokio::test]
 async fn compacts_old_turns_when_context_window_small() {
     let dir = temp_dir("compact");
-    std::fs::write(dir.join("a.txt"), "line one\nline two\n").unwrap();
-    let mut script = Vec::new();
-    for i in 0..6 {
-        script.push(MockProvider::tool_call(&format!("c{i}"), "read", serde_json::json!({"path": "a.txt"})));
-    }
-    script.push(MockProvider::text("done"));
-    let (r, log) = runner(script, &dir);
+    let (r, log) = runner(reads_a_long_file(&dir), &dir);
     let mut cfg = RunConfig::new("mock");
     cfg.context_window = Some(900);
-    let out = r.run_turn("read a.txt repeatedly", &cfg, CancellationToken::new()).await;
+    let out = r.run_turn("read a.txt to its end", &cfg, CancellationToken::new()).await;
     assert!(matches!(out, RunOutcome::Finished { ref text } if text == "done"), "{out:?}");
     let log = log.lock().unwrap();
     let compacted = log.events().iter().find(|e| e.kind == "context/compacted");
@@ -1007,16 +1020,16 @@ async fn verify_gate_blocks_unverified_finalize_then_passes() {
         MockProvider::text("done"),       // auto-verify attempt 1 fails -> [auto-verify]
         MockProvider::text("still done"), // auto-verify attempt 2 fails -> [auto-verify]
         MockProvider::text("final"),      // auto-verify cap reached -> verify gate intercepts
-        MockProvider::tool_call("v1", "verify", serde_json::json!({"commands": ["echo ok"]})),
+        MockProvider::tool_call("v1", "verify", serde_json::json!({})),
         MockProvider::text("verified done"),
     ];
-    let (r, log, mock) = ScriptedVerifyTool::runner(script, &dir);
+    let (r, log, mock, _) = runner_with_verify(script, &dir, vec![false, false, true]);
     let out = r.run_turn("create a.txt", &RunConfig::new("mock"), CancellationToken::new()).await;
     assert!(matches!(out, RunOutcome::Finished { ref text } if text == "verified done"), "{out:?}");
     let log = log.lock().unwrap();
     assert_eq!(log.events().iter().filter(|e| e.kind == "verify/auto").count(), 2);
     assert_eq!(log.events().iter().filter(|e| e.kind == "verify/required").count(), 1);
-    assert!(log.events().iter().any(|e| e.kind == "verify/result" && e.data["passed"] == true && e.data["exit_code"].is_null()));
+    assert!(log.events().iter().any(|e| e.kind == "verify/result" && e.data["passed"] == true && e.data["call_id"] == "v1"));
     let ended = log.events().iter().rev().find(|e| e.kind == "turn/ended").unwrap();
     assert_eq!(ended.data["outcome"], "finished");
     assert_eq!(ended.data["verified"], "passed");
@@ -1337,9 +1350,7 @@ async fn auto_verify_cannot_bypass_policy_approval() {
     let dir = temp_dir("auto_verify_approval_deny");
     let script = vec![
         MockProvider::tool_call("w1", "write", serde_json::json!({"path": "a.txt", "content": "hello\n"})),
-        MockProvider::text("done"),  // auto-verify attempt 1 -> approval denied
-        MockProvider::text("again"), // auto-verify attempt 2 -> approval denied
-        MockProvider::text("final"), // cap reached -> verify gate intercepts
+        MockProvider::text("done"),
         MockProvider::text("last"),
     ];
     let (r, log, mock, calls) = runner_with_verify(script, &dir, vec![true]);
@@ -1353,24 +1364,24 @@ async fn auto_verify_cannot_bypass_policy_approval() {
     let out = r.run_turn("create a.txt", &RunConfig::new("mock"), CancellationToken::new()).await;
     assert!(matches!(out, RunOutcome::Finished { ref text } if text == "last"), "{out:?}");
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0, "denied auto-verify must never execute the verify tool");
-    assert_eq!(stub.calls.load(std::sync::atomic::Ordering::SeqCst), 2, "each auto-verify attempt asks the approver, capped at 2 per turn");
+    assert_eq!(stub.calls.load(std::sync::atomic::Ordering::SeqCst), 1, "only one approval after denial");
     {
         let log = log.lock().unwrap();
         let requested: Vec<_> = log.events().iter().filter(|e| e.kind == "approval/requested").collect();
-        assert_eq!(requested.len(), 2, "auto-verify must go through the approval gate: {requested:?}");
+        assert_eq!(requested.len(), 1, "auto-verify must go through the approval gate: {requested:?}");
         let call_ids: Vec<&str> = requested.iter().filter_map(|e| e.data["call_id"].as_str()).collect();
-        assert_eq!(call_ids, vec!["auto_verify_1", "auto_verify_2"], "{requested:?}");
+        assert_eq!(call_ids, vec!["auto_verify_1"], "{requested:?}");
         assert!(
             requested.iter().all(|e| e.data["tool"] == "verify" && e.data["action"] == "tool.verify" && e.data["resource"] == "verify(auto)"),
             "{requested:?}"
         );
         let decisions: Vec<&str> = log.events().iter().filter(|e| e.kind == "approval/decided").filter_map(|e| e.data["decision"].as_str()).collect();
-        assert_eq!(decisions, vec!["deny", "deny"], "the approver denial must be recorded for each attempt");
+        assert_eq!(decisions, vec!["deny"], "the approver denial must be recorded for each attempt");
         let autos: Vec<_> = log.events().iter().filter(|e| e.kind == "verify/auto").collect();
-        assert_eq!(autos.len(), 2, "{autos:?}");
+        assert_eq!(autos.len(), 1, "{autos:?}");
         assert!(autos.iter().all(|e| e.data["passed"] == false), "no auto-verify success may be recorded: {autos:?}");
         let results: Vec<_> = log.events().iter().filter(|e| e.kind == "verify/result" && e.data["auto"] == true).collect();
-        assert_eq!(results.len(), 2, "{results:?}");
+        assert_eq!(results.len(), 1, "{results:?}");
         assert!(results.iter().all(|e| e.data["passed"] == false && e.data["status"] == "denied"), "{results:?}");
         assert!(
             !log.events().iter().any(|e| e.kind == "tool/call" && e.data["name"] == "verify"),
@@ -1380,7 +1391,7 @@ async fn auto_verify_cannot_bypass_policy_approval() {
         assert_eq!(ended.data["verified"], "failed");
     }
     let reqs = mock.requests();
-    assert_eq!(reqs.len(), 5, "write step + 2 denied auto-verify attempts + verify gate + final");
+    assert_eq!(reqs.len(), 3, "one denial and no retry or repeat prompt");
     let feedback = reqs[2].messages.last().map(|m| m.text()).unwrap_or_default();
     assert!(feedback.starts_with("[auto-verify]"), "denial feedback missing: {feedback}");
     assert!(feedback.contains("blocked before execution"), "{feedback}");
@@ -1433,8 +1444,6 @@ async fn auto_verify_is_blocked_by_pre_tool_hook() {
     let script = vec![
         MockProvider::tool_call("w1", "write", serde_json::json!({"path": "a.txt", "content": "hello\n"})),
         MockProvider::text("done"),
-        MockProvider::text("again"),
-        MockProvider::text("final"),
         MockProvider::text("last"),
     ];
     let (r, log, mock, calls) = runner_with_verify(script, &dir, vec![true]);
@@ -1450,10 +1459,10 @@ async fn auto_verify_is_blocked_by_pre_tool_hook() {
     {
         let log = log.lock().unwrap();
         let hook_results: Vec<_> = log.events().iter().filter(|e| e.kind == "hook/result" && e.data["phase"] == "pre_tool").collect();
-        assert_eq!(hook_results.len(), 2, "each auto-verify attempt runs the pre_tool hook: {hook_results:?}");
+        assert_eq!(hook_results.len(), 1, "each auto-verify attempt runs the pre_tool hook: {hook_results:?}");
         assert!(hook_results.iter().all(|e| e.data["tool"] == "verify" && e.data["blocked"] == true), "{hook_results:?}");
         let autos: Vec<_> = log.events().iter().filter(|e| e.kind == "verify/auto").collect();
-        assert_eq!(autos.len(), 2, "{autos:?}");
+        assert_eq!(autos.len(), 1, "{autos:?}");
         assert!(autos.iter().all(|e| e.data["passed"] == false), "no auto-verify success may be recorded: {autos:?}");
         let results: Vec<_> = log.events().iter().filter(|e| e.kind == "verify/result" && e.data["auto"] == true).collect();
         assert!(results.iter().all(|e| e.data["passed"] == false && e.data["status"] == "denied"), "{results:?}");
@@ -1461,7 +1470,7 @@ async fn auto_verify_is_blocked_by_pre_tool_hook() {
         assert_eq!(ended.data["verified"], "failed");
     }
     let reqs = mock.requests();
-    assert_eq!(reqs.len(), 5, "write step + 2 blocked auto-verify attempts + verify gate + final");
+    assert_eq!(reqs.len(), 3, "one denial and no retry or repeat prompt");
     let feedback = reqs[2].messages.last().map(|m| m.text()).unwrap_or_default();
     assert!(feedback.starts_with("[auto-verify]"), "blocked feedback missing: {feedback}");
     assert!(feedback.contains("blocked before execution"), "{feedback}");
@@ -1610,6 +1619,56 @@ async fn lsp_diagnostics_gate_intercepts_once_then_marks_failed() {
     assert_eq!(ended.data["outcome"], "finished");
     assert_eq!(ended.data["verified"], "failed");
     assert_eq!(ended.data["diagnostics_errors"], 1);
+}
+
+struct SlowCleanDiagnostics;
+
+#[async_trait::async_trait]
+impl DiagnosticsProvider for SlowCleanDiagnostics {
+    fn handles(&self, file: &str) -> bool {
+        file.ends_with(".rs")
+    }
+    async fn diagnose(&self, files: &[String]) -> DiagnosticsReport {
+        tokio::time::sleep(std::time::Duration::from_millis(1_200)).await;
+        DiagnosticsReport { diagnostics: Vec::new(), available: true, note: None, files: files.to_vec() }
+    }
+}
+
+struct TimedProvider {
+    inner: MockProvider,
+    times: Arc<Mutex<Vec<std::time::Instant>>>,
+}
+
+#[async_trait::async_trait]
+impl Provider for TimedProvider {
+    async fn stream(&self, req: ModelRequest, cancel: CancellationToken) -> Result<tea_llm::provider::EventStream, LlmError> {
+        self.times.lock().unwrap().push(std::time::Instant::now());
+        self.inner.stream(req, cancel).await
+    }
+}
+
+#[tokio::test]
+async fn slow_lsp_does_not_delay_next_model_request() {
+    let dir = temp_dir("lsp_slow_overlap");
+    let times = Arc::new(Mutex::new(Vec::new()));
+    let provider: Arc<dyn Provider> = Arc::new(TimedProvider {
+        inner: MockProvider::new(vec![
+            MockProvider::tool_call("w1", "write", serde_json::json!({"path": "src/a.rs", "content": "fn a() {}\n"})),
+            MockProvider::tool_call("v1", "verify", serde_json::json!({"commands": ["echo ok"]})),
+            MockProvider::text("done"),
+        ]),
+        times: times.clone(),
+    });
+    let registry = Arc::new(tea_tools::default_registry(dir.join("artifacts")));
+    let log = Arc::new(Mutex::new(EventLog::new("ses_slow_lsp")));
+    let ctx = ToolCtx::new(&dir, dir.join("artifacts"));
+    let r = Runner::new(provider, registry, log, ctx).with_diagnostics(Arc::new(SlowCleanDiagnostics));
+    let out = r.run_turn("edit", &RunConfig::new("mock"), CancellationToken::new()).await;
+    assert!(matches!(out, RunOutcome::Finished { .. }), "{out:?}");
+    let times = times.lock().unwrap();
+    assert!(times.len() >= 3, "expected three model requests, got {}", times.len());
+    let gap = times[1].duration_since(times[0]);
+    assert!(gap < std::time::Duration::from_millis(800), "slow LSP delayed the next model request by {gap:?}");
 }
 
 #[tokio::test]
@@ -2792,7 +2851,7 @@ fn taint_side_effect_classification_includes_mcp_debug_job_verify() {
     }
     // Newly covered: every MCP tool (default side-effecting), debug, job,
     // verify, subagent.
-    for name in ["mcp__srv__write", "mcp__srv__read", "mcp.srv.write", "debug", "job", "verify", "subagent"] {
+    for name in ["mcp__srv__write", "mcp__srv__read", "mcp.srv.write", "debug", "job", "verify", "subagent", "plugin_market", "computer_act"] {
         assert!(is_taint_side_effect_tool(name), "{name} must be a taint side-effect tool");
     }
     // Pure read/inspect tools stay unaffected by taint escalation.
@@ -3006,6 +3065,27 @@ async fn grant_sink_records_only_rememberable_allow_always() {
     let out2 = r2.run_turn("run", &RunConfig::new("mock"), CancellationToken::new()).await;
     assert!(matches!(out2, RunOutcome::Finished { .. }), "{out2:?}");
     assert!(sink2.requests.lock().unwrap().is_empty(), "non-rememberable AllowAlways must not persist a grant");
+}
+
+#[tokio::test]
+async fn allow_always_for_repository_code_lasts_for_the_session_only() {
+    // The folder is empty, so neither command gets far.
+    for command in ["cargo test", "npm test"] {
+        let dir = temp_dir("grant_repo_code");
+        let call = |id: &str| MockProvider::tool_call(id, "shell", serde_json::json!({"command": command}));
+        let (r, log) = runner(vec![call("c1"), call("c2"), MockProvider::text("done")], &dir);
+        let approver = Arc::new(RecordingApprover { decision: ApprovalDecision::AllowAlways, calls: std::sync::atomic::AtomicUsize::new(0) });
+        let sink = Arc::new(RecordingGrantSink { requests: Mutex::new(Vec::new()) });
+        let policy = Arc::new(PolicyEngine::new(&dir, tea_policy::PolicyMode::WorkspaceWrite, vec![]));
+        let r = r.with_policy(policy).with_approver(approver.clone()).with_grant_sink(sink.clone());
+        r.run_turn("run", &RunConfig::new("mock"), CancellationToken::new()).await;
+        assert_eq!(approver.calls.load(std::sync::atomic::Ordering::SeqCst), 1, "{command}: the second call uses the session grant");
+        assert!(sink.requests.lock().unwrap().is_empty(), "{command}: nothing is saved for later sessions");
+        let log = log.lock().unwrap();
+        let decided: Vec<_> = log.events().iter().filter(|e| e.kind == "approval/decided").map(|e| e.data.clone()).collect();
+        assert_eq!(decided[0]["decision"], "allow_session", "{decided:?}");
+        assert_eq!(decided[0]["requested"], "allow_always", "{decided:?}");
+    }
 }
 
 #[tokio::test]
@@ -3653,16 +3733,10 @@ async fn summarizer_inherits_reasoning_effort_without_summarizer_role_model() {
 #[tokio::test]
 async fn compaction_bracket_events_wrap_existing_compaction_events() {
     let dir = temp_dir("compact_bracket");
-    std::fs::write(dir.join("a.txt"), "line one\nline two\n").unwrap();
-    let mut script = Vec::new();
-    for i in 0..6 {
-        script.push(MockProvider::tool_call(&format!("c{i}"), "read", serde_json::json!({"path": "a.txt"})));
-    }
-    script.push(MockProvider::text("done"));
-    let (r, log) = runner(script, &dir);
+    let (r, log) = runner(reads_a_long_file(&dir), &dir);
     let mut cfg = RunConfig::new("mock");
     cfg.context_window = Some(900); // small window → legacy fallback threshold (360)
-    let out = r.run_turn("read a.txt repeatedly", &cfg, CancellationToken::new()).await;
+    let out = r.run_turn("read a.txt to its end", &cfg, CancellationToken::new()).await;
     assert!(matches!(out, RunOutcome::Finished { ref text } if text == "done"), "{out:?}");
     let events = log.lock().unwrap().events().to_vec();
 
@@ -3835,7 +3909,7 @@ async fn context_tool_view_lists_messages_and_protects_current_turn() {
     assert!(preview.contains("pineapple"), "{preview}");
     assert!(preview.contains("[protected]"), "{preview}");
     assert!(preview.contains("Protected (current turn): #4–#4"), "{preview}");
-    assert!(preview.contains("Editable: #1–#3"), "{preview}");
+    assert!(preview.contains("Editable: #1–#2"), "{preview}");
     assert!(tr.data["status"] == "ok", "{}", tr.data["status"]);
     // A pure view never edits the context.
     assert!(events.iter().all(|e| e.kind != "context/edit"));
@@ -3868,6 +3942,7 @@ async fn context_tool_drop_applies_to_next_model_call_and_persists() {
                 Block::Reasoning { text, .. } => text.clone(),
                 Block::ToolCall { name, arguments, .. } => format!("{name}{arguments}"),
                 Block::ToolResult { content, .. } => content.iter().filter_map(|c| c.as_text()).collect::<Vec<_>>().join(""),
+                Block::RedactedReasoning { data } => data.clone(),
                 Block::Image { .. } => "[image]".into(),
             })
             .collect::<Vec<_>>()
@@ -3945,7 +4020,7 @@ async fn context_tool_replace_inserts_summary() {
         MockProvider::tool_call(
             "c2",
             "context",
-            serde_json::json!({"action": "replace", "from": 1, "to": 3, "summary": "Task was to read notes.txt; it is a grocery list."}),
+            serde_json::json!({"action": "replace", "from": 2, "to": 3, "summary": "Task was to read notes.txt; it is a grocery list."}),
         ),
         MockProvider::text("done"),
     ];
@@ -3959,8 +4034,9 @@ async fn context_tool_replace_inserts_summary() {
     assert!(matches!(out, RunOutcome::Finished { ref text } if text == "done"), "{out:?}");
     let seen = seen.lock().unwrap();
     let third = &seen[2];
-    assert_eq!(third.len(), 4, "system + summary + context call + context result: {third:#?}");
-    let summary_msg = &third[1];
+    assert_eq!(third.len(), 5, "system + request + summary + context call + context result: {third:#?}");
+    assert_eq!(third[1].text(), "read the notes file and summarise it");
+    let summary_msg = &third[2];
     assert_eq!(summary_msg.role, Role::User);
     assert_eq!(summary_msg.text(), "[context edit] Task was to read notes.txt; it is a grocery list.");
     let flat = |m: &Message| -> String {
@@ -3971,6 +4047,7 @@ async fn context_tool_replace_inserts_summary() {
                 Block::Reasoning { text, .. } => text.clone(),
                 Block::ToolCall { name, arguments, .. } => format!("{name}{arguments}"),
                 Block::ToolResult { content, .. } => content.iter().filter_map(|c| c.as_text()).collect::<Vec<_>>().join(""),
+                Block::RedactedReasoning { data } => data.clone(),
                 Block::Image { .. } => "[image]".into(),
             })
             .collect::<Vec<_>>()
@@ -3982,7 +4059,7 @@ async fn context_tool_replace_inserts_summary() {
     let events = log.lock().unwrap().events().to_vec();
     let edit = events.iter().find(|e| e.kind == "context/edit").expect("context/edit event");
     assert_eq!(edit.data["action"], "replace");
-    assert_eq!(edit.data["messages"], 3);
+    assert_eq!(edit.data["messages"], 2);
     assert_eq!(edit.data["summary_chars"].as_u64(), Some("Task was to read notes.txt; it is a grocery list.".chars().count() as u64));
     assert!(edit.data["tokens_saved_est"].as_u64().unwrap() > 0, "{:?}", edit.data);
     let derived = tea_session::derive_messages(&events);
@@ -4125,9 +4202,10 @@ async fn shell_cwd_outside_workspace_is_denied_or_asks_in_kernel() {
     // fail-closed denial without an approver; in-workspace cwd still runs.
     let dir2 = temp_dir("shell_cwd_gate_ww");
     std::fs::create_dir_all(dir2.join("sub")).unwrap();
+    let list = if cfg!(windows) { "dir" } else { "ls" };
     let script_ww = vec![
         MockProvider::tool_call("c1", "shell", serde_json::json!({"command": "echo hi", "cwd": "../"})),
-        MockProvider::tool_call("c2", "shell", serde_json::json!({"command": "ls", "cwd": "sub"})),
+        MockProvider::tool_call("c2", "shell", serde_json::json!({"command": list, "cwd": "sub"})),
         MockProvider::text("done"),
     ];
     let (r, log) = runner(script_ww, &dir2);
@@ -4604,19 +4682,28 @@ async fn allow_session_grant_persists_across_turns_and_clears_with_new_session()
 fn approval_request_maps_each_tool_to_its_real_policy_action_and_resource() {
     let dir = temp_dir("approval_mapping");
     let policy = PolicyEngine::new(&dir, tea_policy::PolicyMode::WorkspaceWrite, vec![]);
+    let ctx = ToolCtx::new(&dir, dir.join("artifacts"));
     let call = |name: &str, args: serde_json::Value| ToolCall { id: "c1".into(), name: name.into(), arguments: args };
-    let req = |name: &str, args: serde_json::Value| approval_request_for(&call(name, args), &policy);
+    let req = |name: &str, args: serde_json::Value| approval_request_for(&call(name, args), &policy, &ctx);
 
     // Generic `tool.<name>` / `<name>` fallback (same as evaluate_call_base).
     for (name, args) in [
         ("job", serde_json::json!({"action": "list"})),
-        ("web_fetch", serde_json::json!({"url": "https://example.com"})),
+        ("web_fetch", serde_json::json!({"url": "not an address"})),
         ("mcp__stub__feed", serde_json::json!({})),
     ] {
         let r = req(name, args);
         assert_eq!(r.action, format!("tool.{name}"), "{r:?}");
         assert_eq!(r.resource, name, "{r:?}");
     }
+    // A site, or one change to what is installed.
+    let r = req("web_fetch", serde_json::json!({"url": "https://example.com/a?b=c"}));
+    assert_eq!((r.action.as_str(), r.resource.as_str()), ("tool.web_fetch", "https://example.com"));
+    let r = req("plugin_market", serde_json::json!({"action": "search", "query": "git"}));
+    assert_eq!((r.action.as_str(), r.resource.as_str()), ("tool.plugin_market", "plugin_market(browse)"));
+    let r = req("plugin_market", serde_json::json!({"action": "install", "kind": "skill", "id": "git", "url": "https://example.com/r"}));
+    assert_eq!(r.resource, "plugin_market(install skill git https://example.com/r)");
+    assert_eq!(r.risk.as_deref(), Some("high"));
     let r = req("verify", serde_json::json!({}));
     assert_eq!((r.action.as_str(), r.resource.as_str()), ("tool.verify", "verify(auto)"));
     let r = req("verify", serde_json::json!({"commands": ["cargo test"]}));
@@ -4630,7 +4717,7 @@ fn approval_request_maps_each_tool_to_its_real_policy_action_and_resource() {
     assert_eq!((r.action.as_str(), r.resource.as_str()), ("memory.view", "project"));
     // Debug keeps its structured resource.
     let debug_call = call("debug", serde_json::json!({"action": "stack"}));
-    let r = approval_request_for(&debug_call, &policy);
+    let r = approval_request_for(&debug_call, &policy, &ctx);
     assert_eq!(r.action, "tool.debug");
     assert_eq!(r.resource, debug_resource(&debug_call));
     let launch = call("debug", serde_json::json!({"action": "launch", "program": "python", "args": ["-c", "print(1)"]}));
@@ -4707,35 +4794,60 @@ fn approval_risk_classifies_shell_paths_and_debug() {
 fn approval_diff_previews_write_edit_apply_patch_and_truncates() {
     let dir = temp_dir("approval_diff");
     std::fs::write(dir.join("note.txt"), "old line\n").unwrap();
-    let policy = PolicyEngine::new(&dir, PolicyMode::WorkspaceWrite, vec![]);
+    let ctx = ToolCtx::new(&dir, dir.join("artifacts"));
     let call = |name: &str, args: serde_json::Value| ToolCall { id: "c1".into(), name: name.into(), arguments: args };
 
     // write: before = current file, after = content.
-    let d = approval_diff(&call("write", serde_json::json!({"path": "note.txt", "content": "new line\n"})), &policy).unwrap();
+    let d = approval_diff(&call("write", serde_json::json!({"path": "note.txt", "content": "new line\n"})), &ctx).unwrap();
     assert!(d.contains("-    1| old line"), "{d}");
     assert!(d.contains("+    1| new line"), "{d}");
     // write to a brand-new file diffs against empty content.
-    let d = approval_diff(&call("write", serde_json::json!({"path": "fresh.txt", "content": "hello\n"})), &policy).unwrap();
+    let d = approval_diff(&call("write", serde_json::json!({"path": "fresh.txt", "content": "hello\n"})), &ctx).unwrap();
     assert!(d.contains("+    1| hello"), "{d}");
     assert!(!d.contains("-    1|"), "{d}");
     // edit: old_string → new_string (replace_all toggles all occurrences).
-    let d = approval_diff(&call("edit", serde_json::json!({"path": "note.txt", "old_string": "old", "new_string": "new"})), &policy).unwrap();
+    let d = approval_diff(&call("edit", serde_json::json!({"path": "note.txt", "old_string": "old", "new_string": "new"})), &ctx).unwrap();
     assert!(d.contains("-    1| old line"), "{d}");
     assert!(d.contains("+    1| new line"), "{d}");
     // apply_patch: the patch text itself is the preview.
     let patch = "*** Begin Patch\n*** Update File: note.txt\n@@\n-old line\n+new line\n*** End Patch";
-    let d = approval_diff(&call("apply_patch", serde_json::json!({"patch": patch})), &policy).unwrap();
+    let d = approval_diff(&call("apply_patch", serde_json::json!({"patch": patch})), &ctx).unwrap();
     assert!(d.contains("-old line") && d.contains("+new line"), "{d}");
 
     // Long diffs are truncated at 40_000 chars with a marker.
     let huge: String = (0..5000).map(|i| format!("line {i:04}\n")).collect();
-    let d = approval_diff(&call("write", serde_json::json!({"path": "fresh.txt", "content": huge})), &policy).unwrap();
+    let d = approval_diff(&call("write", serde_json::json!({"path": "fresh.txt", "content": huge})), &ctx).unwrap();
     assert!(d.ends_with("\n…[diff truncated]"), "tail: {:?}", d.chars().rev().take(40).collect::<String>());
     assert_eq!(d.chars().count(), MAX_APPROVAL_DIFF_CHARS + "\n…[diff truncated]".chars().count());
 
     // Non-file tools (and malformed arguments) have no diff.
-    assert!(approval_diff(&call("shell", serde_json::json!({"command": "rm -rf build"})), &policy).is_none());
-    assert!(approval_diff(&call("write", serde_json::json!({"path": "note.txt"})), &policy).is_none());
+    assert!(approval_diff(&call("shell", serde_json::json!({"command": "rm -rf build"})), &ctx).is_none());
+    assert!(approval_diff(&call("write", serde_json::json!({"path": "note.txt"})), &ctx).is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What the user approves has to be visible, also in files as Windows has them.
+#[test]
+fn the_approval_shows_a_multi_line_edit_of_any_text_file() {
+    let dir = temp_dir("approval_diff_crlf");
+    let ctx = ToolCtx::new(&dir, dir.join("artifacts"));
+    let edit = ToolCall {
+        id: "c".into(),
+        name: "edit".into(),
+        arguments: serde_json::json!({"path": "a.c", "old_string": "int a;\nint b;", "new_string": "int a;\nlong b;"}),
+    };
+    for start in [&b"// ok\r\n"[..], b"// \xD6\xD0\xCE\xC4\r\n"] {
+        std::fs::write(dir.join("a.c"), [start, b"int a;\r\nint b;\r\n"].concat()).unwrap();
+        let shown = approval_diff(&edit, &ctx).unwrap();
+        assert!(shown.contains("-    3| int b;") && shown.contains("+    3| long b;"), "{shown}");
+    }
+
+    // `測試` in Big5, as the user told Tea.
+    std::fs::write(dir.join("a.c"), b"// \xB4\xFA\xB8\xD5\n").unwrap();
+    ctx.ledger.lock().unwrap().name_encoding(&dir.join("a.c"), tea_tools::text_file::Encoding::named("big5").unwrap());
+    let write = ToolCall { id: "c".into(), name: "write".into(), arguments: serde_json::json!({"path": "a.c", "content": ""}) };
+    let shown = approval_diff(&write, &ctx).unwrap();
+    assert!(shown.contains("-    1| // 測試"), "{shown}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -5689,7 +5801,8 @@ async fn layout_shell_post_scan_flags_new_root_entries() {
     let res = evs.iter().find(|e| e.kind == "tool/result" && e.data["call_id"] == "s1").unwrap();
     assert_eq!(res.data["status"], "ok", "{:?}", res.data);
     let preview = res.data["preview"].as_str().unwrap_or("");
-    assert!(preview.contains("[layout] note: new top-level entry `stray.txt` appeared after shell/verify"), "{preview}");
+    assert!(preview.contains("[layout] note: a command created files that need another place or name. `stray.txt` does not belong"), "{preview}");
+    assert!(preview.contains("Suggested path: `docs/stray.txt`"), "{preview}");
     assert!(
         evs.iter().any(|e| e.kind == "layout/suspicious" && e.data["path"] == "stray.txt" && e.data["source"] == "shell" && e.data["call_id"] == "s1"),
         "layout/suspicious event"
@@ -6075,14 +6188,11 @@ async fn inv_r_03_verifier_call_observes_cancellation() {
 }
 
 #[tokio::test]
-async fn inv_r_03_verifier_call_times_out_fail_closed() {
+async fn inv_r_03_verifier_timeout_is_unavailable_without_model_rework() {
     let dir = temp_dir("inv_r_03_timeout");
-    let script = vec![
-        MockProvider::tool_call("w1", "write", serde_json::json!({"path": "a.txt", "content": "x\n"})),
-        MockProvider::text("done"),
-        MockProvider::text("still done"),
-    ];
-    let provider: Arc<dyn Provider> = Arc::new(MockProvider::new(script));
+    let script = vec![MockProvider::tool_call("w1", "write", serde_json::json!({"path": "a.txt", "content": "x\n"})), MockProvider::text("done")];
+    let mock = Arc::new(MockProvider::new(script));
+    let provider: Arc<dyn Provider> = mock.clone();
     let registry = Arc::new(tea_tools::default_registry(dir.join("artifacts")));
     let log = Arc::new(Mutex::new(EventLog::new("ses_inv_r_03_timeout")));
     let ctx = ToolCtx::new(&dir, dir.join("artifacts"));
@@ -6094,18 +6204,24 @@ async fn inv_r_03_verifier_call_times_out_fail_closed() {
     let out = tokio::time::timeout(std::time::Duration::from_secs(5), runner.run_turn("write a.txt", &cfg, CancellationToken::new()))
         .await
         .expect("verifier timeout must bound the turn");
-    assert!(matches!(out, RunOutcome::Error { .. }), "a stalled verifier must fail closed, not finish: {out:?}");
+    assert!(
+        matches!(&out, RunOutcome::Error { message } if message.contains("verifier unavailable")),
+        "verifier timeout is an explicit unavailable error: {out:?}"
+    );
     assert!(started.elapsed() < std::time::Duration::from_secs(4), "turn was not bounded: {:?}", started.elapsed());
+    assert_eq!(mock.requests().len(), 2, "verifier timeout must not trigger author model rework");
     let events = log.lock().unwrap().events().to_vec();
     let verdicts: Vec<&tea_protocol::Event> = events.iter().filter(|e| e.kind == "verifier/verdict").collect();
-    assert_eq!(verdicts.len(), 2, "both verifier rounds timed out and were recorded: {events:#?}");
-    for v in &verdicts {
-        assert_eq!(v.data["pass"], false);
-        assert!(v.data["failures"][0].as_str().unwrap_or("").contains("timed out"), "{}", v.data);
-    }
+    assert!(verdicts.is_empty(), "infrastructure timeout is not a content rejection: {verdicts:?}");
+    let unavailable: Vec<&tea_protocol::Event> = events.iter().filter(|e| e.kind == "verifier/unavailable").collect();
+    assert_eq!(unavailable.len(), 1, "exactly one unavailable record for one timeout");
+    assert!(
+        !events.iter().any(|e| e.kind == "message/injected" && e.data["content"].as_str().unwrap_or("").contains("[verifier]")),
+        "no author rework prompt on infra timeout"
+    );
     let ended = events.iter().rev().find(|e| e.kind == "turn/ended").expect("turn/ended");
-    assert_eq!(ended.data["outcome"], "blocked");
-    assert_eq!(ended.data["reason"], "verifier_rejected");
+    assert_eq!(ended.data["outcome"], "error");
+    assert_eq!(ended.data["reason"], "verifier_unavailable");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -6400,6 +6516,8 @@ fn inv_r_28_policy_action_resource_matches_policy_check() {
     let calls: Vec<ToolCall> = vec![
         ToolCall { id: "1".into(), name: "memory".into(), arguments: serde_json::json!({"action": "write", "content": "x"}) },
         ToolCall { id: "2".into(), name: "mcp__demo__search".into(), arguments: serde_json::json!({"q": "x"}) },
+        ToolCall { id: "6".into(), name: "web_fetch".into(), arguments: serde_json::json!({"url": "https://example.com/a"}) },
+        ToolCall { id: "7".into(), name: "plugin_market".into(), arguments: serde_json::json!({"action": "show", "id": "x"}) },
         ToolCall { id: "3".into(), name: "shell".into(), arguments: serde_json::json!({"command": "some_custom_tool --flag"}) },
         ToolCall { id: "4".into(), name: "shell".into(), arguments: serde_json::json!({"command": "some_custom_tool --flag", "cwd": "sub"}) },
         ToolCall {
@@ -6480,5 +6598,165 @@ async fn inv_r_29_cancel_during_pending_approval_cancels_promptly() {
     // TRUE invariant: cancelling ends the turn promptly.
     let out = tokio::time::timeout(std::time::Duration::from_secs(1), handle).await.expect("cancellation must end a turn blocked on approval").unwrap();
     assert!(matches!(out, RunOutcome::Cancelled), "{out:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+struct LeaseHoldingProvider {
+    entered: tokio::sync::mpsc::UnboundedSender<()>,
+    release: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<()>>,
+}
+
+#[async_trait::async_trait]
+impl Provider for LeaseHoldingProvider {
+    async fn stream(&self, _req: ModelRequest, _cancel: CancellationToken) -> Result<tea_llm::provider::EventStream, tea_llm::LlmError> {
+        let _ = self.entered.send(());
+        let _ = self.release.lock().await.recv().await;
+        let events = vec![Ok(StreamEvent::text("a done")), Ok(StreamEvent::finish(FinishReason::Stop))];
+        Ok(Box::pin(futures_util::stream::iter(events)))
+    }
+}
+
+#[tokio::test]
+async fn exclusive_session_lease_blocks_second_live_runner_and_releases_after_turn() {
+    let dir = temp_dir("session_lease_exclusive");
+    let events_path = dir.join("ses_shared").join("events.jsonl");
+    let log_a = Arc::new(Mutex::new(EventLog::with_file("ses_shared", &events_path).unwrap()));
+    let (entered_tx, mut entered_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (release_tx, release_rx) = tokio::sync::mpsc::unbounded_channel();
+    let provider_a: Arc<dyn Provider> = Arc::new(LeaseHoldingProvider { entered: entered_tx, release: tokio::sync::Mutex::new(release_rx) });
+    let registry = Arc::new(tea_tools::default_registry(dir.join("artifacts")));
+    let ctx_a = ToolCtx::new(&dir, dir.join("artifacts"));
+    let runner_a = Runner::new(provider_a, registry.clone(), log_a, ctx_a);
+    let mut cfg = RunConfig::new("mock");
+    cfg.verify_gate = false;
+    cfg.plan_first = false;
+    let cfg_a = cfg.clone();
+    let handle_a = tokio::spawn(async move { runner_a.run_turn("from a", &cfg_a, CancellationToken::new()).await });
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered_rx.recv()).await.expect("A entered provider").expect("channel open");
+
+    // Independent EventLog handle on the same file: best-effort lock acquisition
+    // times out at construction, but Runner must still refuse to run lockless.
+    let log_b = Arc::new(Mutex::new(EventLog::with_file("ses_shared", &events_path).unwrap()));
+    assert!(!log_b.lock().unwrap().holds_writer_lock());
+    let mock_b = Arc::new(MockProvider::new(vec![MockProvider::text("b must never run")]));
+    let provider_b: Arc<dyn Provider> = mock_b.clone();
+    let ctx_b = ToolCtx::new(&dir, dir.join("artifacts"));
+    let runner_b = Runner::new(provider_b, registry.clone(), log_b, ctx_b);
+    let out_b = tokio::time::timeout(std::time::Duration::from_secs(2), runner_b.run_turn("from b", &cfg, CancellationToken::new()))
+        .await
+        .expect("B must reject busy session without waiting on model");
+    assert!(matches!(&out_b, RunOutcome::Error { message } if message.contains("busy") || message.contains("session")), "{out_b:?}");
+    assert!(mock_b.requests().is_empty(), "busy session runner must not make model calls");
+    drop(runner_b);
+
+    let _ = release_tx.send(());
+    let out_a = tokio::time::timeout(std::time::Duration::from_secs(5), handle_a).await.expect("A finished").unwrap();
+    assert!(matches!(out_a, RunOutcome::Finished { ref text } if text == "a done"), "{out_a:?}");
+
+    // A's spawned Runner dropped when the task ended, so a fresh writer can run now.
+    let log_c = Arc::new(Mutex::new(EventLog::replay(&events_path).unwrap()));
+    let mock_c = Arc::new(MockProvider::new(vec![MockProvider::text("c done")]));
+    let runner_c = Runner::new(mock_c.clone(), registry, log_c.clone(), ToolCtx::new(&dir, dir.join("artifacts")));
+    let out_c = runner_c.run_turn("from c", &cfg, CancellationToken::new()).await;
+    assert!(matches!(&out_c, RunOutcome::Finished { text } if text == "c done"), "{out_c:?}");
+    assert_eq!(mock_c.requests().len(), 1);
+    drop(runner_c);
+    drop(log_c);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn role_usage_event(input: u64, output: u64) -> StreamEvent {
+    StreamEvent::Usage { usage: Usage { input_tokens: input, output_tokens: output, cache_read_tokens: 0, cache_creation_tokens: 0 } }
+}
+
+#[tokio::test]
+async fn auxiliary_roles_emit_usage_reported_with_role_and_count_aux_calls() {
+    let dir = temp_dir("aux_role_usage");
+    let mut plan_events = MockProvider::text(r#"{"goal":"g","done_criteria":["file exists"],"steps":["write"]}"#);
+    plan_events.insert(1, role_usage_event(100, 10));
+    let mut verdict_events = MockProvider::text(r#"{"pass":true,"failures":[],"evidence":[]}"#);
+    verdict_events.insert(1, role_usage_event(55, 7));
+    let mock = Arc::new(MockProvider::new(vec![
+        plan_events,
+        MockProvider::tool_call("w1", "write", serde_json::json!({"path": "roles.txt", "content": "ok\n"})),
+        MockProvider::text("done"),
+        verdict_events,
+    ]));
+    let provider: Arc<dyn Provider> = mock.clone();
+    let registry = Arc::new(tea_tools::default_registry(dir.join("artifacts")));
+    let log = Arc::new(Mutex::new(EventLog::new("ses_aux_usage")));
+    let ctx = ToolCtx::new(&dir, dir.join("artifacts"));
+    let verifier = crate::verifier::ProviderVerifier::new(mock, "mock-verifier");
+    let runner = Runner::new(provider, registry, log.clone(), ctx).with_verifier(Arc::new(verifier));
+    let mut cfg = RunConfig::new("mock");
+    cfg.plan_first = true;
+    cfg.verify_gate = false;
+    let out = runner.run_turn("write roles.txt", &cfg, CancellationToken::new()).await;
+    assert!(matches!(out, RunOutcome::Finished { .. }), "planner+write+verifier turn must finish: {out:?}");
+
+    let log = log.lock().unwrap();
+    let aux_started: Vec<&Event> = log.events().iter().filter(|e| e.kind == "aux_model/started").collect();
+    assert_eq!(aux_started.len(), 2, "planner and verifier each announce one aux call");
+    let usage_events: Vec<&Event> = log.events().iter().filter(|e| e.kind == "usage/reported").collect();
+    assert_eq!(usage_events.len(), 2, "planner and verifier usage must land in usage/reported: {usage_events:?}");
+    let planner_u = usage_events.iter().find(|e| e.data["role"] == "planner").expect("planner usage role tag");
+    let verifier_u = usage_events.iter().find(|e| e.data["role"] == "verifier").expect("verifier usage role tag");
+    assert_eq!(planner_u.data["input_tokens"].as_u64(), Some(100));
+    assert_eq!(verifier_u.data["input_tokens"].as_u64(), Some(55));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+struct SummarizerUsageThenStall;
+
+#[async_trait::async_trait]
+impl Provider for SummarizerUsageThenStall {
+    async fn stream(&self, _req: ModelRequest, _cancel: CancellationToken) -> Result<tea_llm::provider::EventStream, LlmError> {
+        let first = vec![Ok(StreamEvent::Usage { usage: Usage { input_tokens: 30, output_tokens: 0, cache_read_tokens: 4, cache_creation_tokens: 0 } })];
+        Ok(Box::pin(futures_util::stream::iter(first).chain(futures_util::stream::pending())))
+    }
+}
+
+#[tokio::test]
+async fn summarizer_split_usage_writes_one_merged_row_with_summarizer_role() {
+    let dir = temp_dir("summarizer_split_usage");
+    let mut script = MockProvider::text("A sufficiently detailed narrative summary of the conversation.");
+    script.insert(0, StreamEvent::Usage { usage: Usage { input_tokens: 12, output_tokens: 0, cache_read_tokens: 2, cache_creation_tokens: 1 } });
+    script.insert(1, StreamEvent::Usage { usage: Usage { input_tokens: 0, output_tokens: 8, cache_read_tokens: 0, cache_creation_tokens: 0 } });
+    let mock = Arc::new(MockProvider::new(vec![script]));
+    let registry = Arc::new(tea_tools::default_registry(dir.join("artifacts")));
+    let log = Arc::new(Mutex::new(EventLog::new("ses_sum_split")));
+    let ctx = ToolCtx::new(&dir, dir.join("artifacts"));
+    let r = Runner::new(mock as Arc<dyn Provider>, registry, log.clone(), ctx.clone());
+    let cfg = RunConfig::new("mock");
+    let text = r.call_summarizer("mock", None, "task", "transcript", &cfg, &CancellationToken::new()).await.unwrap();
+    assert!(text.contains("summary"), "{text}");
+    {
+        let log = log.lock().unwrap();
+        let rows: Vec<&Event> = log.events().iter().filter(|e| e.kind == "usage/reported").collect();
+        assert_eq!(rows.len(), 1, "split Anthropic usage must write ONE usage/reported: {rows:?}");
+        assert_eq!(rows[0].data["role"], "summarizer", "role label must match aux_model/started role");
+        assert_eq!(rows[0].data["input_tokens"], 12);
+        assert_eq!(rows[0].data["output_tokens"], 8);
+        assert_eq!(rows[0].data["cache_read_tokens"], 2);
+        assert_eq!(rows[0].data["cache_creation_tokens"], 1);
+    }
+
+    // Cancel mid-stream after prompt usage arrived: partial usage still lands once.
+    let staller: Arc<dyn Provider> = Arc::new(SummarizerUsageThenStall);
+    let r2 = Runner::new(staller, Arc::new(tea_tools::default_registry(dir.join("artifacts2"))), log.clone(), ctx);
+    let cancel = CancellationToken::new();
+    let cancel2 = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        cancel2.cancel();
+    });
+    let err = r2.call_summarizer("mock", None, "task", "transcript", &cfg, &cancel).await.unwrap_err();
+    assert!(err.contains("cancelled"), "{err}");
+    let log = log.lock().unwrap();
+    let rows: Vec<&Event> = log.events().iter().filter(|e| e.kind == "usage/reported").collect();
+    assert_eq!(rows.len(), 2, "one row per summarizer attempt (completed + cancelled): {rows:?}");
+    assert_eq!(rows[1].data["role"], "summarizer");
+    assert_eq!(rows[1].data["input_tokens"], 30);
+    assert_eq!(rows[1].data["output_tokens"], 0);
     let _ = std::fs::remove_dir_all(&dir);
 }

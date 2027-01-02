@@ -1,6 +1,8 @@
 pub mod artifact;
 pub mod ask_user;
 pub mod bus_tools;
+pub mod change_gate;
+pub mod child;
 pub mod computer;
 pub mod consent;
 pub mod context;
@@ -9,10 +11,10 @@ pub mod edit;
 pub mod glob;
 pub mod grep;
 pub mod jobs;
-pub mod lock;
 pub mod market_tool;
 pub mod memory;
 pub mod office;
+pub mod output;
 pub mod patch;
 pub mod present;
 pub mod question;
@@ -21,7 +23,9 @@ pub mod revert;
 pub mod sandbox;
 pub mod shell;
 pub mod skill;
+pub mod snapshot;
 pub mod team_tools;
+
 pub mod todo;
 pub mod tool;
 pub mod truncate;
@@ -51,6 +55,8 @@ pub use revert::RevertTool;
 pub use sandbox::ProcessSandbox;
 pub use shell::ShellTool;
 pub use skill::SkillTool;
+pub use tea_workspace::lock;
+pub use tea_workspace::text_file;
 pub use todo::TodoTool;
 pub use tool::*;
 pub use truncate::{collapse_carriage_returns, truncate_middle};
@@ -101,4 +107,13 @@ pub fn default_registry(artifact_dir: impl Into<std::path::PathBuf>) -> ToolRegi
     reg.register(Arc::new(PluginMarketTool));
     reg.register(Arc::new(WorkspaceDependenciesTool));
     reg
+}
+
+/// Writes a script that can be run at once. A shell does it, because a process
+/// that another test starts meanwhile would inherit our descriptor, and Linux
+/// does not run a file that anyone has open for writing.
+#[cfg(all(test, unix))]
+pub(crate) fn write_script(path: &std::path::Path, text: &str) {
+    let write = "printf %s \"$1\" > \"$0\" && chmod 755 \"$0\"";
+    assert!(std::process::Command::new("sh").args(["-c", write]).arg(path).arg(text).status().unwrap().success());
 }

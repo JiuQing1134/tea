@@ -1,16 +1,18 @@
 use crate::artifact::ArtifactStore;
-use crate::sandbox::ProcessSandbox;
-use crate::shell::{apply_restricted_env, wait_for_foreground};
+use crate::output::{Printed, MAX_CAPTURE_PER_STREAM};
+use crate::shell::apply_restricted_env;
 use crate::tool::*;
-use crate::truncate::{collapse_carriage_returns, truncate_middle};
+use crate::truncate::truncate_middle;
 use async_trait::async_trait;
 use serde_json::json;
-use std::time::Instant;
 use tea_protocol::{ToolCall, ToolResult, ToolSpec};
 use tokio_util::sync::CancellationToken;
 
 const MAX_PREVIEW_CHARS: usize = 12_000;
-const PER_COMMAND_PREVIEW_CHARS: usize = 2_500;
+/// What all failed commands together may show of their output.
+const FAILED_PREVIEW_CHARS: usize = 8_000;
+/// What a command that passed may show of its output.
+const PASSED_PREVIEW_CHARS: usize = 2_500;
 
 /// Default per-command timeout (ms) for non-cargo verify commands.
 const DEFAULT_TIMEOUT_MS: u64 = 120_000;
@@ -77,6 +79,21 @@ fn resolve_timeout_ms(args: &serde_json::Value, spec: &CmdSpec, env_override_ms:
 /// `verify` is what the completion gate looks for after file edits.
 pub struct VerifyTool;
 
+/// Whether a `verify` call runs at least the project's own checks. The model
+/// may pass `commands` of its choice instead.
+pub fn runs_project_checks(args: &serde_json::Value, ctx: &ToolCtx) -> bool {
+    let words = |command: &str| command.split_whitespace().collect::<Vec<_>>().join(" ");
+    let chosen: Vec<String> = args["commands"].as_array().into_iter().flatten().filter_map(|command| command.as_str()).map(words).collect();
+    if chosen.is_empty() {
+        return true;
+    }
+    let mut own = ctx.verify_commands.clone();
+    if own.is_empty() {
+        own = tea_runner::detect_verify_plan(&ctx.cwd).commands.iter().map(|command| command.display()).collect();
+    }
+    !own.is_empty() && own.iter().all(|command| chosen.contains(&words(command)))
+}
+
 struct CmdSpec {
     name: String,
     program: String,
@@ -132,7 +149,7 @@ fn build_verify_command(spec: &CmdSpec, workspace: &std::path::Path, mode: crate
     use crate::sandbox::{lowbox_helper_args, lowbox_helper_exe, SandboxMode};
     if matches!(mode, SandboxMode::Lowbox) {
         let raw = if spec.shell {
-            format!("cmd.exe /C {}", spec.args.join(" "))
+            format!("cmd.exe {}", tea_runner::launch::cmd_line(&spec.args.join(" ")))
         } else {
             let mut raw = windows_quote(&spec.program);
             for a in &spec.args {
@@ -147,10 +164,10 @@ fn build_verify_command(spec: &CmdSpec, workspace: &std::path::Path, mode: crate
     }
     if spec.shell {
         let mut c = tokio::process::Command::new("cmd");
-        c.arg("/C").arg(spec.args.join(" "));
+        c.raw_arg(tea_runner::launch::cmd_line(&spec.args.join(" ")));
         c
     } else {
-        let mut c = tokio::process::Command::new(&spec.program);
+        let mut c = tokio::process::Command::new(tea_runner::launch::program(&spec.program));
         c.args(&spec.args);
         c
     }
@@ -165,89 +182,33 @@ fn verify_program_args(spec: &CmdSpec) -> (String, Vec<String>) {
     }
 }
 
-#[cfg(target_os = "linux")]
+/// Runs in the same sandbox as the commands of the `shell` tool.
+#[cfg(unix)]
 fn build_verify_command(spec: &CmdSpec, workspace: &std::path::Path, mode: crate::sandbox::SandboxMode) -> tokio::process::Command {
-    use crate::sandbox::{bwrap_launch_argv, find_bwrap, landlock_restrict_fs, landlock_supported, LaunchPlan, SandboxMode};
     let (program, args) = verify_program_args(spec);
-    if matches!(mode, SandboxMode::Auto | SandboxMode::Bwrap) && find_bwrap().is_some() {
-        if let LaunchPlan::Wrapped { program, args } = bwrap_launch_argv(&program, &args, workspace) {
-            let mut c = tokio::process::Command::new(program);
-            c.args(args);
-            return c;
-        }
-    }
-    let mut c = tokio::process::Command::new(&program);
-    c.args(&args);
-    if matches!(mode, SandboxMode::Auto | SandboxMode::Landlock) && landlock_supported() {
-        #[cfg(unix)]
-        c.process_group(0);
-        let ws = workspace.to_path_buf();
-        // SAFETY: this closure runs in the forked child before exec and applies
-        // the same irreversible Landlock ruleset used by the shell tool.
-        unsafe {
-            c.pre_exec(move || landlock_restrict_fs(&ws));
-        }
-    }
-    #[cfg(unix)]
-    c.process_group(0);
-    c
+    crate::sandbox::command(&program, &args, workspace, workspace, mode)
 }
 
-#[cfg(target_os = "macos")]
-fn build_verify_command(spec: &CmdSpec, workspace: &std::path::Path, mode: crate::sandbox::SandboxMode) -> tokio::process::Command {
-    use crate::sandbox::{seatbelt_launch, LaunchPlan, SandboxMode};
-    let (program, args) = verify_program_args(spec);
-    let mut c = if matches!(mode, SandboxMode::Auto | SandboxMode::Seatbelt) && std::path::Path::new("/usr/bin/sandbox-exec").exists() {
-        match seatbelt_launch(&program, &args, workspace) {
-            LaunchPlan::Wrapped { program, args } => {
-                let mut c = tokio::process::Command::new(program);
-                c.args(args);
-                c
-            }
-            LaunchPlan::Direct => {
-                let mut c = tokio::process::Command::new(&program);
-                c.args(&args);
-                c
-            }
-        }
-    } else {
-        let mut c = tokio::process::Command::new(&program);
-        c.args(&args);
-        c
-    };
-    #[cfg(unix)]
-    c.process_group(0);
-    c
+/// A command that has run, or that could not be started.
+#[derive(Debug, Default)]
+struct Ran {
+    exit_code: Option<i32>,
+    /// Why it did not run to its end.
+    note: Option<String>,
+    output: Printed,
+    duration_ms: u64,
+    timed_out: bool,
+    cancelled: bool,
 }
 
-#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
-fn build_verify_command(spec: &CmdSpec, _workspace: &std::path::Path, _mode: crate::sandbox::SandboxMode) -> tokio::process::Command {
-    let (program, args) = verify_program_args(spec);
-    let mut c = tokio::process::Command::new(&program);
-    c.args(&args);
-    c
-}
-
-async fn run_one(
-    spec: &CmdSpec,
-    cwd: &std::path::Path,
-    workspace: &std::path::Path,
-    timeout_ms: u64,
-    cancel: &CancellationToken,
-) -> (Option<i32>, String, u64, bool, bool) {
-    let started = Instant::now();
+async fn run_one(spec: &CmdSpec, cwd: &std::path::Path, workspace: &std::path::Path, timeout_ms: u64, cancel: &CancellationToken) -> Ran {
     let mode = crate::sandbox::sandbox_mode_from_env();
     if !crate::sandbox::mode_supported(mode) {
-        return (
-            None,
-            format!("requested sandbox mode {mode:?} (TEA_SANDBOX) is not available on this host; refusing to run verify unsandboxed"),
-            started.elapsed().as_millis() as u64,
-            false,
-            false,
-        );
+        let note = format!("requested sandbox mode {mode:?} (TEA_SANDBOX) is not available on this host; refusing to run verify unsandboxed");
+        return Ran { note: Some(note), ..Default::default() };
     }
     let mut cmd = build_verify_command(spec, workspace, mode);
-    cmd.current_dir(cwd).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).kill_on_drop(true);
+    cmd.current_dir(cwd).stdin(std::process::Stdio::null());
     // Same secret-scrubbing environment allowlist as the shell tool: verify
     // commands (and build scripts/tests they launch) must not see provider keys.
     apply_restricted_env(&mut cmd);
@@ -258,45 +219,40 @@ async fn run_one(
     }
     #[cfg(not(windows))]
     let _ = (mode, workspace);
-    let child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => return (None, format!("spawn failed: {e}"), started.elapsed().as_millis() as u64, false, false),
+    let (child, sandbox) = match crate::child::spawn(&mut cmd) {
+        Ok(started) => started,
+        Err(e) => return Ran { note: Some(format!("spawn failed: {e}")), ..Default::default() },
     };
-    let sandbox = ProcessSandbox::attach(&child);
-    let cap = match wait_for_foreground(child, sandbox, timeout_ms, cancel).await {
-        Ok(c) => c,
-        Err(e) => return (None, format!("wait failed: {e}"), started.elapsed().as_millis() as u64, false, false),
-    };
-    if cap.cancelled {
-        return (None, "verify cancelled; process tree terminated".to_string(), cap.duration_ms, false, true);
+    let done = crate::child::wait(child, sandbox, timeout_ms, MAX_CAPTURE_PER_STREAM, cancel).await;
+    Ran {
+        exit_code: done.exit_code,
+        note: done.timed_out.then(|| format!("timed out after {timeout_ms} ms (process tree killed)")),
+        output: done.printed(),
+        duration_ms: done.duration_ms,
+        timed_out: done.timed_out,
+        cancelled: done.cancelled,
     }
-    if cap.timed_out {
-        return (None, format!("timed out after {timeout_ms} ms (process tree killed)"), cap.duration_ms, true, false);
-    }
-    // Same console-code-page aware decoding as the shell tool (GBK/OEM
-    // output from `cmd /C` built-ins and native test runners on Windows).
-    let stdout = collapse_carriage_returns(&crate::shell::decode_console_output(&cap.stdout));
-    let stderr = collapse_carriage_returns(&crate::shell::decode_console_output(&cap.stderr));
-    let mut combined = stdout;
-    if !stderr.trim().is_empty() {
-        if !combined.is_empty() && !combined.ends_with('\n') {
-            combined.push('\n');
-        }
-        combined.push_str("[stderr]\n");
-        combined.push_str(&stderr);
-    }
-    if cap.truncated {
-        combined.push_str(&format!("\n[verify capture limit reached: {} stdout / {} stderr bytes were drained]\n", cap.stdout_bytes, cap.stderr_bytes));
-    }
-    (cap.exit_code, combined, cap.duration_ms, false, false)
+}
+
+/// How many characters each command may show of its output, if it passed and
+/// if it failed. What failed matters most; a command that passed has little to
+/// say, and nothing if there are too many of them.
+fn preview_shares(passed: usize, failed: usize) -> (usize, usize) {
+    let for_passed = if failed > 0 { PASSED_PREVIEW_CHARS } else { MAX_PREVIEW_CHARS - PASSED_PREVIEW_CHARS };
+    let share = (for_passed / passed.max(1)).min(PASSED_PREVIEW_CHARS);
+    (if share < 200 { 0 } else { share }, FAILED_PREVIEW_CHARS / failed.max(1))
 }
 
 #[async_trait]
 impl Tool for VerifyTool {
+    fn handles_step_timeout_for(&self, call: &ToolCall) -> bool {
+        call.arguments["timeout_secs"].as_u64().is_some()
+    }
+
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "verify".into(),
-            description: "Run the project's verification suite (build/test/lint). Auto-detects Rust (cargo check + cargo test), Python (pytest or unittest), C/C++ (cmake/make + ctest). Optionally pass `commands` (shell strings) to run explicit checks instead. After editing files, run this before claiming completion.".into(),
+            description: "Run the project's verification suite (build/test/lint). Auto-detects Rust (cargo check + cargo test), Python (pytest or unittest), C/C++ (cmake/make + ctest). After editing files, run this before claiming completion. Optionally pass `commands` (shell strings) to run other checks instead; they only count as verification if the project has no checks of its own, or if they include all of them.".into(),
             schema: schema_object(
                 json!({
                     "commands": {
@@ -304,7 +260,7 @@ impl Tool for VerifyTool {
                         "items": {"type": "string"},
                         "description": "optional explicit shell commands; when present, auto-detection is skipped"
                     },
-                    "timeout_secs": {"type": "integer", "description": "per-command timeout in seconds (overrides timeout_ms and TEA_VERIFY_TIMEOUT_SECS; default 120, 300 for cargo check/test; max 3600)"},
+                    "timeout_secs": {"type": "integer", "description": "per-command timeout in seconds (overrides the step timeout, timeout_ms and TEA_VERIFY_TIMEOUT_SECS; default 120, 300 for cargo check/test; max 3600)"},
                     "timeout_ms": {"type": "integer", "description": "per-command timeout in ms (default 120000, 300000 for cargo check/test; max 600000)"}
                 }),
                 &[],
@@ -357,41 +313,56 @@ impl Tool for VerifyTool {
         }
 
         let total = specs.len();
-        let mut lines: Vec<String> = Vec::new();
-        let mut full_log = String::new();
-        let mut passed = 0usize;
+        let mut done: Vec<(bool, String, Ran)> = Vec::new();
         let mut first_fail_code: Option<i32> = None;
         let mut any_timeout = false;
 
         for (i, spec) in specs.iter().enumerate() {
             let timeout_ms = resolve_timeout_ms(&call.arguments, spec, env_timeout);
-            let (code, output, ms, timed_out, cancelled) = run_one(spec, &ctx.cwd, &ctx.cwd, timeout_ms, &ctx.cancel).await;
-            if cancelled {
+            let ran = run_one(spec, &ctx.cwd, &ctx.cwd, timeout_ms, &ctx.cancel).await;
+            if ran.cancelled {
                 let mut r = ToolResult::error(&call.id, format!("verify cancelled while running `{}`; process tree terminated", display(spec)));
-                r.duration_ms = ms;
+                r.duration_ms = ran.duration_ms;
                 return r;
             }
-            let ok = code == Some(0) && !timed_out;
-            if ok {
-                passed += 1;
-            } else if first_fail_code.is_none() {
-                first_fail_code = code.or(Some(-1));
+            // Python versions before 3.12 report exit 0 for empty discovery.
+            // Apply this only to our own plan, never to arbitrary shell output.
+            let collected_nothing = |text: &str| text.lines().any(|line| line.trim_start().starts_with("Ran 0 tests in "));
+            let empty_suite = !spec.shell && spec.name == "unittest" && (collected_nothing(&ran.output.stdout) || collected_nothing(&ran.output.stderr));
+            let ok = ran.exit_code == Some(0) && !ran.timed_out && !empty_suite;
+            if !ok && first_fail_code.is_none() {
+                first_fail_code = ran.exit_code.filter(|code| *code != 0).or(Some(-1));
             }
-            any_timeout |= timed_out;
+            any_timeout |= ran.timed_out;
             let status = if ok {
                 "PASS".to_string()
-            } else if timed_out {
+            } else if empty_suite {
+                "NO TESTS COLLECTED (check discovery or configure verify.commands)".to_string()
+            } else if ran.timed_out {
                 "TIMEOUT".to_string()
             } else {
-                format!("FAIL(exit={})", code.map(|c| c.to_string()).unwrap_or_else(|| "none".into()))
+                format!("FAIL(exit={})", ran.exit_code.map(|c| c.to_string()).unwrap_or_else(|| "none".into()))
             };
-            let cmdline = display(spec);
-            lines.push(format!("[{}/{}] {} `{}` -> {} ({} ms)", i + 1, total, spec.name, cmdline, status, ms));
-            let snippet = truncate_middle(&output, PER_COMMAND_PREVIEW_CHARS);
-            if !snippet.text.trim().is_empty() {
-                lines.push(snippet.text.trim_end().to_string());
+            let line = format!("[{}/{}] {} `{}` -> {} ({} ms)", i + 1, total, spec.name, display(spec), status, ran.duration_ms);
+            done.push((ok, line, ran));
+        }
+
+        let passed = done.iter().filter(|(ok, ..)| *ok).count();
+        let (passed_chars, failed_chars) = preview_shares(passed, total - passed);
+        let mut lines: Vec<String> = Vec::new();
+        let mut full_log = String::new();
+        let mut cut = false;
+        for (ok, line, ran) in &done {
+            let note = ran.note.as_ref().map(|note| format!("{note}\n")).unwrap_or_default();
+            full_log.push_str(&format!("===== {line} =====\n{note}{}\n", ran.output.full()));
+            lines.push(line.clone());
+            let chars = if *ok { passed_chars } else { failed_chars };
+            let (text, shortened) = if chars > 0 { ran.output.preview(chars) } else { (String::new(), !ran.output.is_blank()) };
+            cut |= shortened || ran.output.shortened_from.is_some();
+            let text = format!("{note}{text}");
+            if !text.trim().is_empty() {
+                lines.push(text.trim_end().to_string());
             }
-            full_log.push_str(&format!("===== [{}/{}] {}: {} ({}, {} ms) =====\n{}\n", i + 1, total, spec.name, cmdline, status, ms, output));
         }
 
         let all_ok = passed == total;
@@ -406,28 +377,30 @@ impl Tool for VerifyTool {
         preview.push_str("\n---\n");
         preview.push_str(&lines.join("\n"));
 
+        // The shares leave room for the lines around the output; this is for
+        // command lines that are very long.
+        let shortened = truncate_middle(&preview, MAX_PREVIEW_CHARS);
+        let (mut preview, cut) = (shortened.text, cut || shortened.truncated);
         let mut stored: Option<String> = None;
-        if full_log.len() > MAX_PREVIEW_CHARS {
+        if cut {
             let store = ArtifactStore::new(&ctx.artifact_dir);
             if let Ok(handle) = store.save(&full_log) {
-                preview.push_str(&format!("\n[full verify log saved: handle={handle}; use read_handle to inspect]"));
+                let note: String = done.iter().map(|(_, _, ran)| ran.output.shortened_note()).find(|note| !note.is_empty()).unwrap_or_default();
+                preview.push_str(&format!("\n[full verify log saved: handle={handle}; use read_handle to inspect.{note}]"));
                 stored = Some(handle);
             }
         }
-        let truncated = truncate_middle(&preview, MAX_PREVIEW_CHARS);
         let mut result = if all_ok {
-            ToolResult::ok(&call.id, truncated.text)
+            ToolResult::ok(&call.id, preview)
         } else {
-            let mut r = ToolResult::error(&call.id, truncated.text);
+            let mut r = ToolResult::error(&call.id, preview);
             r.exit_code = first_fail_code;
             if any_timeout {
                 r.status = tea_protocol::ToolStatus::Timeout;
             }
             r
         };
-        if truncated.truncated {
-            result.truncated = true;
-        }
+        result.truncated = cut;
         if let Some(h) = stored {
             result.artifact = Some(h.clone());
             result.stdout_handle = Some(h);
@@ -439,6 +412,38 @@ impl Tool for VerifyTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn what_all_commands_show_fits_into_the_result() {
+        for passed in 0..80 {
+            for failed in 0..80 {
+                let (for_passed, for_failed) = preview_shares(passed, failed);
+                assert!(passed * for_passed + failed * for_failed < MAX_PREVIEW_CHARS - 1_000, "{passed} passed, {failed} failed");
+            }
+        }
+        assert_eq!(preview_shares(1, 1), (2_500, 8_000));
+        assert_eq!(preview_shares(3, 0).0, 2_500);
+    }
+
+    #[test]
+    fn chosen_commands_replace_the_project_checks_only_when_they_include_them() {
+        let (mut ctx, dir) = ctx("own_checks");
+        assert!(runs_project_checks(&json!({}), &ctx));
+        assert!(runs_project_checks(&json!({"commands": []}), &ctx));
+        // Nothing is known about this project, so nothing can be included.
+        assert!(!runs_project_checks(&json!({"commands": ["make test"]}), &ctx));
+
+        std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
+        let (check, test) = ("cargo check --workspace --all-targets", "cargo  test --workspace");
+        assert!(runs_project_checks(&json!({"commands": [test, "cargo clippy", check]}), &ctx));
+        assert!(!runs_project_checks(&json!({"commands": [test]}), &ctx));
+
+        ctx.verify_commands = vec!["make check".into()];
+        assert!(runs_project_checks(&json!({"commands": ["make check"]}), &ctx));
+        assert!(!runs_project_checks(&json!({"commands": ["true"]}), &ctx));
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     fn ctx(name: &str) -> (ToolCtx, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!("tea_verify_test_{name}_{}", std::process::id()));
@@ -464,6 +469,21 @@ mod tests {
         assert!(r.preview.contains("verify FAILED: 0/1 passed"));
         assert!(r.preview.contains("boom"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn empty_unittest_suite_does_not_count_as_verification() {
+        let (ctx, dir) = ctx("zero_tests");
+        let python = dir.join(".venv/bin/python");
+        std::fs::create_dir_all(python.parent().unwrap()).unwrap();
+        std::fs::write(dir.join("pyproject.toml"), "").unwrap();
+        crate::write_script(&python, "#!/bin/sh\necho 'Ran 0 tests in 0.000s' >&2\n");
+        let call = ToolCall { id: "empty".into(), name: "verify".into(), arguments: json!({}) };
+        let result = VerifyTool.execute(&call, &ctx).await;
+        assert_eq!(result.status, tea_protocol::ToolStatus::Error);
+        assert!(result.preview.contains("NO TESTS COLLECTED"), "{}", result.preview);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

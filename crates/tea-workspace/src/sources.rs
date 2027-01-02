@@ -35,6 +35,7 @@
 
 use crate::plugins::{PluginHook, PluginInfo};
 use crate::skills::{run_git_clone, SkillInfo};
+use crate::text_file::{decode, read_text};
 use crate::{is_valid_name, normalize_rel_path, write_atomic};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -1959,7 +1960,7 @@ async fn fetch_remote_catalog_async(record: &SourceRecord, scope: &str, endpoint
     for p in pending_skills {
         let md_path = join_repo_path(&p.full_dir, "SKILL.md");
         let Some(Ok(bytes)) = raw_cache.get(&md_path) else { continue };
-        let content = String::from_utf8_lossy(bytes);
+        let content = decode(bytes, None).map_or_else(|_| String::from_utf8_lossy(bytes), |(text, _)| text);
         let fallback = p.full_dir.rsplit('/').next().filter(|s| !s.is_empty()).unwrap_or("skill");
         let (name, description) = tea_context::prompt::parse_skill_md(&content, fallback);
         let description: String = description.chars().take(MAX_REMOTE_TEXT).collect();
@@ -2680,7 +2681,7 @@ fn read_markdown_dir(dir: &Path) -> Vec<(String, String)> {
         .into_iter()
         .filter_map(|p| {
             let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_string();
-            let content = std::fs::read_to_string(&p).ok()?;
+            let content = read_text(&p).ok()?;
             if stem.is_empty() {
                 None
             } else {
@@ -2739,6 +2740,13 @@ fn read_plugin_meta(dir: &Path, name_hint: &str, extra_skills: &[String], final_
     if !parsed_hooks {
         if let Some(doc) = read_json(&dir.join("hooks").join("hooks.json")) {
             hooks = parse_hooks_doc(&doc, final_plugin_root);
+        }
+    }
+
+    // A Claude marketplace entry can omit its manifest and provide only hooks/hooks.json.
+    if manifest_path.as_ref().is_none_or(|p| p.ends_with(".claude-plugin/plugin.json")) {
+        for hook in &mut hooks {
+            hook.claude_code = true;
         }
     }
 
@@ -2858,6 +2866,7 @@ fn parse_hooks_doc(doc: &Value, plugin_root: &str) -> Vec<PluginHook> {
                 let timeout_ms = h.get("timeout").and_then(|t| t.as_u64()).map(|secs| secs.saturating_mul(1000).clamp(1000, 300_000));
                 out.push(PluginHook {
                     event: tea_event.to_string(),
+                    claude_code: false,
                     command,
                     matcher: if tea_event == "turn_end" { None } else { matcher.clone() },
                     timeout_ms,
@@ -3203,7 +3212,7 @@ fn sname_for_marker(dir: &Path) -> String {
 }
 
 fn read_skill_dir(dir: &Path) -> Option<(String, String)> {
-    let content = std::fs::read_to_string(dir.join("SKILL.md")).ok()?;
+    let content = read_text(&dir.join("SKILL.md")).ok()?;
     let fallback = dir.file_name().and_then(|n| n.to_str()).unwrap_or("skill");
     Some(tea_context::prompt::parse_skill_md(&content, fallback))
 }
@@ -4014,11 +4023,9 @@ pub fn convert_plugin_install(
         }
         std::fs::rename(&staging, &dest).map_err(|e| format!("install to {}: {e}", dest.display()))?;
         // Converted plugins start disabled: enable after reviewing skills/hooks/MCP.
-        let state_path = plugins_root.join("state.json");
-        let mut state: BTreeMap<String, bool> = std::fs::read_to_string(&state_path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
-        state.insert(name.clone(), false);
-        let state_json = serde_json::to_string_pretty(&state).map_err(|e| e.to_string())?;
-        write_atomic(&state_path, state_json.as_bytes())?;
+        crate::plugins::update_state(config_dir, |state| {
+            state.insert(name.clone(), false);
+        })?;
         // An explicit import/install clears any previous "removed from Tea" mark.
         let _ = tea_context::prompt::clear_hidden_plugin(config_dir, &name);
         let _ = tea_context::prompt::clear_hidden_plugin_skills(config_dir, &name);
@@ -4502,6 +4509,7 @@ mod tests {
         let final_root = dest.display().to_string().replace('\\', "/");
         assert_eq!(pre["command"].as_str().unwrap(), format!("python \"{final_root}/hooks/guard.py\""));
         assert_eq!(pre["matcher"], "shell");
+        assert!(hooks.iter().all(|hook| hook["claude_code"] == true));
         assert_eq!(pre["timeout_ms"], 10_000);
         let post = hooks.iter().find(|h| h["event"] == "post_tool").unwrap();
         assert!(post.get("matcher").map(|m| m.is_null()).unwrap_or(true), "multi-tool matcher falls back to all: {post}");

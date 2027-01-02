@@ -19,11 +19,13 @@
 //! With the opt-out active, keys are written as plaintext and a one-time
 //! stderr warning is emitted.
 
+use crate::provider_store::Store;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use tea_config::ConfigLock;
 
 /// One saved provider profile (persisted form, includes the API key).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -119,7 +121,7 @@ pub fn providers_path(config_dir: &Path) -> PathBuf {
     config_dir.join(PROVIDERS_FILE)
 }
 
-fn legacy_providers_path(config_dir: &Path) -> PathBuf {
+pub(crate) fn legacy_providers_path(config_dir: &Path) -> PathBuf {
     config_dir.join(LEGACY_PROVIDERS_FILE)
 }
 
@@ -279,98 +281,29 @@ fn normalize_models(v: &Value) -> Vec<String> {
 /// (best effort: a rewrite failure warns on stderr and the profiles are still
 /// returned). Malformed JSON is an error for mutating callers.
 pub fn load_profiles_checked(config_dir: &Path) -> Result<Vec<ProviderProfile>, String> {
-    let path = providers_path(config_dir);
-    let legacy = legacy_providers_path(config_dir);
-    let (read_path, from_legacy) = if path.is_file() {
-        (path.clone(), false)
-    } else if legacy.is_file() {
-        (legacy.clone(), true)
-    } else {
-        return Ok(Vec::new());
-    };
-    let text = match std::fs::read_to_string(&read_path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(format!("cannot read {}: {e}", read_path.display())),
-    };
-    let v = serde_json::from_str::<Value>(&text).map_err(|e| format!("invalid provider file {}: {e}", read_path.display()))?;
-    let arr = v.get("profiles").and_then(|p| p.as_array()).cloned().or_else(|| v.as_array().cloned()).unwrap_or_default();
-    let mut out: Vec<ProviderProfile> = Vec::new();
-    let mut had_plaintext_key = false;
-    for item in arr {
-        let Ok(mut p) = serde_json::from_value::<ProviderProfile>(item) else {
-            continue;
-        };
-        if p.id.trim().is_empty() || p.name.trim().is_empty() {
-            continue;
+    let mut store = Store::read(config_dir)?;
+    let (profiles, problems) = store.profiles();
+    for problem in problems {
+        eprintln!("warning: {problem}");
+    }
+    let encrypt = profiles.iter().any(|p| !p.api_key.is_empty()) && tea_config::secrets_encryption_enabled(config_dir);
+    if store.legacy || (encrypt && store.protect_keys() != Ok(false)) {
+        if let Err(e) = migrate(config_dir, encrypt) {
+            eprintln!("warning: {} was not brought up to date: {e}", providers_path(config_dir).display());
         }
-        if tea_config::secret::is_protected(&p.api_key) {
-            match tea_config::secret::unprotect_secret(&p.api_key) {
-                Ok(plain) => p.api_key = plain,
-                Err(e) => {
-                    // Keep the profile but treat the key as missing instead of
-                    // handing an undecryptable blob to the provider as a key.
-                    eprintln!(
-                        "warning: provider profile `{}` in {} has an unreadable protected api_key ({e}); treating the key as missing",
-                        p.id,
-                        read_path.display()
-                    );
-                    p.api_key = String::new();
-                }
-            }
-        } else if !p.api_key.is_empty() {
-            had_plaintext_key = true;
-        }
-        p.kind = normalize_kind(&p.kind).unwrap_or_else(|_| "openai".to_string());
-        p.auth = normalize_auth(&p.kind, &p.auth);
-        out.push(p);
     }
-    if from_legacy {
-        // Best-effort copy of the valid legacy profiles to the new file name;
-        // the legacy file is kept untouched.
-        let _ = tea_config::migrate_config_file(config_dir, PROVIDERS_FILE, LEGACY_PROVIDERS_FILE);
-    }
-    if had_plaintext_key && tea_config::secrets_encryption_enabled(config_dir) {
-        migrate_plaintext_keys(config_dir, &out);
-    }
-    Ok(out)
+    Ok(profiles)
 }
 
-/// Best-effort load-time migration: rewrite `providers_config.json` with every
-/// non-empty plaintext key protected. Never fails the load; on error it warns
-/// on stderr and the caller still gets the profiles. Platforms where
-/// `protect_secret` is a passthrough produce no change and no write.
-fn migrate_plaintext_keys(config_dir: &Path, profiles: &[ProviderProfile]) {
-    let mut stored = profiles.to_vec();
-    let mut any_changed = false;
-    for p in &mut stored {
-        if p.api_key.is_empty() {
-            continue;
-        }
-        match tea_config::secret::protect_secret(&p.api_key) {
-            Ok(protected) => {
-                if protected != p.api_key {
-                    any_changed = true;
-                }
-                p.api_key = protected;
-            }
-            Err(e) => {
-                eprintln!(
-                    "warning: cannot protect legacy plaintext api_key for provider profile `{}` in {}: {e}; {} was left unchanged",
-                    p.id,
-                    providers_path(config_dir).display(),
-                    PROVIDERS_FILE
-                );
-                return;
-            }
-        }
+/// Copy a file with the old name (it is kept) and encrypt plaintext keys.
+fn migrate(config_dir: &Path, encrypt: bool) -> Result<(), String> {
+    let _lock = ConfigLock::acquire(config_dir).map_err(|e| e.to_string())?;
+    let _ = tea_config::migrate_config_file(config_dir, PROVIDERS_FILE, LEGACY_PROVIDERS_FILE);
+    let mut store = Store::read(config_dir)?;
+    if encrypt && store.protect_keys()? {
+        store.write()?;
     }
-    if !any_changed {
-        return;
-    }
-    if let Err(e) = write_profiles_file(config_dir, &stored) {
-        eprintln!("warning: failed to rewrite {} with protected api_keys: {e}", providers_path(config_dir).display());
-    }
+    Ok(())
 }
 
 /// Load saved profiles; malformed JSON still yields an empty list for read-only
@@ -405,39 +338,19 @@ pub fn warn_plaintext_storage() -> bool {
     warn_plaintext_once(&PLAINTEXT_WARNING_ONCE)
 }
 
-/// Serialize `stored` (keys already in their on-disk form) and atomically write
-/// `providers_config.json`.
-fn write_profiles_file(config_dir: &Path, stored: &[ProviderProfile]) -> Result<(), String> {
-    let path = providers_path(config_dir);
-    let body = json!({ "version": 1, "profiles": stored });
-    let text = serde_json::to_string_pretty(&body).map_err(|e| e.to_string())?;
-    tea_config::write_private_atomic(&path, text.as_bytes()).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
-    Ok(())
-}
-
-/// Persist profiles atomically; Unix creates the temporary file with mode 0600
-/// and fsyncs it before replacement. Non-empty API keys are protected before
-/// serialization (DPAPI on Windows; unchanged on other platforms) unless the
-/// user opted out (`encrypt_secrets = false` or `TEA_SECRETS=plaintext`), in
-/// which case keys are written as plaintext and a one-time warning is emitted.
+/// Make these the saved profiles. Non-empty API keys are protected (DPAPI on
+/// Windows; unchanged on other platforms, where the file has mode 0600) unless
+/// the user opted out (`encrypt_secrets = false` or `TEA_SECRETS=plaintext`),
+/// in which case keys are written as plaintext and a one-time warning is
+/// emitted. What cannot be read stays in the file: unknown entries, and a key
+/// that cannot be decrypted until the profile gets a new one.
 pub fn save_profiles(config_dir: &Path, profiles: &[ProviderProfile]) -> Result<(), String> {
-    let mut stored: Vec<ProviderProfile> = profiles.to_vec();
-    if tea_config::secrets_encryption_enabled(config_dir) {
-        // Protected mode: non-empty keys are protected before serialization;
-        // if protection fails the save returns an error and writes nothing, so
-        // a protected platform never silently falls back to plaintext on disk.
-        for p in &mut stored {
-            if !p.api_key.is_empty() {
-                p.api_key =
-                    tea_config::secret::protect_secret(&p.api_key).map_err(|e| format!("cannot protect api_key for provider profile `{}`: {e}", p.id))?;
-            }
-        }
-    } else {
-        // Explicit opt-out (`encrypt_secrets = false` / `TEA_SECRETS=plaintext`):
-        // keys are written as plaintext and the user is warned once.
-        warn_plaintext_storage();
-    }
-    write_profiles_file(config_dir, &stored)
+    let _lock = ConfigLock::acquire(config_dir).map_err(|e| e.to_string())?;
+    let mut store = Store::read(config_dir)?;
+    let (known, _) = store.profiles();
+    store.retain(|id| known.iter().all(|p| p.id != id) || profiles.iter().any(|p| p.id == id));
+    profiles.iter().try_for_each(|p| store.put(p))?;
+    store.write()
 }
 
 /// On-disk protection status of each saved profile's `api_key`, read from the
@@ -446,31 +359,7 @@ pub fn save_profiles(config_dir: &Path, profiles: &[ProviderProfile]) -> Result<
 /// and legacy plaintext report `false`. Unreadable or malformed files yield an
 /// empty map.
 pub fn stored_key_protection(config_dir: &Path) -> BTreeMap<String, bool> {
-    let mut out = BTreeMap::new();
-    let path = providers_path(config_dir);
-    let legacy = legacy_providers_path(config_dir);
-    let read_path = if path.is_file() {
-        path
-    } else if legacy.is_file() {
-        legacy
-    } else {
-        return out;
-    };
-    let Ok(text) = std::fs::read_to_string(&read_path) else {
-        return out;
-    };
-    let Ok(v) = serde_json::from_str::<Value>(&text) else {
-        return out;
-    };
-    let arr = v.get("profiles").and_then(|p| p.as_array()).cloned().or_else(|| v.as_array().cloned()).unwrap_or_default();
-    for item in arr {
-        let Some(id) = item.get("id").and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty()) else {
-            continue;
-        };
-        let key = item.get("api_key").and_then(|x| x.as_str()).unwrap_or("");
-        out.insert(id.to_string(), tea_config::secret::is_protected(key));
-    }
-    out
+    Store::read(config_dir).map(|store| store.key_protection()).unwrap_or_default()
 }
 
 /// Public view of a profile list.
@@ -498,44 +387,46 @@ pub fn upsert(config_dir: &Path, draft: &Value) -> Result<(Vec<ProviderProfile>,
     let model = get_str(draft, "model");
     let id_in = get_str(draft, "id");
 
-    let mut profiles = load_profiles_checked(config_dir)?;
+    let _lock = ConfigLock::acquire(config_dir).map_err(|e| e.to_string())?;
+    let mut store = Store::read(config_dir)?;
+    let (profiles, _) = store.profiles();
     let id = if !id_in.is_empty() && profiles.iter().any(|p| p.id == id_in) { id_in } else { generate_id(&profiles) };
-    let existing_key = profiles.iter().find(|p| p.id == id).map(|p| p.api_key.clone()).unwrap_or_default();
-    let effective_key = if api_key.is_empty() { existing_key } else { api_key };
     let models = match draft.get("models") {
         Some(v) => normalize_models(v),
         None => profiles.iter().find(|p| p.id == id).map(|p| p.models.clone()).unwrap_or_default(),
     };
-    let updated = ProviderProfile {
+    store.put(&ProviderProfile {
         id: id.clone(),
         name,
         note: get_str(draft, "note").chars().take(200).collect(),
         website: normalize_website(&get_str(draft, "website")),
         kind,
         base_url,
-        api_key: effective_key,
+        api_key,
         auth,
         model,
         models,
-    };
-    match profiles.iter_mut().find(|p| p.id == id) {
-        Some(slot) => *slot = updated,
-        None => profiles.push(updated),
-    }
-    save_profiles(config_dir, &profiles)?;
-    Ok((profiles, id))
+    })?;
+    store.write()?;
+    Ok((store.profiles().0, id))
 }
 
 /// Remove a profile by id; returns the remaining list.
 pub fn delete(config_dir: &Path, id: &str) -> Result<Vec<ProviderProfile>, String> {
-    let mut profiles = load_profiles_checked(config_dir)?;
-    let before = profiles.len();
-    profiles.retain(|p| p.id != id.trim());
-    if profiles.len() == before {
-        return Err(format!("provider profile `{id}` not found"));
+    delete_all(config_dir, &[id.trim().to_string()])
+}
+
+/// Remove several profiles at once, or none when one of them does not exist.
+pub fn delete_all(config_dir: &Path, ids: &[String]) -> Result<Vec<ProviderProfile>, String> {
+    let _lock = ConfigLock::acquire(config_dir).map_err(|e| e.to_string())?;
+    let mut store = Store::read(config_dir)?;
+    let (profiles, _) = store.profiles();
+    if let Some(unknown) = ids.iter().find(|id| profiles.iter().all(|p| p.id != **id)) {
+        return Err(format!("provider profile `{unknown}` not found"));
     }
-    save_profiles(config_dir, &profiles)?;
-    Ok(profiles)
+    store.retain(|id| ids.iter().all(|removed| removed != id));
+    store.write()?;
+    Ok(store.profiles().0)
 }
 
 /// Resolve a profile into sidecar launch parameters (host-internal, carries the key).
