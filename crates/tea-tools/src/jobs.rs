@@ -230,7 +230,7 @@ impl JobRegistry {
                 // the direct child.
                 #[cfg(unix)]
                 if let Some(pid) = pid {
-                    tea_runner::launch::kill_group(pid);
+                    crate::child::kill_group_tree(pid).await;
                 }
                 let _ = child.start_kill();
                 exit_res = Some(child.wait().await);

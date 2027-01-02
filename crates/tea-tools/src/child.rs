@@ -95,10 +95,28 @@ async fn stop_tree(child: &mut Child, sandbox: &ProcessSandbox) {
         #[cfg(windows)]
         let _ = Command::new("taskkill").args(["/F", "/T", "/PID", &pid.to_string()]).stdout(Stdio::null()).stderr(Stdio::null()).status().await;
         #[cfg(unix)]
-        tea_runner::launch::kill_group(pid);
+        kill_group_tree(pid).await;
     }
     let _ = child.start_kill();
     let _ = tokio::time::timeout(Duration::from_secs(1), child.wait()).await;
+}
+
+/// Kill the process group led by `pid` (see [`spawn`]) in a few short rounds.
+/// A single signal can miss a child that is being forked at that exact
+/// instant (seen on macOS: cancelling a `verify` command while `sh -c` was
+/// forking its background subshell let the subshell survive the first
+/// SIGKILL). Once a round lands no surviving member can fork again, so the
+/// spaced repeats also reach the generations that were in flight.
+/// Call while the leader is not yet reaped, so its id (the group id) stays
+/// reserved.
+#[cfg(unix)]
+pub(crate) async fn kill_group_tree(pid: u32) {
+    for round in 0..3 {
+        tea_runner::launch::kill_group(pid);
+        if round < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
 }
 
 /// Reads a pipe in the background.
