@@ -409,6 +409,11 @@ fn ref_builtin_allow(tokens: &[String]) -> bool {
     let lower_first = first.to_lowercase();
     let program = lower_first.strip_suffix(".exe").unwrap_or(&lower_first);
     let args = &tokens[1..];
+    // cmd.exe splits arguments to its built-ins at these separators. A token
+    // like "--pre=sh" therefore isn't a single argument to dir or type.
+    if cfg!(windows) && matches!(lower_first.as_str(), "dir" | "type") && args.iter().any(|arg| arg.contains([',', ';', '='])) {
+        return false;
+    }
     let lower: Vec<String> = args.iter().map(|a| a.to_lowercase()).collect();
     let sub = lower.first().map(String::as_str).unwrap_or("");
     let program_ok = match program {
@@ -479,6 +484,20 @@ fn ref_builtin_allow(tokens: &[String]) -> bool {
         }
     }
     true
+}
+
+#[test]
+fn builtin_arguments_follow_platform_separators() {
+    let policy = PolicyEngine::new(ws_root(), PolicyMode::WorkspaceWrite, vec![]);
+    for program in ["dir", "type", "cat"] {
+        for arg in ["README.md", "--pre=sh", "src,README.md"] {
+            let tokens = [program.to_owned(), arg.to_owned()];
+            let cmd = tokens.join(" ");
+            let allow = !cfg!(windows) || program == "cat" || arg == "README.md";
+            assert_eq!(ref_builtin_allow(&tokens), allow, "model: {cmd}");
+            assert_eq!(policy.check_shell(&cmd).effect, if allow { Effect::Allow } else { Effect::Ask }, "{cmd}");
+        }
+    }
 }
 
 fn token_command() -> impl Strategy<Value = Vec<String>> {

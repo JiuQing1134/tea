@@ -16,7 +16,8 @@
 | 第五批 | 主循环和剩余的小问题 | 17 | 已修复 |
 | 第六批 | 复审发现的问题、多个 agent 同时工作 | 18 | 已修复 |
 | 第七批 | GitHub CI 与安装程序 | 5 | 已修复 |
-| **合计** | | **147** | **已修复 147，待写入 0，未修复 0** |
+| 第八批 | Windows 属性测试和插件校验文件 | 2 | 已修复 |
+| **合计** | | **149** | **已修复 149，待写入 0，未修复 0** |
 
 - **已修复**：代码和测试都在项目里，测试通过。
 - **待写入**：代码和测试已在工作副本里写完，全部检查通过后写进项目。
@@ -238,6 +239,13 @@ B125–B137 由 gpt6.3 astra 在 2027-01-02 的复审中发现、复现并给出
 | B146 | macOS 上临时目录经过符号链接，同一份记录的两种路径表示导致断言失败 | 对两条路径都取真实路径，再比较。保留原有的只读检查 | `tea-cli/tests/sessions_cli.rs` / `listing_is_read_only_even_with_an_empty_home_log` |
 | B147 | Windows 使用 CRLF 检出时，安装程序许可文本混用两种换行符 | 拼接各语言段落前将 CRLF 统一转为 LF | `tea-xtask/src/installer_license.rs` / `agreement_lists_six_languages_in_required_order` |
 
+## 已修复：第八批，Windows 属性测试和插件校验文件
+
+| 编号 | 问题 | 怎么改的 | 代码 / 测试 |
+|---|---|---|---|
+| B148 | [Windows CI](https://github.com/JiuQing1134/tea/actions/runs/53295015490/job/165047844049) 随机生成 `dir --pre=sh`，程序要求审批，测试却预期自动放行 | 修正测试模型对 cmd 内置命令参数分隔符的判断，保留程序的审批行为。用 `dir`、`type` 和 `cat` 对照验证。修复人 gpt6.3 astra | `tea-policy/tests/properties_policy.rs` / `builtin_arguments_follow_platform_separators`、`prop_bug_021_builtin_allowlist_only_for_simple_safe_in_workspace_commands` |
+| B149 | Windows 生成的插件校验文件使用 CRLF，Ubuntu 22.04 的 `sha256sum` 将回车当作文件名的一部分，报告找不到压缩包 | 生成校验文件时去掉回车，保留原始哈希和文件名。修复人 gpt6.3 astra | `.github/workflows/audit-plugin.yml` / 在 Ubuntu 22.04 上对四个平台的校验文件执行 `sha256sum --check *.sha256` |
+
 ## 需要你决定
 
 - **自动验证的“总是允许”要不要改成只管本会话？** 现在它永久有效，而 `cargo test` 等命令最多允许到本会话结束。项目原有的测试明确要求永久有效，所以没有改。
@@ -297,3 +305,4 @@ B125–B137 由 gpt6.3 astra 在 2027-01-02 的复审中发现、复现并给出
 | 2027-01-02 | B143–B147 已合入。本地 Linux 定向测试 21 项通过，含符号链接临时目录。Wine 短路径与 CRLF 检出环境中 9 项通过。依赖审计报告 0 个漏洞、4 条停止维护警告。工作区测试增加 `--no-fail-fast`，便于一次收集各测试程序的失败信息。修复复核与合入由 gpt6.3 astra 完成。 |
 | 2027-01-02 | 0.2.0 RC 发布准备。CI、Perf 和 Release Packages 的 7 处 checkout 已更新至使用 Node.js 24 的 v7.0.1。发布流程增加 Windows x64 GNU 构建，上传前执行 `cargo xtask release-verify`。本地 actionlint、41 项打包工具测试、文档与许可检查通过。修复人 gpt6.3 astra。 |
 | 2027-01-02 | 补齐 Actions 下载。推送 main 和发布 Tea 复用四平台打包流程，发布前检查版本、提交和 SHA-256。tea-audit 单独构建，按插件标签发版。旧 rustsec/audit-check 仍在使用 Node.js 20，现按上游指引迁移到 cargo-audit 0.23.0。actionlint 和本地插件打包、ping、校验、隔离安装通过。修复人 gpt6.3 astra。 |
+| 2027-01-02 | B148、B149。Wine 复现 B148 后固定用例和相关属性测试通过。Linux tea-policy 77 项测试、格式检查和 Clippy 通过。另有一项无关的悬空符号链接测试在 Wine 失败，原生 Windows 同一轮通过。B149 用实际下载的四个插件包验证，统一换行后校验全部通过。修复人 gpt6.3 astra。 |

@@ -64,7 +64,7 @@ jobs:
         run: |
           cp -R LICENSE plugins/tea-audit/{plugin.json,README.md,prompts,skills} dist/tea-audit/
           tar -czf "$ARCHIVE" -C dist tea-audit
-          openssl dgst -sha256 -r "$ARCHIVE" > "$ARCHIVE.sha256"
+          openssl dgst -sha256 -r "$ARCHIVE" | tr -d '\r' > "$ARCHIVE.sha256"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
