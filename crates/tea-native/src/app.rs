@@ -1303,6 +1303,13 @@ pub struct BranchDraft {
     pub seq: String,
 }
 
+/// Inline rename dialog for one chat session (session menu → "Rename…").
+#[derive(Clone)]
+pub struct SessionRenameDialog {
+    pub id: String,
+    pub title: String,
+}
+
 #[derive(Clone)]
 pub struct SessionMenu {
     pub id: String,
@@ -1783,6 +1790,8 @@ pub struct NativeApp {
     pub rail_dialog_down_rects: Vec<(LeftView, egui::Rect)>,
     pub rail_dialog_reset_rect: Option<egui::Rect>,
     pub branch_dialog: Option<BranchDraft>,
+    /// Open "Rename chat" dialog (session menu → Rename…), holding the draft text.
+    pub session_rename: Option<SessionRenameDialog>,
     /// Session id awaiting the destructive "Delete chat" confirmation dialog.
     pub delete_session_confirm: Option<String>,
     // composer
@@ -1795,6 +1804,8 @@ pub struct NativeApp {
     /// Single-instance guard: re-triggering workspace selection raises the existing dialog
     /// instead of spawning a duplicate; cleared when `UiMsg::FolderPicked` arrives.
     pub folder_picker_open: bool,
+    /// Which field receives the folder when the open picker returns.
+    pub folder_picker_target: FolderPickTarget,
     pub ws_path_input: String,
     pub ctx_popup: bool,
     pub composer_focus: bool,
@@ -1967,6 +1978,15 @@ pub struct NativeApp {
     /// directory instead of `tea_config::default_config_dir()`.
     pub cua_dir_override: Option<PathBuf>,
     // misc
+}
+
+/// Which field the native folder picker currently open (if any) fills in when the user
+/// chooses a folder: the main workspace (`pick_workspace_folder`) or the New agent form's
+/// workspace path (`pick_new_agent_folder`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FolderPickTarget {
+    MainWorkspace,
+    NewAgentWorkspace,
 }
 
 /// Single-instance guard for the native folder picker. Returns `true` when the caller may
@@ -2174,6 +2194,7 @@ impl NativeApp {
             rail_dialog_down_rects: Vec::new(),
             rail_dialog_reset_rect: None,
             branch_dialog: None,
+            session_rename: None,
             delete_session_confirm: None,
             composer_text: String::new(),
             composer_mode: ComposerMode::Chat,
@@ -2181,6 +2202,7 @@ impl NativeApp {
             model_popup: false,
             ws_popup: false,
             folder_picker_open: false,
+            folder_picker_target: FolderPickTarget::MainWorkspace,
             ws_path_input: settings.last_workspace.clone(),
             ctx_popup: false,
             composer_focus: false,
@@ -3011,10 +3033,39 @@ impl NativeApp {
         // The workspace popup closes as soon as the native dialog opens so it does not
         // linger behind/after the picker (it is reopened only by an explicit chip click).
         self.ws_popup = false;
+        self.folder_picker_target = FolderPickTarget::MainWorkspace;
         let initial = if !self.state.workspace.is_empty() {
             Some(PathBuf::from(self.state.workspace.clone()))
         } else if !self.ws_path_input.trim().is_empty() {
             Some(PathBuf::from(self.ws_path_input.trim().to_string()))
+        } else {
+            None
+        };
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let picked = crate::folder_picker::pick_folder(initial.as_deref());
+            let _ = tx.send(UiMsg::FolderPicked(picked.map(|p| p.to_string_lossy().to_string())));
+        });
+        true
+    }
+
+    /// Open the native folder picker for the New agent form's workspace field on a
+    /// background thread. The chosen folder fills `agents.new_agent.cwd`; the app's own
+    /// current workspace stays unchanged. Shares the single-instance guard with
+    /// `pick_workspace_folder`.
+    pub fn pick_new_agent_folder(&mut self) -> bool {
+        if !begin_folder_picker(&mut self.folder_picker_open) {
+            crate::folder_picker::focus_folder_dialog();
+            return false;
+        }
+        self.folder_picker_target = FolderPickTarget::NewAgentWorkspace;
+        let typed = self.agents.new_agent.cwd.trim().to_string();
+        let initial = if !typed.is_empty() && Path::new(&typed).is_dir() {
+            Some(PathBuf::from(typed))
+        } else if let Some(root) = &self.root_path {
+            Some(root.clone())
+        } else if !self.settings.last_workspace.trim().is_empty() {
+            Some(PathBuf::from(self.settings.last_workspace.trim()))
         } else {
             None
         };
@@ -3793,6 +3844,68 @@ impl NativeApp {
         });
     }
 
+    /// Ordered display names of the workspace's sessions: a user rename or the
+    /// agent-summarised title when present, otherwise `session-N` numbered by creation
+    /// order (oldest = `session-1`, ties broken by session id so the numbering is stable).
+    pub fn session_display_names(&self) -> HashMap<String, String> {
+        let mut rows: Vec<&Value> = self.sessions.iter().filter(|s| s.get("session").and_then(|v| v.as_str()).is_some_and(|id| !id.is_empty())).collect();
+        let key = |row: &Value| {
+            (row.get("created_at").and_then(|v| v.as_str()).unwrap_or("").to_string(), row.get("session").and_then(|v| v.as_str()).unwrap_or("").to_string())
+        };
+        rows.sort_by_key(|r| key(r));
+        let mut out = HashMap::new();
+        for (i, row) in rows.iter().enumerate() {
+            let id = row.get("session").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let title = row.get("title").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
+            let name = match title {
+                Some(title) => title.to_string(),
+                None => format!("session-{}", i + 1),
+            };
+            out.insert(id, name);
+        }
+        out
+    }
+
+    /// Open the Rename chat dialog for `id` (prefilled with the current user title, if any).
+    pub fn open_session_rename(&mut self, id: &str) {
+        self.session_menu = None;
+        let title = self
+            .sessions
+            .iter()
+            .find(|s| s.get("session").and_then(|v| v.as_str()) == Some(id))
+            .filter(|s| s.get("renamed").and_then(|v| v.as_bool()).unwrap_or(false))
+            .and_then(|s| s.get("title").and_then(|v| v.as_str()))
+            .unwrap_or("")
+            .to_string();
+        self.session_rename = Some(SessionRenameDialog { id: id.to_string(), title });
+    }
+
+    /// Save the user-chosen title of a session (`title.json` in the session directory) and
+    /// refresh the session list. A blank title clears the rename.
+    pub fn rename_session(&mut self, id: &str, title: &str, ctx: &egui::Context) -> bool {
+        let dir = self
+            .sessions
+            .iter()
+            .find(|s| s.get("session").and_then(|v| v.as_str()) == Some(id))
+            .and_then(|s| s.get("dir").and_then(|v| v.as_str()))
+            .map(str::to_string);
+        let Some(dir) = dir else {
+            self.state.toast("error", t("Session not found"));
+            return false;
+        };
+        match tea_workspace::sessions::write_session_title(Path::new(&dir), title) {
+            Ok(()) => {
+                self.session_rename = None;
+                self.refresh_sessions(ctx);
+                true
+            }
+            Err(e) => {
+                self.state.toast("error", e);
+                false
+            }
+        }
+    }
+
     /// Open the confirmation dialog for deleting a chat session (right-click → Delete chat).
     pub fn request_delete_session(&mut self, session: &str, ctx: &egui::Context) {
         self.session_menu = None;
@@ -4503,6 +4616,7 @@ impl NativeApp {
                         // touching the active chat.
                         self.refresh_sessions(ctx);
                     }
+                    "session/titled" | "session/created" => self.refresh_sessions(ctx),
                     _ => {}
                 }
             }
@@ -5607,8 +5721,16 @@ impl NativeApp {
                 // popup closed in both cases (cancelling must not leave it dangling).
                 self.folder_picker_open = false;
                 self.ws_popup = false;
+                let target = std::mem::replace(&mut self.folder_picker_target, FolderPickTarget::MainWorkspace);
                 if let Some(p) = path {
-                    self.open_workspace(&p, ctx);
+                    match target {
+                        FolderPickTarget::MainWorkspace => self.open_workspace(&p, ctx),
+                        FolderPickTarget::NewAgentWorkspace => {
+                            // Fill the New agent form's workspace field only; the app's
+                            // current workspace is not switched.
+                            self.agents.new_agent.cwd = display_path(Path::new(&p));
+                        }
+                    }
                 }
                 ctx.request_repaint();
             }
@@ -5666,6 +5788,11 @@ impl NativeApp {
                 }
                 self.refresh_sessions(ctx);
                 self.on_turn_ended();
+            }
+            if etype == "session/created" || etype == "session/titled" {
+                // A new session enters the list (numbering / title) and the agent's
+                // summarised title arrives after the first turn.
+                self.refresh_sessions(ctx);
             }
             return;
         }

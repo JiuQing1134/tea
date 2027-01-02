@@ -329,6 +329,37 @@ pub fn session_log_file_in_dir(dir: &Path) -> Option<PathBuf> {
     legacy.is_file().then_some(legacy)
 }
 
+/// File inside a session directory holding the user-chosen display title. It overrides
+/// the agent-generated title (a `session/titled` event) and the `session-N` fallback.
+pub const SESSION_TITLE_FILE: &str = "title.json";
+
+/// User-chosen session title from `<session dir>/title.json`, if any.
+pub fn read_session_title(dir: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(dir.join(SESSION_TITLE_FILE)).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let t = v.get("title").and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty())?;
+    Some(t.to_string())
+}
+
+/// Set the user-chosen session title. A blank title clears the override (the agent title
+/// or `session-N` fallback applies again).
+pub fn write_session_title(dir: &Path, title: &str) -> Result<(), String> {
+    let path = dir.join(SESSION_TITLE_FILE);
+    let t = title.trim();
+    if t.is_empty() {
+        return match std::fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!("remove {}: {e}", path.display())),
+        };
+    }
+    if !dir.is_dir() {
+        return Err(format!("session directory not found: {}", dir.display()));
+    }
+    let body = serde_json::to_string_pretty(&serde_json::json!({"title": t})).map_err(|e| e.to_string())?;
+    crate::write_atomic(&path, body.as_bytes())
+}
+
 fn collect_session_dirs(root: &Path, legacy: bool, out: &mut Vec<SessionDir>) {
     let Ok(entries) = std::fs::read_dir(root) else { return };
     let mut found: Vec<SessionDir> = Vec::new();
@@ -1740,6 +1771,23 @@ mod tests {
         let removed = delete_session(&ws, "ses_a").unwrap();
         assert_eq!(removed, new_root.join("ses_a"));
         assert!(!new_root.join("ses_a").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn session_title_file_roundtrips_and_clears() {
+        let root = std::env::temp_dir().join(format!("tea_session_title_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        assert!(read_session_title(&root).is_none());
+        write_session_title(&root, "  My chat  ").unwrap();
+        assert_eq!(read_session_title(&root).as_deref(), Some("My chat"));
+        // Blank clears the override.
+        write_session_title(&root, "   ").unwrap();
+        assert!(read_session_title(&root).is_none());
+        // Clearing an already missing title is fine; a missing directory errors for a real title.
+        write_session_title(&root, "").unwrap();
+        assert!(write_session_title(&root.join("missing"), "x").is_err());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

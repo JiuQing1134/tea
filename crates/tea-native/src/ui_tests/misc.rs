@@ -994,9 +994,14 @@ fn headless_ui_flow() {
     assert_eq!(h.app.sources.scope_id(), "plugins", "opening from Plugins scopes the dialog to plugin repositories");
     assert!(h.wait_for(200, |a| a.sources.loaded && !a.sources.loading), "plugins source list loads");
     assert!(h.app.sources.list.is_empty(), "the plugins scope starts with no connected repositories");
-    assert_eq!(h.app.sources.presets.len(), 1, "plugins scope lists only the official plugin preset: {:?}", h.app.sources.presets);
-    assert_eq!(h.app.sources.presets[0]["id"], "claude-plugins-official");
-    assert_eq!(h.app.sources.presets[0]["scope"], "plugins");
+    let plugin_preset_ids: Vec<&str> = h.app.sources.presets.iter().filter_map(|p| p.get("id").and_then(|v| v.as_str())).collect();
+    assert_eq!(
+        plugin_preset_ids,
+        vec!["claude-plugins-official", "codex-plugins"],
+        "plugins scope lists the official Claude and Codex plugin presets: {:?}",
+        h.app.sources.presets
+    );
+    assert!(h.app.sources.presets.iter().all(|p| p["scope"] == "plugins"), "plugin presets stay in the plugins scope");
     assert_eq!(crate::ui::sources::scope_title_key(&h.app.sources.scope), "Plugin repositories", "the dialog title names plugin repositories");
     h.step(vec![]);
     h.step(vec![]); // draws the plugins-scoped Sources dialog without panicking

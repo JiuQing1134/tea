@@ -1587,6 +1587,10 @@ fn dispatch_escape(app: &mut NativeApp, ctx: &egui::Context) {
         app.cancel_delete_session();
         return;
     }
+    if app.session_rename.is_some() {
+        app.session_rename = None;
+        return;
+    }
     if app.close_confirm.take().is_some() || app.revert_confirm.take().is_some() {
         return;
     }

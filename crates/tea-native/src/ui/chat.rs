@@ -258,11 +258,16 @@ pub fn draw_topbar(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Con
     if split_mode || !is_file {
         if let Some(sid) = app.state.session_id.clone() {
             if app.state.connection == crate::state::Connection::Connected {
-                let short = crate::ui::short_id(&sid, 16);
-                let (cwr, _) = ui.painter().layout_no_wrap(short.clone(), FontId::monospace(11.0), pal.text_2).size().into();
+                // Show the session's display name (user rename / agent-summarised title,
+                // else `session-N`) instead of the raw `ses_…` id; clicking still copies
+                // the id to the clipboard.
+                let name = app.session_display_names().get(&sid).cloned().unwrap_or_else(|| format!("session-{}", app.sessions.len() + 1));
+                let label = crate::ui::truncate_width(ui.painter(), &name, FontId::proportional(11.5), 220.0);
+                let chip_font = FontId::proportional(11.5);
+                let (cwr, _) = ui.painter().layout_no_wrap(label.clone(), chip_font.clone(), pal.text_2).size().into();
                 let cr = Rect::from_min_size(pos2(x, cy - 11.0), vec2(cwr + 16.0, 22.0));
                 let resp = ui.interact(cr, ui.id().with("sid-chip"), Sense::click());
-                crate::ui::accessible_button(&resp, t("Copy session id"));
+                crate::ui::accessible_button(&resp, format!("{} {}", label, t("Copy session id")));
                 let pressed = resp.is_pointer_button_down_on();
                 let hovered = resp.hovered();
                 let bg = if pressed {
@@ -279,17 +284,11 @@ pub fn draw_topbar(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Con
                     Stroke::new(1.0_f32, if hovered || pressed { pal.primary } else { pal.border }),
                     egui::StrokeKind::Inside,
                 );
-                ui.painter().text(
-                    cr.center(),
-                    Align2::CENTER_CENTER,
-                    &short,
-                    FontId::monospace(11.0),
-                    if hovered || pressed { pal.primary_ink } else { pal.text_2 },
-                );
+                ui.painter().text(cr.center(), Align2::CENTER_CENTER, &label, chip_font, if hovered || pressed { pal.primary_ink } else { pal.text });
                 if hovered || pressed {
                     ctx.set_cursor_icon(CursorIcon::PointingHand);
                 }
-                let resp = resp.on_hover_text(t("Copy session id"));
+                let resp = resp.on_hover_text(format!("{name}\n{}", t("Copy session id")));
                 if resp.clicked() {
                     app.copy_text(ctx, &sid);
                 }

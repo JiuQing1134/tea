@@ -1606,6 +1606,7 @@ fn draw_chats(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
         ui.add_space(4.0);
     }
     let list_h = ui.available_height().max(30.0);
+    let display_names = app.session_display_names();
     let mut resume: Option<String> = None;
     let mut menu: Option<SessionMenu> = None;
     let mut row_rects: Vec<(String, Rect)> = Vec::new();
@@ -1654,7 +1655,9 @@ fn draw_chats(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
                     ui.painter().circle_filled(dot_pos, 5.5, pal.warning_soft);
                 }
                 ui.painter().circle_filled(dot_pos, 3.0, dot_col);
-                let title = if prompt.is_empty() { t("(no prompt recorded)") } else { prompt.clone() };
+                // Row title: user rename / agent-summarised title, else `session-N` by
+                // creation order. The first prompt and the raw id stay in the tooltip.
+                let title = display_names.get(&id).cloned().unwrap_or_else(|| id.clone());
                 crate::ui::accessible_button(&resp, format!("{} {}", t("Open chat"), title));
                 let last_seq = s.get("last_seq").and_then(|v| v.as_u64()).unwrap_or(1);
                 // Reserve the right edge for the "..." actions button; the timestamp sits
@@ -1683,7 +1686,8 @@ fn draw_chats(app: &mut NativeApp, ui: &mut Ui, ctx: &egui::Context) {
                 more_rects.push((id.clone(), more_rect));
                 crate::ui::paint_icon_button(ui, pal, more_rect, &more, Icon::More, false, &t("Session actions"));
                 let more = more.on_hover_text(t("Session actions"));
-                let resp = resp.on_hover_text(format!("{title}\n{}", id));
+                let hint = if prompt.is_empty() { format!("{title}\n{id}") } else { format!("{title}\n{prompt}\n{id}") };
+                let resp = resp.on_hover_text(hint);
                 if more.clicked() {
                     menu = Some(SessionMenu { id: id.clone(), last_seq, x: more_rect.left(), y: row_rect.bottom(), opened_at: ctx.input(|i| i.time) });
                 } else if resp.clicked() {

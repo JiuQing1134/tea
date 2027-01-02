@@ -1052,3 +1052,71 @@ fn right_click_on_selected_text_opens_menu_with_add_copy_and_side_question() {
     h.click(copy_rect.center().x, copy_rect.center().y);
     assert!(h.app.selection_menu.is_none(), "Copy closes the menu");
 }
+
+/// Session display names: `session-N` numbered by creation order (oldest first), the
+/// agent-summarised title when present, and a user rename overriding both. The chat top
+/// bar chip and the Chats list show the display name instead of the raw `ses_…` id; the
+/// session menu offers Rename…, which writes `title.json` in the session directory.
+#[test]
+fn session_display_names_use_creation_order_titles_and_user_rename() {
+    let cfg = temp_dir("sess_names_cfg");
+    let ws = temp_dir("sess_names_ws");
+    let dir_new = temp_dir("sess_names_new");
+    let mut h = Headless::with_cfg(1280.0, 800.0, cfg.clone());
+    h.app.root_path = Some(ws.clone());
+    h.app.state.workspace = ws.to_string_lossy().to_string();
+    h.app.sidebar_open = true;
+    h.app.side_w = 260.0;
+    h.app.sessions = vec![
+        serde_json::json!({"session": "ses_new", "first_prompt": "newest prompt", "created_at": "2026-12-29T10:00:00Z", "last_outcome": "finished", "last_seq": 3, "title": "Newest task", "renamed": false, "dir": dir_new.display().to_string()}),
+        serde_json::json!({"session": "ses_mid", "first_prompt": "middle prompt", "created_at": "2026-12-29T09:00:00Z", "last_outcome": "finished", "last_seq": 2, "title": "Agent title", "renamed": false, "dir": ""}),
+        serde_json::json!({"session": "ses_old", "first_prompt": "old prompt", "created_at": "2026-12-29T08:00:00Z", "last_outcome": "finished", "last_seq": 1, "title": null, "renamed": false, "dir": ""}),
+    ];
+    h.app.sessions_error = None;
+    let names = h.app.session_display_names();
+    assert_eq!(names.get("ses_old").map(String::as_str), Some("session-1"), "oldest untitled session is session-1");
+    assert_eq!(names.get("ses_mid").map(String::as_str), Some("Agent title"), "agent-summarised title wins over numbering");
+    assert_eq!(names.get("ses_new").map(String::as_str), Some("Newest task"));
+
+    // Chats view paints the display names, not the raw session ids.
+    h.app.left_view = LeftView::Chats;
+    h.step(vec![]);
+    h.step(vec![]);
+    assert!(find_text_rect(&h.shapes, "session-1").is_some(), "untitled session shows session-1");
+    assert!(find_text_rect(&h.shapes, "Agent title").is_some());
+    assert!(find_text_rect(&h.shapes, "Newest task").is_some());
+    assert!(find_text_rect(&h.shapes, "ses_old").is_none(), "raw session id is not shown as the row title");
+
+    // Top bar chip: same display name, clicking still copies the raw id.
+    h.app.state.session_id = Some("ses_old".into());
+    h.app.state.connection = crate::state::Connection::Connected;
+    h.app.left_view = LeftView::Files;
+    h.step(vec![]);
+    assert!(find_text_rect(&h.shapes, "session-1").is_some(), "top bar shows the display name");
+
+    // Rename dialog: opens from the menu, saves to title.json, and updates the name.
+    h.app.open_session_rename("ses_new");
+    let dialog = h.app.session_rename.as_ref().expect("rename dialog opens");
+    assert_eq!(dialog.id, "ses_new");
+    h.step(vec![]);
+    h.step(vec![]);
+    assert!(find_text_rect(&h.shapes, &crate::i18n::t("Rename chat")).is_some(), "rename dialog renders");
+    // Esc closes the dialog without writing.
+    h.key(Key::Escape, Modifiers::NONE);
+    assert!(h.app.session_rename.is_none(), "Esc closes the rename dialog");
+    // Saving writes title.json in the session directory.
+    let ok = h.app.rename_session("ses_new", "My own name", &h.ctx);
+    assert!(ok, "rename saves");
+    assert_eq!(tea_workspace::sessions::read_session_title(&dir_new).as_deref(), Some("My own name"));
+    h.app.sessions[0]["title"] = serde_json::json!("My own name");
+    h.app.sessions[0]["renamed"] = serde_json::json!(true);
+    assert_eq!(h.app.session_display_names().get("ses_new").map(String::as_str), Some("My own name"));
+    // A blank name clears the override.
+    let ok = h.app.rename_session("ses_new", "   ", &h.ctx);
+    assert!(ok);
+    assert!(tea_workspace::sessions::read_session_title(&dir_new).is_none(), "blank rename clears the user title");
+    h.app.stop_session();
+    let _ = std::fs::remove_dir_all(&cfg);
+    let _ = std::fs::remove_dir_all(&ws);
+    let _ = std::fs::remove_dir_all(&dir_new);
+}

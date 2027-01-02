@@ -60,6 +60,7 @@ pub fn draw(app: &mut NativeApp, ctx: &egui::Context) {
 /// every frame, so nothing (including the palette, menus and the search dropdown) can
 /// cover them.
 pub fn draw_blocking_modals(app: &mut NativeApp, ctx: &egui::Context) {
+    draw_session_rename(app, ctx);
     draw_delete_session_confirm(app, ctx);
     super::revert_confirm::draw(app, ctx);
     draw_close_confirm(app, ctx);
@@ -337,6 +338,7 @@ fn window_area_id(window_id: &str) -> &str {
         "task-steer" => "task-steer-modal",
         "close-confirm" => "unsaved-close-modal",
         "delete-session-confirm" => "delete-session-confirm-modal",
+        "session-rename" => "session-rename-modal",
         "item" => "item-modal",
         "catalog-detail" => "catalog-detail",
         "prompt" => "prompt-modal",
@@ -355,7 +357,7 @@ fn window_area_id(window_id: &str) -> &str {
 /// clicked.
 pub(crate) fn window_order(window_id: &str) -> egui::Order {
     match window_id {
-        "approval" | "question" | "consent" | "delete-session-confirm" | "revert-confirm" | "close-confirm" => egui::Order::Foreground,
+        "approval" | "question" | "consent" | "delete-session-confirm" | "session-rename" | "revert-confirm" | "close-confirm" => egui::Order::Foreground,
         _ => egui::Order::Middle,
     }
 }
@@ -822,8 +824,14 @@ fn draw_session_menu(app: &mut NativeApp, ctx: &egui::Context) {
             .show(ui, |ui| {
                 ui.set_width(176.0);
                 ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                    for (key, label) in [("resume", "Resume"), ("fork", "Fork…"), ("rewind", "Rewind…"), ("copy", "Copy session id"), ("delete", "Delete chat")]
-                    {
+                    for (key, label) in [
+                        ("resume", "Resume"),
+                        ("rename", "Rename…"),
+                        ("fork", "Fork…"),
+                        ("rewind", "Rewind…"),
+                        ("copy", "Copy session id"),
+                        ("delete", "Delete chat"),
+                    ] {
                         let color = if key == "delete" { pal.danger } else { pal.text };
                         let states = crate::ui::row_button_states(pal, color);
                         let row_w = ui.available_width();
@@ -835,6 +843,7 @@ fn draw_session_menu(app: &mut NativeApp, ctx: &egui::Context) {
                         if resp.clicked() {
                             action = Some(match key {
                                 "resume" => "resume",
+                                "rename" => "rename",
                                 "fork" => "fork",
                                 "rewind" => "rewind",
                                 "delete" => "delete",
@@ -856,6 +865,7 @@ fn draw_session_menu(app: &mut NativeApp, ctx: &egui::Context) {
                 let id = menu.id.clone();
                 app.start_session(Some(id), ctx);
             }
+            "rename" => app.open_session_rename(&menu.id),
             "fork" => {
                 app.open_branch_dialog(ctx, BranchDraft { session: menu.id.clone(), mode: "fork".into(), seq: menu.last_seq.max(1).to_string() });
             }
@@ -948,6 +958,52 @@ fn draw_rail_menu(app: &mut NativeApp, ctx: &egui::Context) {
         }
     } else if click.is_some() && !inside && !opened_now {
         app.rail_menu = None;
+    }
+}
+
+/// Inline Rename chat dialog (session menu → Rename…): edits the draft title, saves to
+/// the session directory's `title.json` on Save/Enter, cancels on Esc/×/Cancel.
+fn draw_session_rename(app: &mut NativeApp, ctx: &egui::Context) {
+    let Some(mut draft) = app.session_rename.clone() else { return };
+    let pal = app.theme.palette();
+    let (pos, dragging) = float_pos(app, ctx, "session-rename", 420.0, 176.0);
+    ctx.move_to_top(window_layer_id("session-rename"));
+    let mut save = false;
+    let mut cancel = false;
+    let area = egui::Area::new(egui::Id::new("session-rename-modal")).order(window_order("session-rename")).fixed_pos(pos).show(ctx, |ui| {
+        overlay_frame(pal).show(ui, |ui| {
+            ui.set_width(380.0);
+            ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                if window_header(ui, pal, "session-rename", &t("Rename chat"), true) {
+                    cancel = true;
+                }
+                ui.label(RichText::new(t("Session name")).size(11.5).color(pal.text_2));
+                ui.add_space(4.0);
+                let resp = crate::ui::text_field(ui, pal, &mut draft.title, &t("Session name"), ui.available_width(), true);
+                if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                    save = true;
+                }
+                ui.add_space(10.0);
+                let cancel_label = t("Cancel");
+                let save_label = t("Save");
+                let leading = [crate::ui::RowButton::new(&cancel_label, Btn::Ghost, true)];
+                let trailing = [crate::ui::RowButton::new(&save_label, Btn::Primary, true)];
+                match crate::ui::split_button_row(ui, pal, &leading, &trailing) {
+                    Some(0) => cancel = true,
+                    Some(1) => save = true,
+                    _ => {}
+                }
+            });
+        });
+    });
+    commit_window(app, "session-rename", pos, dragging, area.response.rect);
+    if save {
+        let id = draft.id.clone();
+        app.rename_session(&id, &draft.title, ctx);
+    } else if cancel {
+        app.session_rename = None;
+    } else {
+        app.session_rename = Some(draft);
     }
 }
 

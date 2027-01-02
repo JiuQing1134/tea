@@ -916,6 +916,7 @@ fn draw_new_form(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
     let mut pick_provider: Option<Provider> = None;
     let mut pick_permission: Option<String> = None;
     let mut use_current = false;
+    let mut choose_workspace = false;
 
     {
         ui.scope_builder(UiBuilder::new().max_rect(form).layout(Layout::top_down(Align::Min)), |ui| {
@@ -1021,12 +1022,17 @@ fn draw_new_form(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
                 ui.label(egui::RichText::new(t("Workspace")).size(12.0).color(pal.text_2).strong());
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    let field_w = (form.width() - 130.0).max(120.0);
+                    let choose_label = t("Choose workspace");
+                    let use_label = t("Use current");
+                    let reserve = ui::button_width(ui, &choose_label) + ui::button_width(ui, &use_label) + ui.spacing().item_spacing.x * 2.0 + ui::FIELD_PAD_X;
+                    let field_w = (form.width() - reserve).max(120.0);
                     let _ = form_w;
                     let resp = ui::text_field(ui, pal, &mut new_cwd, &t("Workspace path"), field_w, true);
                     let _ = resp;
-                    let label = t("Use current");
-                    let r = ui::text_button(ui, pal, &label, Btn::Soft, app.root_path.is_some() || !app.settings.last_workspace.is_empty());
+                    if ui::text_button(ui, pal, &choose_label, Btn::Soft, true).clicked() {
+                        choose_workspace = true;
+                    }
+                    let r = ui::text_button(ui, pal, &use_label, Btn::Soft, app.root_path.is_some() || !app.settings.last_workspace.is_empty());
                     if r.clicked() {
                         use_current = true;
                     }
@@ -1138,7 +1144,7 @@ fn draw_new_form(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
     }
     if use_current {
         if let Some(root) = app.root_path.as_ref() {
-            new_cwd = root.to_string_lossy().to_string();
+            new_cwd = crate::app::display_path(root);
         } else if !app.settings.last_workspace.is_empty() {
             new_cwd = app.settings.last_workspace.clone();
         }
@@ -1147,6 +1153,9 @@ fn draw_new_form(app: &mut NativeApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
     app.agents.new_agent.prompt = new_prompt;
     app.agents.new_agent.model = new_model;
     app.agents.new_agent.agent_id = new_agent_id;
+    if choose_workspace {
+        app.pick_new_agent_folder();
+    }
     if launch {
         app.launch_new_agent(ctx);
         return;

@@ -634,3 +634,52 @@ fn delete_no_cascade_leaves_team_board_orchestrator_and_agent_state_untouched() 
     assert!(state["worktrees"].as_object().unwrap().contains_key(&member), "--no-cascade must not drop worktrees");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn sessions_list_exposes_user_and_agent_titles() {
+    let root = temp_root("titles");
+    let ws = root.join("ws");
+    let ws_s = ws.to_string_lossy().to_string();
+
+    // A mock run creates one session in the Tea home.
+    let (code, _out, stderr) = run(&root, &["run", "--provider", "mock", "--task", "explain the widget", "--no-plan", "--no-verify"]);
+    assert_eq!(code, 0, "stderr: {stderr}");
+
+    let list = |root: &Path, ws_s: &str| -> Vec<Value> {
+        let (code, stdout, stderr) = run(root, &["sessions", "list", "--json", "--cwd", ws_s]);
+        assert_eq!(code, 0, "stderr: {stderr}");
+        json_of(&stdout).as_array().cloned().unwrap_or_default()
+    };
+    let rows = list(&root, &ws_s);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let row = &rows[0];
+    assert!(row["title"].is_null(), "no title before the agent or user names it: {}", row["title"]);
+    assert_eq!(row["renamed"], false);
+    let session_id = row["session"].as_str().unwrap().to_string();
+    let dir = PathBuf::from(row["dir"].as_str().expect("session dir in list row"));
+    assert_eq!(dir.file_name().and_then(|s| s.to_str()), Some(session_id.as_str()));
+
+    // The agent's summarised title lives in a `session/titled` event.
+    let log_path = tea_workspace::sessions::session_log_file_in_dir(&dir).expect("session log");
+    let mut log = tea_protocol::EventLog::with_file(session_id.clone(), &log_path).unwrap();
+    log.emit("session/titled", serde_json::json!({"title": "Widget explanation", "model": "mock"}));
+    drop(log);
+    let rows = list(&root, &ws_s);
+    assert_eq!(rows[0]["title"], "Widget explanation");
+    assert_eq!(rows[0]["renamed"], false);
+
+    // A user rename (`title.json` in the session directory) wins over the agent title.
+    tea_workspace::sessions::write_session_title(&dir, "My renamed chat").unwrap();
+    assert_eq!(tea_workspace::sessions::read_session_title(&dir).as_deref(), Some("My renamed chat"));
+    let rows = list(&root, &ws_s);
+    assert_eq!(rows[0]["title"], "My renamed chat");
+    assert_eq!(rows[0]["renamed"], true);
+
+    // Clearing the rename falls back to the agent title.
+    tea_workspace::sessions::write_session_title(&dir, "   ").unwrap();
+    assert!(tea_workspace::sessions::read_session_title(&dir).is_none());
+    let rows = list(&root, &ws_s);
+    assert_eq!(rows[0]["title"], "Widget explanation");
+    assert_eq!(rows[0]["renamed"], false);
+    let _ = std::fs::remove_dir_all(&root);
+}

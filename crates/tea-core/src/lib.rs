@@ -20,6 +20,7 @@ mod workspace_watch;
 
 pub use approval::{ApprovalDecision, ApprovalHandler, ApprovalRequest, AutoApprover, GrantSink};
 pub use attempt::AttemptLedger;
+pub use aux_model::generate_session_title;
 pub use budget::{Budget, BudgetState};
 pub use dispatch::dispatch_calls;
 pub use hooks::{CommandHookRunner, HookEvent, HookOutcome, HookRunner, HookSpec};

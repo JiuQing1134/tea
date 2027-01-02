@@ -1183,6 +1183,52 @@ impl RpcServer {
         self.pending.abandon_main_turn("turn cancelled");
     }
 
+    /// After the first finished turn of a session, ask the model in the background for a
+    /// short conversation title and record it as a `session/titled` event (the chat UI
+    /// shows it in place of the raw session id). Later turns and already-titled sessions
+    /// are skipped; failures are silent.
+    fn spawn_session_title_if_first(&self, outcome: &RunOutcome) {
+        // Mock providers (offline tests and evals) never spend a request on the title.
+        if self.config.provider_name.eq_ignore_ascii_case("mock") || self.config.run_cfg.model.starts_with("mock") {
+            return;
+        }
+        let reply = match outcome {
+            RunOutcome::Finished { text } | RunOutcome::MaxSteps { text } => text.trim().to_string(),
+            _ => return,
+        };
+        if reply.is_empty() {
+            return;
+        }
+        let user = {
+            let Ok(log) = self.log.lock() else { return };
+            let events = log.events();
+            if events.iter().any(|e| e.kind == "session/titled") {
+                return;
+            }
+            let user_events: Vec<&str> =
+                events.iter().filter(|e| e.kind == "message/user").filter_map(|e| e.data.get("content").and_then(|v| v.as_str())).collect();
+            if user_events.len() != 1 {
+                return;
+            }
+            user_events[0].trim().to_string()
+        };
+        if user.is_empty() || tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let provider = self.provider.clone();
+        let model = self.config.run_cfg.model.clone();
+        let log = self.log.clone();
+        tokio::spawn(async move {
+            let Ok(title) = tea_core::generate_session_title(provider.as_ref(), &model, &user, &reply).await else { return };
+            let Ok(mut log) = log.lock() else { return };
+            if log.events().iter().any(|e| e.kind == "session/titled") {
+                return;
+            }
+            log.emit("session/titled", serde_json::json!({"title": title, "model": model}));
+            let _ = log.sync_pending();
+        });
+    }
+
     pub async fn run<R, W>(mut self, reader: R, writer: W) -> std::io::Result<()>
     where
         R: AsyncRead + Unpin + Send + 'static,
@@ -2384,7 +2430,10 @@ impl RpcServer {
                 }
                 done = done_rx.recv(), if active_cancel.is_some() => {
                     match done {
-                        Some(Completed::Turn(outcome)) => last_outcome = Some(outcome_label(&outcome).to_string()),
+                        Some(Completed::Turn(outcome)) => {
+                            self.spawn_session_title_if_first(&outcome);
+                            last_outcome = Some(outcome_label(&outcome).to_string());
+                        }
                         Some(Completed::Compact(reply)) => { let _ = out_tx.send(*reply); }
                         None => break,
                     }

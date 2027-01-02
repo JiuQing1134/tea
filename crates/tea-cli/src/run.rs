@@ -1195,6 +1195,19 @@ pub fn sessions(args: SessionsArgs) -> anyhow::Result<i32> {
                         t
                     })
                     .unwrap_or_default();
+                // Display title: the user's rename wins over the agent-summarised title
+                // (`session/titled` event); callers fall back to `session-N` when neither
+                // exists.
+                let user_title = tea_workspace::sessions::read_session_title(&e.dir);
+                let auto_title = events
+                    .iter()
+                    .rev()
+                    .find(|ev| ev.kind == "session/titled")
+                    .and_then(|ev| ev.data.get("title").and_then(|v| v.as_str()))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let title = user_title.clone().or(auto_title);
                 let mut row = serde_json::json!({
                     "session": e.id,
                     "events": events.len(),
@@ -1204,6 +1217,9 @@ pub fn sessions(args: SessionsArgs) -> anyhow::Result<i32> {
                     "model": model,
                     "provider": provider,
                     "first_prompt": first_user,
+                    "title": title,
+                    "renamed": user_title.is_some(),
+                    "dir": e.dir.display().to_string(),
                 });
                 if has_legacy && !e.legacy {
                     if let Some(copy) = tea_workspace::sessions::session_log_file_in_dir(&legacy_root.join(&e.id)) {

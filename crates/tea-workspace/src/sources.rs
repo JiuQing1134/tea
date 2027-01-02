@@ -187,6 +187,15 @@ pub const PRESETS: &[(&str, &str, &str, &str, &str, &str, &str)] = &[
         "claude-marketplace",
     ),
     (
+        "codex-plugins",
+        "Codex plugins",
+        "https://github.com/openai/plugins",
+        "codex",
+        "OpenAI's official Codex plugin marketplace (skills, MCP servers, apps)",
+        SCOPE_PLUGINS,
+        "codex-marketplace",
+    ),
+    (
         "claude-skills",
         "Claude Code skills",
         "https://github.com/anthropics/skills",
@@ -1664,7 +1673,38 @@ async fn fetch_remote_catalog_async(record: &SourceRecord, scope: &str, endpoint
                         .and_then(|p| p.as_str())
                         .map(|p| p.trim().trim_start_matches("./").trim_end_matches('/').to_string())
                         .filter(|p| !p.is_empty());
-                    if kind == "github" {
+                    if kind == "local" {
+                        // Codex marketplace entries point into the marketplace repo with
+                        // `{"source":"local","path":"./plugins/<name>"}`.
+                        let dir = match &path {
+                            Some(p) => match norm_repo_rel(p) {
+                                Some(d) => d,
+                                None => {
+                                    warnings.push(format!("plugin `{name}`: unsafe source path `{p}`"));
+                                    continue;
+                                }
+                            },
+                            None => String::new(),
+                        };
+                        if !tree.dir_exists(&dir) {
+                            warnings.push(format!("plugin `{name}`: path `{}` not found in source", path.clone().unwrap_or_default()));
+                            continue;
+                        }
+                        let scoped = dir.is_empty() && !extra_skills.is_empty();
+                        draft = Some(Draft {
+                            name: name.to_string(),
+                            description: description.clone(),
+                            version: version.clone(),
+                            author: author.clone(),
+                            ecosystem: plugin_ecosystem.clone(),
+                            extra_skills: extra_skills.clone(),
+                            plugin_dir: dir,
+                            same_tree: true,
+                            external_url: None,
+                            external_path: None,
+                            scoped_to_repo_root: scoped,
+                        });
+                    } else if kind == "github" {
                         match o.get("repo").and_then(|r| r.as_str()) {
                             Some(repo_str) if !repo_str.trim().is_empty() => {
                                 draft = Some(Draft {
@@ -3015,7 +3055,20 @@ fn scan_source(record: &SourceRecord) -> (Vec<SourcePlugin>, Vec<SourceSkill>, V
                         .and_then(|p| p.as_str())
                         .map(|p| p.trim().trim_start_matches("./").trim_end_matches('/').to_string())
                         .filter(|p| !p.is_empty());
-                    if kind == "github" {
+                    if kind == "local" {
+                        // Codex marketplace entries: `{"source":"local","path":"./plugins/<name>"}`
+                        // resolves to a directory inside this repository.
+                        let dir = match &path {
+                            Some(p) => root.join(p),
+                            None => root.clone(),
+                        };
+                        if dir.is_dir() {
+                            (Some(dir), None, None)
+                        } else {
+                            warnings.push(format!("plugin `{name}`: path `{}` not found in source", path.unwrap_or_default()));
+                            continue;
+                        }
+                    } else if kind == "github" {
                         match o.get("repo").and_then(|r| r.as_str()) {
                             Some(repo) if !repo.trim().is_empty() => (None, Some(format!("https://github.com/{}.git", repo.trim())), path),
                             _ => {
@@ -4589,6 +4642,41 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    #[test]
+    fn codex_official_marketplace_local_source_entries_are_listed() {
+        let base = tmp("codex_local_src");
+        let repo = base.join("repo");
+        write(
+            &repo.join(".agents/plugins/marketplace.json"),
+            r#"{"name":"openai-curated","interface":{"displayName":"Codex official"},"plugins":[{"name":"linear","source":{"source":"local","path":"./plugins/linear"},"policy":{"installation":"AVAILABLE"},"category":"Productivity"}]}"#,
+        );
+        let plug = repo.join("plugins/linear");
+        write(
+            &plug.join(".codex-plugin/plugin.json"),
+            r#"{"name":"linear","version":"5.0.1","description":"Search, create and update Linear issues.","author":{"name":"Linear Orbit, Inc"},"mcpServers":"./.mcp.json"}"#,
+        );
+        write(&plug.join(".mcp.json"), r#"{"mcpServers":{"linear":{"command":"npx","args":["-y","mcp-remote","https://mcp.linear.app/mcp"]}}}"#);
+        let cfg = base.join("cfg");
+        let rec = add_source_scoped(&cfg, repo.to_str().unwrap(), None, "plugins").unwrap();
+        assert_eq!(rec.kind, "codex-marketplace");
+        assert_eq!(rec.ecosystem, "codex");
+        let cat = catalog_plugins(&cfg);
+        assert_eq!(cat.plugins.len(), 1, "{cat:?}");
+        let p = &cat.plugins[0];
+        assert_eq!(p.name, "linear");
+        assert_eq!(p.version, "5.0.1");
+        assert_eq!(p.description, "Search, create and update Linear issues.");
+        assert_eq!(p.author, "Linear Orbit, Inc");
+        assert_eq!(p.ecosystem, "codex");
+        assert_eq!(p.mcp, 1);
+        // The official Codex marketplace is offered as a one-click preset in the Plugins scope.
+        let preset = presets_scoped(&cfg, "plugins").into_iter().find(|p| p.id == "codex-plugins").expect("codex-plugins preset");
+        assert_eq!(preset.url, "https://github.com/openai/plugins");
+        assert_eq!(preset.scope, "plugins");
+        assert_eq!(preset.ecosystem, "codex");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// Build a minimal ustar header + padded content block for a tar archive.
     fn tar_entry(name: &str, typeflag: u8, data: &[u8]) -> Vec<u8> {
         let mut h = vec![0u8; 512];
@@ -4676,7 +4764,7 @@ mod tests {
         assert_eq!(skill_presets, vec!["claude-skills", "codex-skills", "deepseek-harness"]);
         let scoped_plugin_presets = presets_scoped(&cfg, "plugins");
         let plugin_presets: Vec<&str> = scoped_plugin_presets.iter().map(|p| p.id.as_str()).collect();
-        assert_eq!(plugin_presets, vec!["claude-plugins-official"]);
+        assert_eq!(plugin_presets, vec!["claude-plugins-official", "codex-plugins"]);
         assert!(scoped_skill_presets.iter().all(|p| p.scope == "skills"));
         assert!(scoped_plugin_presets.iter().all(|p| p.scope == "plugins" && !p.connected));
         assert!(presets_scoped(&cfg, "invalid").is_empty());

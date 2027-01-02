@@ -561,3 +561,45 @@ fn resolve_surface_covers_agent_selection_and_rail_views() {
     assert_eq!(h.app.resolve_surface(), MainSurface::Chat);
     let _ = std::fs::remove_dir_all(&cfg);
 }
+
+/// The New agent form offers a "Choose workspace" picker next to "Use current": the
+/// picked folder fills the form's workspace field only (the app's own workspace is not
+/// switched), the default workspace path has no Windows `\\?\` verbatim prefix.
+#[test]
+fn new_agent_form_offers_workspace_picker_and_fills_its_own_path() {
+    use crate::app::FolderPickTarget;
+    use crate::i18n::t;
+    use crate::rpc::UiMsg;
+    let mut h = Headless::new(1280.0, 800.0);
+    let ws = temp_dir("agent-ws-default");
+    h.app.root_path = Some(ws.clone());
+    h.app.settings.last_workspace = crate::app::display_path(&ws);
+    h.app.open_new_agent_form();
+    h.step(vec![]);
+    h.step(vec![]);
+    assert_eq!(h.app.agents.new_agent.cwd, crate::app::display_path(&ws), "default workspace has no verbatim prefix");
+    assert!(!h.app.agents.new_agent.cwd.starts_with(r"\\?\"), "clean workspace path: {}", h.app.agents.new_agent.cwd);
+    assert!(find_text_rect(&h.shapes, &t("Choose workspace")).is_some(), "the New agent form paints the Choose workspace button");
+    assert!(find_text_rect(&h.shapes, &t("Use current")).is_some(), "Use current stays available");
+
+    // A picked folder fills the form field and leaves the app workspace untouched.
+    let picked = temp_dir("agent-ws-picked");
+    let app_workspace = h.app.state.workspace.clone();
+    h.app.folder_picker_open = true;
+    h.app.folder_picker_target = FolderPickTarget::NewAgentWorkspace;
+    h.app.handle_msg(UiMsg::FolderPicked(Some(picked.display().to_string())), &h.ctx);
+    assert!(!h.app.folder_picker_open, "returning from the picker releases the single-instance guard");
+    assert_eq!(h.app.agents.new_agent.cwd, crate::app::display_path(&picked), "the chosen folder fills the form");
+    assert_eq!(h.app.state.workspace, app_workspace, "picking an agent workspace does not switch the app workspace");
+    assert_eq!(h.app.folder_picker_target, FolderPickTarget::MainWorkspace, "target resets after the picker returns");
+
+    // Cancelling the agent picker keeps the typed path.
+    let before = h.app.agents.new_agent.cwd.clone();
+    h.app.folder_picker_open = true;
+    h.app.folder_picker_target = FolderPickTarget::NewAgentWorkspace;
+    h.app.handle_msg(UiMsg::FolderPicked(None), &h.ctx);
+    assert_eq!(h.app.agents.new_agent.cwd, before, "cancelling the picker keeps the field unchanged");
+    assert!(!h.app.folder_picker_open);
+    let _ = std::fs::remove_dir_all(&ws);
+    let _ = std::fs::remove_dir_all(&picked);
+}

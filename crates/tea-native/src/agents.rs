@@ -541,7 +541,7 @@ impl NativeApp {
         self.agents.directive_open = false;
         if self.agents.new_agent.cwd.trim().is_empty() {
             if let Some(root) = &self.root_path {
-                self.agents.new_agent.cwd = root.to_string_lossy().to_string();
+                self.agents.new_agent.cwd = crate::app::display_path(root);
             } else if !self.settings.last_workspace.trim().is_empty() {
                 self.agents.new_agent.cwd = self.settings.last_workspace.clone();
             } else if let Ok(cwd) = std::env::current_dir() {
