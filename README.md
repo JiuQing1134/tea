@@ -1,12 +1,14 @@
 # Tea
 
+[下载 Tea v0.2.0 RC](https://github.com/JiuQing1134/tea/releases/tag/v0.2.0) · Windows x64 · Linux x64 · macOS Intel / Apple 芯片
+
 **用 Rust 实现的编码与办公 Agent Harness + 纯 Rust 原生桌面 IDE（无 WebView / JavaScript）。**
 
 Tea 把「可靠执行任务的 agent 内核」与「日常可用的编辑器界面」做在一起：内核负责上下文工程、工具调度、权限审批、验证门禁、安全隔离与事件日志；桌面端是纯 Rust 的原生图形界面（eframe / egui + OpenGL），通过 JSONL RPC 驱动同一个 `te` sidecar，提供聊天、文件编辑、终端、搜索与任务编排。仓库里**只有 Rust 代码**（加少量构建脚本）；旧的 React / TypeScript / Tauri 桌面端已整体删除。面向 Rust / Python / C / C++ 项目以及 docx / pptx / xlsx 办公文档；模型侧主适配 DeepSeek，也支持任意 OpenAI-compatible 端点、Anthropic Messages API 与离线 Mock（Mock 仅用于 CLI/测试，桌面端不提供）。
 
 > 当前状态：桌面端为纯 Rust 原生界面（`crates/tea-native`，eframe/egui，无 WebView/JS）；Windows NSIS 安装包由 `cargo xtask package-installer` 生成（见 [RELEASE.md](RELEASE.md) §8–§10）。完整验证记录、配置与已知限制见 [RELEASE.md](RELEASE.md)。
 >
-> **更名说明**：项目现名 **Tea**（桌面端 `tea-native.exe`，CLI 命令 `te`，安装包 `Tea_0.1.0_x64-setup.exe`）。配置目录 `~/.tea`（= Windows `%USERPROFILE%\.tea`；更名前的 `%APPDATA%\tea` / `~/.config/tea` 仅在发现旧数据时迁移读取）、环境变量前缀 `TEA_`、工作区状态 `.tea/`。
+> **更名说明**：项目现名 **Tea**（桌面端 `tea-native.exe`，CLI 命令 `te`，安装包 `Tea_0.2.0_x64-setup.exe`）。配置目录 `~/.tea`（= Windows `%USERPROFILE%\.tea`；更名前的 `%APPDATA%\tea` / `~/.config/tea` 仅在发现旧数据时迁移读取）、环境变量前缀 `TEA_`、工作区状态 `.tea/`。
 
 ## 目录
 
@@ -81,7 +83,7 @@ Tea 把「可靠执行任务的 agent 内核」与「日常可用的编辑器界
 - **终端**：`Run → Open external terminal`（及 `Ctrl+反引号`）在系统终端中打开工作区，Windows 使用 PowerShell / cmd，macOS 使用 Terminal，Linux 用 `$TERMINAL` 或常见终端模拟器；不再维护容易抢占界面空间的内嵌终端 dock。
 - **审批**：收到 `approval_request` 弹出模态框（工具、动作、资源、原因、预览、**风险徽标** low/medium/high/critical 与 write/edit/apply_patch 的统一 **Diff 预览**），Deny / Deny with feedback / Allow once / Allow for session / Always allow，fail-closed；会运行仓库代码的命令（`cargo test`、`npm test` 等）最多允许到本会话结束；持久授权及 taint 状态可在设置中治理。
 - **无障碍**：启用 AccessKit；自绘标题栏按钮、活动栏、标签、搜索结果与折叠控件发布 Button 角色/名称；四套默认配色普通文字达到 WCAG AA 4.5:1，并有对比度单元测试。
-- **性能与产物体积**：当前 release 产物（2026-12-31 构建；字节数与 SHA-256 见 `release/BUILD-INFO.json` / `SHA256SUMS.txt`）——原生桌面 `tea-native.exe` 约 **41 MiB**（42,980,864 B）、CLI `te.exe` 约 **83 MiB**（87,034,076 B）、NSIS 安装包约 **33.3 MiB**（34,896,559 B）。当前构建实测（Windows 11 / 1920×1080 @125%，release，3 次）：启动到窗口可见 **136 ms**（83–419 ms）；`TEA_PERF=1` 启动分段：字体 **12.2 ms**、应用构建完成 **712–1,298 ms**、首帧 5.7–7.9 ms、空闲帧均值 1.3–1.8 ms；空闲工作集 **179.7 MB**（暖机；冷启动首轮 238.3 MB）/ 私有内存 **244.2 MB**（中位）；界面事件驱动重绘。测量方法与 headless 基准预算见 [docs/perf/README.md](docs/perf/README.md)；2026-12-27 旧构建（25.4 MB）历史对照见下方「验证与实测」。2026-12-31 审计修复轮起 `docs/perf/budgets.json` 收紧为 `max(0.75, median×3)` / `max(1, p90×2.5)` 且 `perf.yml` 增加 PR 触发；**本轮未运行 `perf-check` / release 基准对比**，上述数字仍是修复前构建的实测，修复后的性能未重测（见审计记录 §9）。
+- **性能与产物体积**：历史 release 产物（2026-12-31 构建；字节数与 SHA-256 见 `release/BUILD-INFO.json` / `SHA256SUMS.txt`）——原生桌面 `tea-native.exe` 约 **41 MiB**（42,980,864 B）、CLI `te.exe` 约 **83 MiB**（87,034,076 B）、NSIS 安装包约 **33.3 MiB**（34,896,559 B）。该构建实测（Windows 11 / 1920×1080 @125%，release，3 次）：启动到窗口可见 **136 ms**（83–419 ms）；`TEA_PERF=1` 启动分段：字体 **12.2 ms**、应用构建完成 **712–1,298 ms**、首帧 5.7–7.9 ms、空闲帧均值 1.3–1.8 ms；空闲工作集 **179.7 MB**（暖机；冷启动首轮 238.3 MB）/ 私有内存 **244.2 MB**（中位）；界面事件驱动重绘。测量方法与 headless 基准预算见 [docs/perf/README.md](docs/perf/README.md)；2026-12-27 旧构建（25.4 MB）历史对照见下方「验证与实测」。2026-12-31 审计修复轮起 `docs/perf/budgets.json` 收紧为 `max(0.75, median×3)` / `max(1, p90×2.5)` 且 `perf.yml` 增加 PR 触发；**本轮未运行 `perf-check` / release 基准对比**，上述数字仍是修复前构建的实测，修复后的性能未重测（见审计记录 §9）。
 - **已知局限**：编辑器有轻量词法语法高亮与断点 gutter，但无 LSP 补全 / 跳转；Debug 面板的条件编辑覆盖 `condition`（`hitCondition` / `logMessage` 在 `debug` 工具与 `te debug --break PATH:LINE[,hit=…|log=…]` 中可用）；变量只展开一层；Linux 与 macOS 尚未真机验证（仅在 Windows 11 上测试过）。
 
 ### CLI 一览
@@ -220,7 +222,7 @@ GitHub 仓库 `JiuQing1134/tea` 的 `plugins/tea-audit/` 目录：
 ```bash
 cargo build --release -p tea-cli          # -> E:/tea-build/target/release/te.exe
 cargo build --release -p tea-native       # -> E:/tea-build/target/release/tea-native.exe
-cargo xtask package-installer                 # 生成 release/Tea_0.1.0_x64-setup.exe + SHA256SUMS.txt（需 NSIS makensis）
+cargo xtask package-installer                 # 生成 release/Tea_0.2.0_x64-setup.exe + SHA256SUMS.txt（需 NSIS makensis）
 cargo xtask release-check                     # 一键离线门禁：workspace 测试 / eval / CLI 冒烟 / 原生 UI 测试
 cargo xtask weak-proxy 11435                  # 弱模型工具调用格式修复代理（A/B 用）
 
@@ -241,7 +243,7 @@ cargo run -p tea-eval       # 24 个 mock 场景
 ### 2. 构建原生桌面端（`crates/tea-native`）
 
 ```bash
-cargo build --release -p tea-native      # 优化 + strip，当前产物约 41 MiB（42,837,504 B；SHA-256 见 release/SHA256SUMS.txt）；build.rs 用 windres 嵌入 exe 图标
+cargo build --release -p tea-native      # 优化 + strip，历史产物约 41 MiB（42,837,504 B；SHA-256 见 release/SHA256SUMS.txt）；build.rs 用 windres 嵌入 exe 图标
 cargo test -p tea-native                 # 运行全部用例（实际数量以测试输出为准）：主题 / 状态机 / i18n / diff（含双边对齐）/ pricing / 语法高亮 / DAP 调试引擎（tea-fake-dap 端到端）/ 统一搜索排序 / Markdown / 安全区 / Agent 互通 / 改动审阅 / 停靠聊天 / 命令面板 / 无头 UI 流程
 cargo xtask make-icon                        # 重新生成绿色 "Tea" 艺术字图标（icons/*.png + icon.ico）
 ```

@@ -1,5 +1,18 @@
 # Tea 发布说明与发布候选检查表（RC）
 
+## [Tea v0.2.0 RC](https://github.com/JiuQing1134/tea/releases/tag/v0.2.0)
+
+工作区版本为 `0.2.0`，标签为 `v0.2.0`。在 GitHub Release 中选择 **Pre-release**。先将目标提交保存为预发布草稿，再推送指向同一提交的标签，触发 [Release Packages](.github/workflows/release.yml)。四个任务都直接将编译产物、SHA-256 校验文件和构建清单上传到同一份草稿。
+
+| 系统 | 下载文件 | 校验文件 |
+|---|---|---|
+| Windows x64 | `Tea_0.2.0_x64-setup.exe` 或单独下载 CLI、桌面程序和 MCP 桥接程序 | `SHA256SUMS.txt` |
+| Linux x64 | `Tea_0.2.0_linux_x64.deb` 或 `.tar.gz` | `SHA256SUMS-linux-x64.txt` |
+| macOS Intel | `Tea_0.2.0_macos_x64.dmg` 或 `.tar.gz` | `SHA256SUMS-macos-x64.txt` |
+| macOS Apple 芯片 | `Tea_0.2.0_macos_arm64.dmg` 或 `.tar.gz` | `SHA256SUMS-macos-arm64.txt` |
+
+发布前核对四份 `BUILD-INFO*.json` 中的版本、提交、工作区状态、文件大小和 SHA-256，确认与标签及实际附件一致。Windows 安装包未签名，macOS 应用采用本地临时签名，未公证。
+
 > **归档说明（第二十三轮，2026-12-27）**：本文件 §1–§7 记录的是第二十轮及以前的 Tauri/React 桌面端与脚本工具链。第二十二轮已整体删除 `apps/desktop`（React/TS/Tauri）与仓库内全部 `scripts/*.sh|*.ps1|*.py` 脚本，桌面端改为纯 Rust 原生实现（`crates/tea-native`）。历史章节中出现的 `scripts/env.sh`、`scripts/release-check.sh`、`scripts/test-host.sh`、`scripts/weak-model-proxy.py`、`scripts/package-native-installer.sh`、`scripts/sign-installer.ps1`、`node --test`、`npm run build:*` 等均为历史记录，文件已不存在；对应能力现由 `cargo xtask` 提供：
 >
 > | 旧脚本 / 命令 | 现在 |
