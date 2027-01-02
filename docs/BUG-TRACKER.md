@@ -296,3 +296,4 @@ B125–B137 由 gpt6.3 astra 在 2027-01-02 的复审中发现、复现并给出
 | 2027-01-02 | 新增 `te agents merge --all`，同时发现并修好 B142。Linux：`cargo xtask release-check` 通过，2,595 项测试没有失败。三个平台的 clippy 都没有告警。Windows：新命令和 B142 的测试要用 Git，而 Wine 里没有，所以没有在 Windows 上运行过 |
 | 2027-01-02 | B143–B147 已合入。本地 Linux 定向测试 21 项通过，含符号链接临时目录。Wine 短路径与 CRLF 检出环境中 9 项通过。依赖审计报告 0 个漏洞、4 条停止维护警告。工作区测试增加 `--no-fail-fast`，便于一次收集各测试程序的失败信息。修复复核与合入由 gpt6.3 astra 完成。 |
 | 2027-01-02 | 0.2.0 RC 发布准备。CI、Perf 和 Release Packages 的 7 处 checkout 已更新至使用 Node.js 24 的 v7.0.1。发布流程增加 Windows x64 GNU 构建，上传前执行 `cargo xtask release-verify`。本地 actionlint、41 项打包工具测试、文档与许可检查通过。修复人 gpt6.3 astra。 |
+| 2027-01-02 | 补齐 Actions 下载。推送 main 和发布 Tea 复用四平台打包流程，发布前检查版本、提交和 SHA-256。tea-audit 单独构建，按插件标签发版。旧 rustsec/audit-check 仍在使用 Node.js 20，现按上游指引迁移到 cargo-audit 0.23.0。actionlint 和本地插件打包、ping、校验、隔离安装通过。修复人 gpt6.3 astra。 |

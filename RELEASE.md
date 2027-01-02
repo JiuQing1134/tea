@@ -2,7 +2,9 @@
 
 ## [Tea v0.2.0 RC](https://github.com/JiuQing1134/tea/releases/tag/v0.2.0)
 
-工作区版本为 `0.2.0`，标签为 `v0.2.0`。在 GitHub Release 中选择 **Pre-release**。先将目标提交保存为预发布草稿，再推送指向同一提交的标签，触发 [Release Packages](.github/workflows/release.yml)。四个任务都直接将编译产物、SHA-256 校验文件和构建清单上传到同一份草稿。
+工作区版本为 `0.2.0`，标签为 `v0.2.0`。在 GitHub Release 中选择 **Pre-release**。先将目标提交保存为预发布草稿，再推送指向同一提交的标签，触发 [Release Packages](.github/workflows/release.yml)。
+
+每次推送 `main`，在 [CI](https://github.com/JiuQing1134/tea/actions/workflows/ci.yml) 中打开对应运行，在 **Artifacts** 下载以 `Tea-` 开头的平台包。普通 CI 只保存下载文件。发布时复用[同一套构建步骤](.github/workflows/packages.yml)，待四组产物齐全并通过 SHA-256 校验后上传到 Release。手动运行 Release Packages 要填写已有的 Tea 标签，工作流会检出该标签构建。
 
 | 系统 | 下载文件 | 校验文件 |
 |---|---|---|
@@ -12,6 +14,12 @@
 | macOS Apple 芯片 | `Tea_0.2.0_macos_arm64.dmg` 或 `.tar.gz` | `SHA256SUMS-macos-arm64.txt` |
 
 发布前核对四份 `BUILD-INFO*.json` 中的版本、提交、工作区状态、文件大小和 SHA-256，确认与标签及实际附件一致。Windows 安装包未签名，macOS 应用采用本地临时签名，未公证。
+
+## 独立发布 tea-audit
+
+插件源码变动推送到 `main` 后，[Tea Audit Plugin](https://github.com/JiuQing1134/tea/actions/workflows/audit-plugin.yml) 会用插件自己的 `Cargo.lock` 构建四个平台的引擎并执行 `ping`。每个 Actions 下载包中都有独立的 `.tar.gz` 和 `.sha256` 文件。手动触发时留空 `release_tag` 只构建，填写已有的 `tea-audit-v*` 标签或推送新插件标签才会发布。标签版本、插件清单和引擎回复中的版本必须一致。
+
+插件安装仍默认下载固定标签的源码并在本机编译。要改用[预编译插件](https://github.com/JiuQing1134/tea/releases/tag/tea-audit-v1.0.0)，先校验压缩包，解压后将 `TEA_AUDIT_PLUGIN_PATH` 指向含 `plugin.json` 与 `bin/` 的 `tea-audit` 目录，执行 `te plugins install --name tea-audit`。安装后默认停用，阅读[启用风险](plugins/tea-audit/README.md)后再决定是否执行 `te plugins enable tea-audit`。
 
 > **归档说明（第二十三轮，2026-12-27）**：本文件 §1–§7 记录的是第二十轮及以前的 Tauri/React 桌面端与脚本工具链。第二十二轮已整体删除 `apps/desktop`（React/TS/Tauri）与仓库内全部 `scripts/*.sh|*.ps1|*.py` 脚本，桌面端改为纯 Rust 原生实现（`crates/tea-native`）。历史章节中出现的 `scripts/env.sh`、`scripts/release-check.sh`、`scripts/test-host.sh`、`scripts/weak-model-proxy.py`、`scripts/package-native-installer.sh`、`scripts/sign-installer.ps1`、`node --test`、`npm run build:*` 等均为历史记录，文件已不存在；对应能力现由 `cargo xtask` 提供：
 >

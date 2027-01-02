@@ -1,0 +1,98 @@
+name: Tea Audit Plugin
+
+on:
+  push:
+    branches: [main]
+    paths: ["plugins/tea-audit/**"]
+    tags: ["tea-audit-v*"]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Existing tea-audit-v* tag to publish. Leave empty for Actions downloads only."
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: audit-plugin-${{ inputs.release_tag || github.ref }}
+  cancel-in-progress: false
+
+env:
+  RELEASE_TAG: ${{ inputs.release_tag || (github.ref_type == 'tag' && github.ref_name) || '' }}
+
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            platform: linux-x64
+          - os: windows-latest
+            platform: windows-x64
+          - os: macos-15
+            platform: macos-arm64
+          - os: macos-15-intel
+            platform: macos-x64
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.release_tag && format('refs/tags/{0}', inputs.release_tag) || github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: "1.101.0"
+
+      - name: Compile the standalone engine with its own lockfile
+        run: cargo install --locked --path plugins/tea-audit --root dist/tea-audit --no-track
+
+      - name: Check the engine protocol and match the plugin version to the tag
+        run: |
+          echo '{"op":"ping"}' | dist/tea-audit/bin/tea-audit-plugin |
+            jq -e --slurpfile manifest plugins/tea-audit/plugin.json --arg tag "$RELEASE_TAG" '
+              .ok and .name == "tea-audit" and .name == $manifest[0].name and
+              .version == $manifest[0].version and ($tag == "" or $tag == ("tea-audit-v" + .version))'
+
+      - name: Package the plugin with its manifest, prompts, skill and license
+        env:
+          ARCHIVE: tea-audit-${{ matrix.platform }}.tar.gz
+        run: |
+          cp -R LICENSE plugins/tea-audit/{plugin.json,README.md,prompts,skills} dist/tea-audit/
+          tar -czf "$ARCHIVE" -C dist tea-audit
+          openssl dgst -sha256 -r "$ARCHIVE" > "$ARCHIVE.sha256"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tea-audit-${{ matrix.platform }}
+          path: tea-audit-*.tar.gz*
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    if: github.ref_type == 'tag' || inputs.release_tag != ''
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: tea-audit-*
+          merge-multiple: true
+      - name: Verify the plugin archives
+        run: sha256sum --check *.sha256
+      - name: Publish the plugin separately from Tea
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view "$RELEASE_TAG" > /dev/null; then
+            gh release upload "$RELEASE_TAG" tea-audit-*.tar.gz* --clobber
+          else
+            gh release create "$RELEASE_TAG" --verify-tag --latest=false --title "$RELEASE_TAG" --generate-notes tea-audit-*.tar.gz*
+          fi

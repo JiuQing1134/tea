@@ -2,6 +2,8 @@
 
 [下载 Tea v0.2.0 RC](https://github.com/JiuQing1134/tea/releases/tag/v0.2.0) · Windows x64 · Linux x64 · macOS Intel / Apple 芯片
 
+试用主分支的最新构建，可打开 [CI](https://github.com/JiuQing1134/tea/actions/workflows/ci.yml?query=branch%3Amain) 的对应运行，在 **Artifacts** 选择平台下载。
+
 **用 Rust 实现的编码与办公 Agent Harness + 纯 Rust 原生桌面 IDE（无 WebView / JavaScript）。**
 
 Tea 把「可靠执行任务的 agent 内核」与「日常可用的编辑器界面」做在一起：内核负责上下文工程、工具调度、权限审批、验证门禁、安全隔离与事件日志；桌面端是纯 Rust 的原生图形界面（eframe / egui + OpenGL），通过 JSONL RPC 驱动同一个 `te` sidecar，提供聊天、文件编辑、终端、搜索与任务编排。仓库里**只有 Rust 代码**（加少量构建脚本）；旧的 React / TypeScript / Tauri 桌面端已整体删除。面向 Rust / Python / C / C++ 项目以及 docx / pptx / xlsx 办公文档；模型侧主适配 DeepSeek，也支持任意 OpenAI-compatible 端点、Anthropic Messages API 与离线 Mock（Mock 仅用于 CLI/测试，桌面端不提供）。
@@ -143,6 +145,8 @@ cargo run -p tea-cli -- balance --provider deepseek
 - 用户配置位于 `~/.tea/tea_config.toml`（MCP 服务器单独位于 `~/.tea/mcp_config.toml` 的 `[[servers]]`；旧版 `config.toml` / `[mcp.servers]` 会在读取时自动迁移并保留旧文件；可用 `TEA_CONFIG_DIR` 覆盖）；项目 `.tea/tea_config.toml`（MCP 为 `.tea/mcp_config.toml`）只在 `te trust allow` 信任工作区后生效。配置项（角色模型、`[[permissions]]`、`[[hooks]]`、`[subagent]`、`[verify]` 等）见 [RELEASE.md](RELEASE.md)。
 
 ## 安全审计插件（tea-audit）
+
+[下载独立插件 v1.0.0](https://github.com/JiuQing1134/tea/releases/tag/tea-audit-v1.0.0) · [预编译包安装说明](RELEASE.md#独立发布-tea-audit)
 
 > 安全审计门禁（防投毒）**不再随 Tea 默认安装，也不编入 Tea 的二进制**：审计引擎（独立 Rust crate）与提示词、`audit` 技能全部放在 GitHub 仓库的 [`plugins/tea-audit/`](plugins/tea-audit/)，只有用户在 **设置 → Plugins → Security audit plugin** 里亲自安装（下载源码并用本机 `cargo` 编译插件引擎）并启用后才会生效。本节记录原因、插件位置、启用方式、风险与误报排查结论。
 

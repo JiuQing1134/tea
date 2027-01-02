@@ -7,11 +7,10 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: ci-${{ github.ref }}
+  # Only supersede earlier PR checks. Each main push needs its own installers.
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: true
 
-# Least privilege by default: every job only reads repository contents unless it asks for
-# more (the audit job requests `checks: write` to publish its check run).
 permissions:
   contents: read
 
@@ -125,21 +124,16 @@ jobs:
   audit:
     name: dependency audit
     runs-on: ubuntu-latest
-    # rustsec/audit-check posts a check run (Checks API). The repository's default
-    # GITHUB_TOKEN is read-only, so without `checks: write` the action fails with
-    # "Resource not accessible by integration" even when cargo-audit finds no vulnerabilities.
-    permissions:
-      contents: read
-      checks: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Audit RustSec advisories
-        uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2.0.0
+      - uses: rustsec/actions/cargo-audit-install@1d0b89e904527e962e0423d2add11ea2208817bc
         with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-          # No ignored advisories: the lockfile carries the patched zbus 5.19.3 /
-          # zvariant 5.15.2 (pulled in on Linux via eframe -> accesskit_unix),
-          # which covers RUSTSEC-2026-0724, RUSTSEC-2026-0740 and RUSTSEC-2026-0752
-          # (zbus) and RUSTSEC-2026-0741 (zvariant). Keep zbus >= 5.19.3 and
-          # zvariant >= 5.15.2 when refreshing dependencies. accesskit_unix and
-          # atspi do not accept zbus 6 yet.
+          version: "0.23.0"
+      - name: Audit RustSec advisories
+        # Do not ignore advisories. Keep zbus >= 5.19.3 and zvariant >= 5.15.2
+        # while accesskit_unix and atspi still require zbus 5.
+        run: cargo audit
+
+  packages:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/packages.yml
