@@ -59,8 +59,9 @@ jobs:
       - name: Build workspace
         run: cargo build --workspace --locked
 
+      # All test programs run even if one fails, so that one run shows every failure.
       - name: Test workspace
-        run: cargo test --workspace --all-targets --locked
+        run: cargo test --workspace --all-targets --locked --no-fail-fast
 
       - name: Test workspace doctests
         run: cargo test --workspace --doc --locked
@@ -136,8 +137,9 @@ jobs:
         uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2.0.0
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
-          # No ignored advisories: the lockfile carries the patched zbus 5.19.2 /
+          # No ignored advisories: the lockfile carries the patched zbus 5.19.3 /
           # zvariant 5.15.2 (pulled in on Linux via eframe -> accesskit_unix),
-          # which covers RUSTSEC-2026-0724 and RUSTSEC-2026-0740 (zbus) and
-          # RUSTSEC-2026-0741 (zvariant). Keep zbus >= 5.19.2 and
-          # zvariant >= 5.15.2 when refreshing dependencies.
+          # which covers RUSTSEC-2026-0724, RUSTSEC-2026-0740 and RUSTSEC-2026-0752
+          # (zbus) and RUSTSEC-2026-0741 (zvariant). Keep zbus >= 5.19.3 and
+          # zvariant >= 5.15.2 when refreshing dependencies. accesskit_unix and
+          # atspi do not accept zbus 6 yet.

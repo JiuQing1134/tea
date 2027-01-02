@@ -46,7 +46,8 @@ pub(crate) fn agreement_text() -> String {
         out.push_str(&format!("[{}/6] {label}\n", i + 1));
         out.push_str(RULE);
         out.push_str("\n\n");
-        out.push_str(body.trim());
+        // On Windows, git usually checks the texts out with CRLF.
+        out.push_str(&body.trim().replace("\r\n", "\n"));
         out.push('\n');
     }
     out

@@ -404,11 +404,17 @@ pub fn migrate_session_in(workspace: &Path, new_root: &Path, legacy_root: &Path,
     if OpenOptions::new().write(true).create(true).truncate(false).open(lease).is_err() {
         return false;
     }
-    let Ok(_locks) = acquire_session_locks(&src, 0) else { return false };
+    let Ok(locks) = acquire_session_locks(&src, 0) else { return false };
     if src.join(DELETING_MARKER).exists() || registry::is_tombstoned(new_root, session) || std::fs::create_dir_all(new_root).is_err() {
         return false;
     }
     write_project_metadata(workspace, new_root);
+    // Windows does not move a folder while a file in it is open, and the locks are such
+    // files. It is safe to give them up here: if somebody starts to use the session now,
+    // it is their open file that stops the move.
+    if cfg!(windows) {
+        drop(locks);
+    }
     matches!(dst.try_exists(), Ok(false)) && std::fs::rename(src, dst).is_ok()
 }
 

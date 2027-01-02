@@ -15,7 +15,8 @@
 | 第四批 | 文件编码、文件命名、电脑操作 | 14 | 已修复 |
 | 第五批 | 主循环和剩余的小问题 | 17 | 已修复 |
 | 第六批 | 复审发现的问题、多个 agent 同时工作 | 18 | 已修复 |
-| **合计** | | **142** | **已修复 142，待写入 0，未修复 0** |
+| 第七批 | GitHub CI 与安装程序 | 5 | 已修复 |
+| **合计** | | **147** | **已修复 147，待写入 0，未修复 0** |
 
 - **已修复**：代码和测试都在项目里，测试通过。
 - **待写入**：代码和测试已在工作副本里写完，全部检查通过后写进项目。
@@ -225,6 +226,18 @@ B125–B137 由 gpt6.3 astra 在 2027-01-02 的复审中发现、复现并给出
 - B134–B136 在 Windows 版无界面桌面测试中复现。外部文件改动和撤销响应由用例模拟。B135 保存后文件只剩 524,288 字节。
 - 复现包 `TEA-WINE-2027-01-02.zip` 与 `tea` 目录同级。结果对应 Wine 环境，未在原生 Windows 系统复核。
 
+## 已修复：第七批，GitHub CI 与安装程序
+
+[提交 808842c 的 CI](https://github.com/JiuQing1134/tea/actions/runs/53282463496) 在三个平台的工作区测试和依赖审计中失败。B143–B146 对应这些失败。B147 是复查 Windows 换行符时发现的打包问题。Claude Code 在独立副本中完成了初稿，gpt6.3 astra 核对、合入并复测。
+
+| 编号 | 问题 | 怎么改的 | 代码 / 测试 |
+|---|---|---|---|
+| B143 | Windows 上迁移旧会话时，Tea 持有的锁文件句柄使目录移动失败 | 先检查写入锁、执行锁、删除标记和迁移目标，在 Windows 上仅在移动前释放本次持有的锁。移动失败仍使用旧目录 | `tea-workspace/src/sessions.rs` / `resolve_session_path_reads_new_root_migrates_legacy_and_honors_explicit_paths`、`migration_skips_live_writers_and_execution_leases` |
+| B144 | Linux 桌面依赖 zbus 5.19.2 触发 [RUSTSEC-2026-0752](https://rustsec.org/advisories/RUSTSEC-2026-0752.html) | 将 zbus 和 zbus_macros 同步升级到兼容的 5.19.3，保留依赖审计 | `Cargo.lock` / `cargo audit` |
+| B145 | Linux 测试目录属于外层 Git 仓库，两个沙箱用例错误地把仓库内路径当作外部路径 | 给这两个测试的工作区建立独立的 Git 根，继续检查允许写入和禁止写入的路径 | `tea-tools/tests/sandbox_writes.rs` / `a_command_in_a_subfolder_can_write_to_the_whole_workspace`、`folders_for_temporary_files_and_build_output_are_writable` |
+| B146 | macOS 上临时目录经过符号链接，同一份记录的两种路径表示导致断言失败 | 对两条路径都取真实路径，再比较。保留原有的只读检查 | `tea-cli/tests/sessions_cli.rs` / `listing_is_read_only_even_with_an_empty_home_log` |
+| B147 | Windows 使用 CRLF 检出时，安装程序许可文本混用两种换行符 | 拼接各语言段落前将 CRLF 统一转为 LF | `tea-xtask/src/installer_license.rs` / `agreement_lists_six_languages_in_required_order` |
+
 ## 需要你决定
 
 - **自动验证的“总是允许”要不要改成只管本会话？** 现在它永久有效，而 `cargo test` 等命令最多允许到本会话结束。项目原有的测试明确要求永久有效，所以没有改。
@@ -281,3 +294,4 @@ B125–B137 由 gpt6.3 astra 在 2027-01-02 的复审中发现、复现并给出
 | 2027-01-02 | Windows 版在 Wine 下复测，复现了第六批 11 项功能问题和 B137。B130 仅适用于 Unix。未更改修复状态。审计记录由 gpt6.3 astra 更新。 |
 | 2027-01-02 | 第六批修好并写入项目：gpt6.3 astra 复审发现的 B125–B137，以及检查多个 agent 同时工作时发现的 B138–B141。Linux：`cargo xtask release-check` 通过，2,591 项测试没有失败。Windows（Wine）：第六批在 Windows 上能跑的测试全部通过；B128、B129 的测试只在 Linux、macOS 上运行。`tea-tools` 有 9 项失败，都因为 Wine 缺少网络连接、python、符号链接、GBK 代码页等功能，和以前一样。三个平台的 clippy 都没有告警 |
 | 2027-01-02 | 新增 `te agents merge --all`，同时发现并修好 B142。Linux：`cargo xtask release-check` 通过，2,595 项测试没有失败。三个平台的 clippy 都没有告警。Windows：新命令和 B142 的测试要用 Git，而 Wine 里没有，所以没有在 Windows 上运行过 |
+| 2027-01-02 | B143–B147 已合入。本地 Linux 定向测试 21 项通过，含符号链接临时目录。Wine 短路径与 CRLF 检出环境中 9 项通过。依赖审计报告 0 个漏洞、4 条停止维护警告。工作区测试增加 `--no-fail-fast`，便于一次收集各测试程序的失败信息。修复复核与合入由 gpt6.3 astra 完成。 |

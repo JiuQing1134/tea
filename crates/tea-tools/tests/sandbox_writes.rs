@@ -41,6 +41,14 @@ impl Folder {
         dir
     }
 
+    /// A repository of its own. Otherwise it would belong to the one around `target`,
+    /// and commands may write to all of the repository that they run in.
+    fn workspace(&self) -> PathBuf {
+        let workspace = self.dir("workspace");
+        std::fs::create_dir_all(workspace.join(".git")).unwrap();
+        workspace
+    }
+
     /// A repository with one commit that holds `packages/app/main.txt` and `a.txt`.
     fn repository(&self) -> PathBuf {
         let repo = self.dir("repo");
@@ -197,7 +205,7 @@ async fn a_planted_git_file_opens_no_other_folder() {
 #[tokio::test(flavor = "current_thread")]
 async fn a_command_in_a_subfolder_can_write_to_the_whole_workspace() {
     let t = Folder::new("subfolder");
-    let workspace = t.dir("workspace");
+    let workspace = t.workspace();
     std::fs::create_dir_all(workspace.join("web/src")).unwrap();
     for sandbox in sandboxes() {
         std::env::set_var("TEA_SANDBOX", sandbox);
@@ -213,7 +221,7 @@ async fn a_command_in_a_subfolder_can_write_to_the_whole_workspace() {
 #[tokio::test(flavor = "current_thread")]
 async fn folders_for_temporary_files_and_build_output_are_writable() {
     let t = Folder::new("environment");
-    let workspace = t.dir("workspace");
+    let workspace = t.workspace();
     std::env::set_var("TMPDIR", t.dir("tmp"));
     std::env::set_var("CARGO_TARGET_DIR", t.path.join("build/output"));
     for sandbox in sandboxes() {

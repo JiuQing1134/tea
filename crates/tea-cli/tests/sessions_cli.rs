@@ -122,7 +122,9 @@ fn listing_is_read_only_even_with_an_empty_home_log() {
     assert_eq!(code, 0, "{stderr}");
     assert_eq!(std::fs::read_to_string(&legacy).unwrap(), original);
     assert_eq!(std::fs::metadata(&home).unwrap().len(), 0);
-    assert_eq!(Path::new(json_of(&stdout)[0]["legacy_copy"].as_str().unwrap()), legacy);
+    // On macOS the folder for temporary files is behind a link, which `te` resolves.
+    let reported = std::fs::canonicalize(json_of(&stdout)[0]["legacy_copy"].as_str().unwrap()).unwrap();
+    assert_eq!(reported, std::fs::canonicalize(&legacy).unwrap());
     std::fs::remove_dir_all(root).unwrap();
 }
 
