@@ -3,7 +3,7 @@
 //!
 //! Usage (cargo alias in `.cargo/config.toml`):
 //!   cargo xtask release-check [--online]     release gate (fmt, clippy, tests, doctests, eval, CLI smoke, native UI, plugin, docs-check, license-check)
-//!   cargo xtask docs-check                   README/docs consistency + release manifest checks
+//!   cargo xtask docs-check                   README/config/perf-budget + release manifest checks
 //!   cargo xtask license-check                workspace member + crates.io dependency license audit
 //!   cargo xtask perf-check [--report-only]   run ignored release perf_bench and enforce docs/perf/budgets.json
 //!   cargo xtask release-verify               verify release/SHA256SUMS.txt + release/BUILD-INFO.json
@@ -589,98 +589,9 @@ fn cli_smoke_cmd() -> Result<(), String> {
 // docs-check
 // ---------------------------------------------------------------------------
 
-/// Parse `pub const SCENARIO_COUNT: usize = N;` from tea-eval's lib.rs.
-fn parse_scenario_count(src: &str) -> Option<usize> {
-    for line in src.lines() {
-        let l = line.trim();
-        if let Some(rest) = l.strip_prefix("pub const SCENARIO_COUNT: usize =") {
-            let digits: String = rest.trim_start().chars().take_while(|c| c.is_ascii_digit()).collect();
-            return digits.parse().ok();
-        }
-    }
-    None
-}
-
-/// Collect `tea-*` crate names from the first fenced code block after the `项目结构`
-/// heading in README.md. Each line contributes its first whitespace-delimited token
-/// (after stripping an optional `crates/` prefix).
-fn readme_structure_crates(readme: &str) -> Result<BTreeSet<String>, String> {
-    let mut lines = readme.lines();
-    let heading = lines
-        .by_ref()
-        .find(|l| l.trim_start().starts_with('#') && l.contains("项目结构"))
-        .ok_or_else(|| "README.md: heading `项目结构` not found".to_string())?;
-    let _ = heading;
-    let mut in_block = false;
-    let mut crates = BTreeSet::new();
-    for line in lines {
-        let t = line.trim_start();
-        if !in_block {
-            if t.starts_with("```") {
-                in_block = true;
-            }
-            continue;
-        }
-        if t.starts_with("```") {
-            return Ok(crates);
-        }
-        let token = t.split_whitespace().next().unwrap_or("");
-        let token = token.strip_prefix("crates/").unwrap_or(token);
-        if token.starts_with("tea-") {
-            crates.insert(token.to_string());
-        }
-    }
-    Err("README.md: unterminated code block after `项目结构`".into())
-}
-
-fn crate_dir_names(root: &Path) -> Result<BTreeSet<String>, String> {
-    let dir = root.join("crates");
-    let mut names = BTreeSet::new();
-    for entry in std::fs::read_dir(&dir).map_err(|e| format!("read {}: {e}", dir.display()))? {
-        let entry = entry.map_err(|e| format!("read_dir {}: {e}", dir.display()))?;
-        let ft = entry.file_type().map_err(|e| format!("file_type {}: {e}", entry.path().display()))?;
-        if ft.is_dir() {
-            if let Some(name) = entry.file_name().to_str() {
-                names.insert(name.to_string());
-            }
-        }
-    }
-    Ok(names)
-}
-
-const MOCK_SCENARIO_SUFFIX: &str = "个 mock 场景";
-
-/// Find every `<digits> 个 mock 场景` occurrence in `text` as `(1-based line, value)`.
-fn mock_scenario_mentions(text: &str) -> Vec<(usize, usize)> {
-    let mut out = Vec::new();
-    for (idx, _) in text.match_indices(MOCK_SCENARIO_SUFFIX) {
-        let before = text[..idx].trim_end();
-        let bytes = before.as_bytes();
-        let mut start = bytes.len();
-        while start > 0 && bytes[start - 1].is_ascii_digit() {
-            start -= 1;
-        }
-        if start == bytes.len() {
-            continue;
-        }
-        if let Ok(value) = before[start..].parse::<usize>() {
-            let line = text[..idx].bytes().filter(|&b| b == b'\n').count() + 1;
-            out.push((line, value));
-        }
-    }
-    out
-}
-
-const REQUIRED_DOCS: &[&str] = &[
-    "CONTRIBUTING.md",
-    "SECURITY.md",
-    "AGENTS.md",
-    "GLOSSARY.md",
-    "docs/plans/TEA-PLAN.md",
-    "docs/plans/TEA-STATE-MACHINES.md",
-    "docs/plans/TEA-REQUIREMENTS.md",
-    "docs/plans/HARNESS-ANALYSIS.md",
-];
+/// The repository keeps only README.md as a Markdown document; other build-needed
+/// text lives in non-Markdown files or in `plugins/tea-audit/`.
+const REQUIRED_DOCS: &[&str] = &["README.md"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ShaEntry {
@@ -811,78 +722,6 @@ fn compare_build_info(info: &BuildInfo, entries: &[ShaEntry], release_dir: &Path
     problems
 }
 
-fn check_readme_structure(root: &Path) -> Result<String, Vec<String>> {
-    let readme = read_text(&root.join("README.md")).map_err(|e| vec![e])?;
-    let listed = readme_structure_crates(&readme).map_err(|e| vec![e])?;
-    let dirs = crate_dir_names(root).map_err(|e| vec![e])?;
-    let missing: Vec<&str> = dirs.difference(&listed).map(String::as_str).collect();
-    let extra: Vec<&str> = listed.difference(&dirs).map(String::as_str).collect();
-    let mut problems = Vec::new();
-    if !missing.is_empty() {
-        problems.push(format!("README.md 项目结构 code block is missing crates: {}", missing.join(", ")));
-    }
-    if !extra.is_empty() {
-        problems.push(format!("README.md 项目结构 code block lists names not present under crates/: {}", extra.join(", ")));
-    }
-    if problems.is_empty() {
-        Ok(format!("{} crates listed", dirs.len()))
-    } else {
-        Err(problems)
-    }
-}
-
-fn check_scenario_count(root: &Path) -> Result<String, Vec<String>> {
-    let lib = read_text(&root.join("crates/tea-eval/src/lib.rs")).map_err(|e| vec![e])?;
-    let Some(expected) = parse_scenario_count(&lib) else {
-        return Err(vec!["crates/tea-eval/src/lib.rs: `pub const SCENARIO_COUNT: usize = N;` not found".into()]);
-    };
-    let readme = read_text(&root.join("README.md")).map_err(|e| vec![e])?;
-    let mentions = mock_scenario_mentions(&readme);
-    let mut problems = Vec::new();
-    if mentions.is_empty() {
-        problems.push(format!("README.md: no `<N> 个 mock 场景` mentions found (expected {expected})"));
-    }
-    for (line, value) in &mentions {
-        if *value != expected {
-            problems.push(format!("README.md:{line}: `{value} 个 mock 场景` != SCENARIO_COUNT {expected}"));
-        }
-    }
-    if problems.is_empty() {
-        Ok(format!("{} mention(s) match SCENARIO_COUNT={expected}", mentions.len()))
-    } else {
-        Err(problems)
-    }
-}
-
-fn check_reports_indexed(root: &Path) -> Result<String, Vec<String>> {
-    let dir = root.join("docs/reports");
-    let readme = read_text(&root.join("README.md")).map_err(|e| vec![e])?;
-    let index = read_text(&dir.join("README.md")).map_err(|e| vec![e])?;
-    let mut reports = Vec::new();
-    for entry in std::fs::read_dir(&dir).map_err(|e| vec![format!("read {}: {e}", dir.display())])? {
-        let entry = entry.map_err(|e| vec![e.to_string()])?;
-        let name = entry.file_name().to_string_lossy().to_string();
-        if name.starts_with("AB-REPORT") && name.ends_with(".md") {
-            reports.push(name);
-        }
-    }
-    reports.sort();
-    let mut problems = Vec::new();
-    for name in &reports {
-        if !readme.contains(name.as_str()) {
-            problems.push(format!("README.md does not mention docs/reports/{name}"));
-        }
-        if !index.contains(name.as_str()) {
-            problems.push(format!("docs/reports/README.md does not mention {name}"));
-        }
-    }
-    if problems.is_empty() {
-        Ok(format!("{} AB-REPORT*.md files indexed in README.md and docs/reports/README.md", reports.len()))
-    } else {
-        Err(problems)
-    }
-}
-
 fn check_required_docs(root: &Path) -> Result<String, Vec<String>> {
     let mut problems = Vec::new();
     for rel in REQUIRED_DOCS {
@@ -963,6 +802,8 @@ fn check_release_manifest(root: &Path) -> Result<String, Vec<String>> {
     }
 }
 
+const DOCS_CHECK_TOTAL: usize = 4;
+
 struct Checks {
     problems: Vec<String>,
     passed: usize,
@@ -971,18 +812,17 @@ struct Checks {
 
 impl Checks {
     fn new() -> Self {
-        Self { problems: Vec::new(), passed: 0, total: 0 }
+        Self { problems: Vec::new(), passed: 0, total: DOCS_CHECK_TOTAL }
     }
 
     fn section(&mut self, n: usize, title: &str, result: Result<String, Vec<String>>) {
-        self.total += 1;
         match result {
             Ok(note) => {
                 self.passed += 1;
-                println!("[{n}/7] {title}: ok{}", if note.is_empty() { String::new() } else { format!(" — {note}") });
+                println!("[{n}/{DOCS_CHECK_TOTAL}] {title}: ok{}", if note.is_empty() { String::new() } else { format!(" — {note}") });
             }
             Err(msgs) => {
-                println!("[{n}/7] {title}: FAIL");
+                println!("[{n}/{DOCS_CHECK_TOTAL}] {title}: FAIL");
                 for m in &msgs {
                     println!("    - {m}");
                 }
@@ -996,13 +836,10 @@ fn docs_check() -> Result<(), String> {
     step("docs-check");
     let root = repo_root();
     let mut checks = Checks::new();
-    checks.section(1, "README 项目结构 vs crates/", check_readme_structure(&root));
-    checks.section(2, "README `<N> 个 mock 场景` vs SCENARIO_COUNT", check_scenario_count(&root));
-    checks.section(3, "docs/reports/AB-REPORT*.md indexed in README.md + docs/reports/README.md", check_reports_indexed(&root));
-    checks.section(4, "required non-empty docs", check_required_docs(&root));
-    checks.section(5, "rustfmt.toml / clippy.toml wording", check_config_comments(&root));
-    checks.section(6, "docs/perf/budgets.json (if present)", check_budgets_file(&root));
-    checks.section(7, "release/SHA256SUMS.txt (+ BUILD-INFO.json if present)", check_release_manifest(&root));
+    checks.section(1, "required non-empty docs", check_required_docs(&root));
+    checks.section(2, "rustfmt.toml / clippy.toml wording", check_config_comments(&root));
+    checks.section(3, "docs/perf/budgets.json (if present)", check_budgets_file(&root));
+    checks.section(4, "release/SHA256SUMS.txt (+ BUILD-INFO.json if present)", check_release_manifest(&root));
     if checks.problems.is_empty() {
         println!("docs-check: PASS ({}/{} checks)", checks.passed, checks.total);
         Ok(())
@@ -1879,7 +1716,7 @@ fn usage() {
         "  release-check [--online]   release gate: fmt, clippy, workspace tests, doctests, eval, CLI smoke, native UI, plugin, docs-check, license-check"
     );
     println!("                             (offline by default; `--online` or TEA_XTASK_ONLINE=1 lets cargo use the network)");
-    println!("  docs-check                 README 项目结构 / mock scenario count / reports index / required docs / release manifest checks");
+    println!("  docs-check                 README / config wording / docs/perf/budgets.json / release manifest checks");
     println!("  license-check              workspace member + crates.io dependency license audit (allowlist + reviewed exceptions)");
     println!("  perf-check [--report-only] run ignored release perf_bench and enforce docs/perf/budgets.json");
     println!("  release-verify             verify release/SHA256SUMS.txt + release/BUILD-INFO.json (hashes, sizes, git provenance)");
@@ -1969,55 +1806,6 @@ test result: ok. garbage
         let t = tail(s, 5);
         assert!(t.len() <= 5);
         assert!(s.ends_with(&t));
-    }
-
-    #[test]
-    fn scenario_count_parses_from_source() {
-        assert_eq!(parse_scenario_count("/// doc\npub const SCENARIO_COUNT: usize = 24;\n"), Some(24));
-        assert_eq!(parse_scenario_count("pub const SCENARIO_COUNT: usize = 7; // seven"), Some(7));
-        assert_eq!(parse_scenario_count("const OTHER: usize = 1;"), None);
-        let real = read_text(&repo_root().join("crates/tea-eval/src/lib.rs")).unwrap();
-        assert_eq!(parse_scenario_count(&real), Some(24));
-    }
-
-    #[test]
-    fn readme_structure_extracts_tea_crates() {
-        let md = "\
-# Title
-- [项目结构](#项目结构)
-```
-not a crate block
-```
-## 项目结构
-
-Intro text.
-
-```
-crates/
-  tea-alpha   first crate
-  tea-beta    第二 crate
-crates/tea-gamma   third
-fixtures/rust-app  ignored
-docs/reports/       ignored
-RELEASE.md          ignored
-```
-
-```
-tea-not-in-first-block
-```
-";
-        let set = readme_structure_crates(md).unwrap();
-        let expected: BTreeSet<String> = ["tea-alpha", "tea-beta", "tea-gamma"].iter().map(|s| s.to_string()).collect();
-        assert_eq!(set, expected);
-        assert!(readme_structure_crates("no heading").is_err());
-    }
-
-    #[test]
-    fn mock_scenario_mentions_scans_readme_style_text() {
-        let text =
-            "intro\nteam: `tea-eval` 24 个 mock 场景；more\nline with 22 个 mock 场景 and 3 个 mock 场景\nno digits here 个 mock 场景\n`120 个 mock 场景`\n";
-        assert_eq!(mock_scenario_mentions(text), vec![(2, 24), (3, 22), (3, 3), (5, 120)]);
-        assert!(mock_scenario_mentions("nothing relevant").is_empty());
     }
 
     #[test]
